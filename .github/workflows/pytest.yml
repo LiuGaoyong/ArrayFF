@@ -5,14 +5,41 @@ on:
   push:
     branches: [main]
 
+env:
+  UV_INDEX: https://pypi.org/simple
+  UV_DEFAULT_INDEX: https://pypi.org/simple
+
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
-      - run: uv run pytest -vv -s #-nauto
+      - run: uvx ruff check src
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv run --python ${{ matrix.python-version }} pytest -n auto
         shell: bash
-        env:
-          UV_INDEX: https://pypi.org/simple
-          UV_DEFAULT_INDEX: https://pypi.org/simple
+
+  minimal:
+    # Only the hard dependencies: torch/jax/pymatgen/matscipy tests must skip.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --no-dev
+      - run: uv pip install pytest pytest-xdist
+      - run: uv run --no-sync pytest -n auto
+        shell: bash

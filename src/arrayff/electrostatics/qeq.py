@@ -1,42 +1,87 @@
 """Charge equilibration (QEq).
 
-Implements the Rappe-Goddard charge equilibration model with the algebraic
-shielded Coulomb kernel ``1 / sqrt(r^2 + lambda^2)`` and the extended matrix
-formulation used by DMFF's QEq solver::
+Implements the Rappe-Goddard charge equilibration model with the extended
+matrix formulation used by DMFF's QEq solver::
 
     [ H  1 ] [q   ]   [ -chi ]
     [ 1T 0 ] [lam ] = [  Q   ]
 
-``H_ij = k_e / sqrt(r_ij^2 + lambda^2)`` for ``i != j`` and ``H_ii = J_i``.
+``H_ii = J_i`` and, for ``i != j``, ``H_ij = k_e K(r_ij)`` with one of two
+pair kernels selected by ``kernel``:
 
-Forces and stress are available in two charge-response modes (Q12=C):
+* ``"shielded"`` (default): ``K(r) = 1 / sqrt(r^2 + lambda^2)``.
+* ``"gaussian"``: ``K(r) = erf(r / lambda) / r``, the interaction of two
+  Gaussian charge clouds.
+
+Fully periodic cells are summed with Ewald (real space ``erfc``, reciprocal
+space, self and neutralising-background terms).  For the Gaussian kernel the
+remainder ``-erfc(r / lambda) / r`` is short ranged, so the sum converges to
+``ewald_accuracy``.  For the shielded kernel the remainder
+``1 / sqrt(r^2 + lambda^2) - 1 / r`` only decays like ``r^-3``; it is summed
+in real space up to ``shielded_cutoff`` with a smooth switch over its outer
+half, which is an approximation whose error decreases with that cutoff (use
+the Gaussian kernel when periodic accuracy matters).  Mixed boundary
+conditions are not supported.
+
+Forces and stress are available in two charge-response modes:
 
 * ``charge_response="frozen"``: Hellmann-Feynman truncation, the charges are
-  solved once and detached (the historical behaviour).
-* ``charge_response="relaxed"``: the charges are allowed to respond.  The AD
-  path differentiates through the linear solve; the analytic path uses the
-  envelope theorem (the first-order charge-response term vanishes at the QEq
-  minimum), so the closed-form virial is the same as the frozen one to solver
-  accuracy.  Tests compare both.
+  solved once and detached.
+* ``charge_response="relaxed"``: the AD path differentiates through the
+  linear solve; the analytic path uses the envelope theorem (the first-order
+  charge-response term vanishes at the QEq minimum), so both modes share the
+  closed-form forces and virial.
 """
 
 from __future__ import annotations
 
-from typing import Any
+import warnings
+from math import pi, sqrt
+from typing import Any, NamedTuple
 
 import numpy as np
 from ase import Atoms
 
+from arrayff.electrostatics.ewald import ewald_setup
 from arrayff.potentials.base import PotentialBase
 from arrayff.utils import ad
 from arrayff.utils.ase import atoms_to_arrays, species_of
-from arrayff.utils.dispatch import do, to_backend, to_numpy
+from arrayff.utils.dispatch import do, dtype_of, to_numpy
 from arrayff.utils.exceptions import ScopeError
+from arrayff.utils.jit import FAILED, KernelCache, autojit
+from arrayff.utils.stress import stress_autodiff, stress_finite_difference
 
-__all__ = ["QEq"]
+__all__ = ["KE", "QEq"]
 
 #: Coulomb constant in eV * Angstrom / e^2.
 KE = 14.399645
+
+_KERNELS = ("shielded", "gaussian")
+_SQRT_PI = sqrt(pi)
+
+#: The shielding remainder is switched off over ``[0.5, 1] * cutoff``; a wide
+#: window keeps the truncated ``r^-3`` lattice sum smooth and well converged.
+_TAPER_START = 0.5
+
+
+def _taper(r: Any, cutoff: float) -> tuple[Any, Any]:
+    """C2 quintic switch from 1 to 0 over ``[_TAPER_START, 1] * cutoff``."""
+    inner = _TAPER_START * cutoff
+    width = cutoff - inner
+    x = (r - inner) / width
+    x = do("where", r <= inner, 0.0, x)
+    x = do("where", r >= cutoff, 1.0, x)
+    value = 1.0 - x * x * x * (10.0 + x * (-15.0 + 6.0 * x))
+    derivative = -30.0 * x * x * (1.0 - x) * (1.0 - x) / width
+    return value, derivative
+
+
+class _Static(NamedTuple):
+    """Python scalars that select the kernel branch (not traced)."""
+
+    periodic: bool
+    alpha: float
+    cutoff: float
 
 
 class QEq(PotentialBase):
@@ -48,9 +93,18 @@ class QEq(PotentialBase):
         Electronegativity (eV) and idempotential (eV/e^2), either a scalar or
         a mapping ``{atomic_number: value}``.
     shielding:
-        Shielding length ``lambda`` in Angstrom.
+        Length ``lambda`` of the pair kernel in Angstrom.
     q_total:
         Total charge constraint.
+    kernel:
+        ``"shielded"`` (default) or ``"gaussian"``.
+    ewald_accuracy:
+        Target relative accuracy of the Ewald sum (periodic cells only).
+    ewald_cutoff:
+        Real-space cutoff of the Ewald ``erfc`` term in Angstrom.
+    shielded_cutoff:
+        Real-space cutoff of the shielding remainder for
+        ``kernel="shielded"`` in periodic cells.
     charge_response:
         ``"frozen"`` (default) or ``"relaxed"``.
     """
@@ -65,27 +119,47 @@ class QEq(PotentialBase):
         shielding: float = 1.0,
         q_total: float = 0.0,
         *,
+        kernel: str = "shielded",
+        ewald_accuracy: float = 1e-6,
+        ewald_cutoff: float = 10.0,
+        shielded_cutoff: float = 20.0,
         charge_response: str = "frozen",
         backend: str = "numpy",
         dtype: Any = None,
+        device: Any = None,
         jit: bool = False,
         method: str = "analytic",
     ) -> None:
         super().__init__(
-            backend=backend, dtype=dtype, jit=jit, method=method
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            jit=jit,
+            method=method,
         )
         if charge_response not in ("frozen", "relaxed"):
             raise ValueError(
                 "charge_response must be 'frozen' or 'relaxed', got "
                 f"{charge_response!r}"
             )
+        if kernel not in _KERNELS:
+            raise ValueError(
+                f"kernel must be one of {_KERNELS}, got {kernel!r}"
+            )
+        if shielding <= 0.0:
+            raise ValueError("shielding must be positive")
         self.chi = chi
         self.J = J
         self.shielding = float(shielding)
         self.q_total = float(q_total)
+        self.kernel = kernel
+        self.ewald_accuracy = float(ewald_accuracy)
+        self.ewald_cutoff = float(ewald_cutoff)
+        self.shielded_cutoff = float(shielded_cutoff)
         self.charge_response = charge_response
-        self._jit_cache: dict[tuple, Any] = {}
+        self._jit_cache = KernelCache()
 
+    # -- setup ---------------------------------------------------------------
     def _per_element(self, value: float | dict[int, float], elements):
         if isinstance(value, dict):
             missing = [int(z) for z in elements if int(z) not in value]
@@ -97,224 +171,326 @@ class QEq(PotentialBase):
             return np.array([float(value[int(z)]) for z in elements])
         return np.full(len(elements), float(value))
 
-    def _setup(self, atoms: Atoms):
+    def _setup(self, atoms: Atoms) -> tuple[tuple[Any, ...], _Static]:
+        """Return the kernel arrays and the static branch selectors.
+
+        The arrays are ``(positions, cell, chi, hardness, images, kvectors,
+        self_mask)`` on the potential backend.
+        """
+        pbc = np.asarray(atoms.pbc, dtype=bool)
+        if pbc.any() and not pbc.all():
+            raise NotImplementedError(
+                "QEq supports fully periodic or non-periodic systems only; "
+                f"got pbc={pbc.tolist()}"
+            )
+        periodic = bool(pbc.all())
+        if periodic and atoms.cell.rank != 3:
+            raise ValueError("a periodic QEq system needs a full 3D cell")
+
         elements, species_np = species_of(atoms.numbers)
         positions, _, cell, _ = atoms_to_arrays(
-            atoms, self.backend, self.dtype
+            atoms, self.backend, self.dtype, self.device
         )
         chi = self._per_element(self.chi, elements)[species_np]
         hardness = self._per_element(self.J, elements)[species_np]
-        pbc = np.asarray(atoms.pbc, dtype=bool)
-        return (
+        n = len(atoms)
+
+        if periodic:
+            extra = (
+                self.shielded_cutoff
+                if self.kernel == "shielded"
+                else self.shielding * sqrt(-np.log(self.ewald_accuracy))
+            )
+            setup = ewald_setup(
+                np.asarray(atoms.positions, dtype=float),
+                np.asarray(atoms.cell.array, dtype=float),
+                accuracy=self.ewald_accuracy,
+                real_cutoff=self.ewald_cutoff,
+                extra_cutoff=extra,
+            )
+            images = setup.images
+            kvectors = setup.kvectors
+            static = _Static(True, setup.alpha, setup.cutoff)
+        else:
+            images = np.zeros((1, 3), dtype=int)
+            kvectors = np.zeros((0, 3), dtype=int)
+            static = _Static(False, 0.0, float("inf"))
+
+        origin = np.all(images == 0, axis=1)
+        self_mask = ~(np.eye(n, dtype=bool)[:, :, None] & origin[None, None])
+        dtype = dtype_of(positions)
+
+        def as_float(value: np.ndarray) -> Any:
+            return do("astype", self._to_backend(value), dtype)
+
+        arrays = (
             positions,
             cell,
-            pbc,
-            to_backend(chi, self.backend),
-            to_backend(hardness, self.backend),
+            as_float(chi),
+            as_float(hardness),
+            as_float(images.astype(float)),
+            as_float(kvectors.astype(float)),
+            self._to_backend(self_mask),
         )
+        return arrays, static
 
-    def _geometry(self, positions: Any, cell: Any, pbc: np.ndarray):
-        vectors = positions[None, :, :] - positions[:, None, :]
-        if pbc.any():
-            pbc_b = to_backend(pbc.astype(bool), self.backend)
-            inverse = do("linalg.inv", cell)
-            fractional = do("einsum", "ijk,kl->ijl", vectors, inverse)
-            fractional = fractional - do("floor", fractional + 0.5) * pbc_b
-            vectors = do("einsum", "ijk,kl->ijl", fractional, cell)
-        squared = do("sum", vectors * vectors, axis=-1)
-        distance = do("sqrt", squared + self.shielding**2)
-        return vectors, distance
+    # -- kernel pieces -------------------------------------------------------
+    def _pair_kernel(self, r: Any, static: _Static) -> tuple[Any, Any]:
+        """Return ``(phi, dphi/dr)`` of the real-space pair term."""
+        lam = self.shielding
+        if not static.periodic:
+            if self.kernel == "shielded":
+                inverse = 1.0 / do("sqrt", r * r + lam * lam)
+                return KE * inverse, -KE * r * inverse**3
+            erf = do("scipy.special.erf", r / lam)
+            gauss = 2.0 / (lam * _SQRT_PI) * do("exp", -((r / lam) ** 2))
+            return KE * erf / r, KE * (gauss / r - erf / (r * r))
 
-    def _matrix(
+        alpha = static.alpha
+        erfc = do("scipy.special.erfc", alpha * r)
+        phi = erfc / r
+        dphi = (
+            -2.0 * alpha / _SQRT_PI * do("exp", -((alpha * r) ** 2)) / r
+            - erfc / (r * r)
+        )
+        if self.kernel == "gaussian":
+            erfc_lam = do("scipy.special.erfc", r / lam)
+            phi = phi - erfc_lam / r
+            dphi = dphi + (
+                2.0 / (lam * _SQRT_PI) * do("exp", -((r / lam) ** 2)) / r
+                + erfc_lam / (r * r)
+            )
+        else:
+            inverse = 1.0 / do("sqrt", r * r + lam * lam)
+            remainder = inverse - 1.0 / r
+            d_remainder = -r * inverse**3 + 1.0 / (r * r)
+            switch, d_switch = _taper(r, self.shielded_cutoff)
+            phi = phi + remainder * switch
+            dphi = dphi + d_remainder * switch + remainder * d_switch
+        return KE * phi, KE * dphi
+
+    def _real_geometry(
         self,
         positions: Any,
         cell: Any,
-        pbc: np.ndarray,
-        chi: Any,
+        images: Any,
+        self_mask: Any,
+        static: _Static,
+    ) -> tuple[Any, Any, Any]:
+        """Return ``(vectors, r, include)`` with shape ``(N, N, M[, 3])``."""
+        shifts = do("matmul", images, cell)
+        vectors = (
+            positions[None, :, None, :]
+            - positions[:, None, None, :]
+            + shifts[None, None, :, :]
+        )
+        squared = do("sum", vectors * vectors, axis=-1)
+        include = do(
+            "logical_and", squared < static.cutoff**2, self_mask
+        )
+        squared = do("where", include, squared, 1.0)
+        return vectors, do("sqrt", squared), include
+
+    def _reciprocal(
+        self, cell: Any, kvectors: Any, alpha: float
+    ) -> tuple[Any, Any, Any]:
+        """Return ``k (K, 3)``, ``|k|^2`` and the Ewald weight ``A(k)``."""
+        reciprocal = 2.0 * pi * do("transpose", do("linalg.inv", cell))
+        k = do("matmul", kvectors, reciprocal)
+        k2 = do("sum", k * k, axis=-1)
+        weight = 4.0 * pi * do("exp", -k2 / (4.0 * alpha * alpha)) / k2
+        return k, k2, weight
+
+    def _hamiltonian(
+        self,
+        positions: Any,
+        cell: Any,
         hardness: Any,
-    ):
-        n = positions.shape[0]
-        vectors, distance = self._geometry(positions, cell, pbc)
-        eye = do("eye", n, like=positions)
-        kernel = KE / distance * (1.0 - eye)
-        matrix = kernel + do("diag", hardness)
+        kvectors: Any,
+        geometry: tuple[Any, Any, Any],
+        static: _Static,
+    ) -> Any:
+        _, r, include = geometry
+        phi, _ = self._pair_kernel(r, static)
+        matrix = do("sum", do("where", include, phi, 0.0), axis=-1)
+        diagonal = hardness
+        if static.periodic:
+            alpha = static.alpha
+            volume = do("abs", do("linalg.det", cell))
+            k, _, weight = self._reciprocal(cell, kvectors, alpha)
+            phase = do("matmul", positions, do("transpose", k))
+            cos = do("cos", phase)
+            sin = do("sin", phase)
+            reciprocal = do(
+                "matmul", cos * weight, do("transpose", cos)
+            ) + do("matmul", sin * weight, do("transpose", sin))
+            matrix = matrix + KE / volume * reciprocal
+            # Neutralising background (a constant once sum(q) is fixed).
+            matrix = matrix - KE * pi / (volume * alpha * alpha)
+            diagonal = diagonal - KE * 2.0 * alpha / _SQRT_PI
+        return matrix + do("diag", diagonal)
+
+    def _solve(self, matrix: Any, chi: Any) -> Any:
+        n = matrix.shape[0]
         top = do(
             "concatenate",
-            [matrix, do("ones", (n, 1), like=positions)],
+            [matrix, do("ones", (n, 1), like=matrix)],
             axis=1,
         )
         bottom = do(
             "concatenate",
             [
-                do("ones", (1, n), like=positions),
-                do("zeros", (1, 1), like=positions),
+                do("ones", (1, n), like=matrix),
+                do("zeros", (1, 1), like=matrix),
             ],
             axis=1,
         )
         augmented = do("concatenate", [top, bottom], axis=0)
-        rhs = do(
-            "concatenate",
-            [
-                -chi,
-                do(
-                    "reshape",
-                    to_backend(self.q_total, self.backend),
-                    (1,),
-                ),
-            ],
-            axis=0,
-        )
-        solution = do("linalg.solve", augmented, rhs)
-        return solution[:n], vectors, distance, kernel
+        # Derive the constraint entry from ``chi`` so it inherits the
+        # dtype/device (and the trace) of the inputs.
+        total = do("reshape", do("sum", chi * 0.0) + self.q_total, (1,))
+        rhs = do("concatenate", [-chi, total], axis=0)
+        return do("linalg.solve", augmented, rhs)[:n]
 
-    def _energy_from(
-        self,
-        charges: Any,
-        chi: Any,
-        hardness: Any,
-        kernel: Any,
-    ) -> Any:
-        quadratic = do(
-            "sum", (charges[:, None] * kernel) * charges[None, :]
-        )
-        onsite = do("sum", hardness * charges * charges)
-        return do("sum", chi * charges) + 0.5 * (quadratic + onsite)
+    @staticmethod
+    def _energy(charges: Any, chi: Any, matrix: Any) -> Any:
+        quadratic = do("sum", charges * do("matmul", matrix, charges))
+        return do("sum", chi * charges) + 0.5 * quadratic
 
-    def _analytic_terms(
+    def _energy_fn(
         self,
-        positions: Any,
-        cell: Any,
-        pbc: np.ndarray,
-        chi: Any,
-        hardness: Any,
-        charges: Any,
-        *,
-        want_forces: bool,
-        want_stress: bool,
+        arrays: tuple[Any, ...],
+        static: _Static,
+        charges: Any | None,
     ):
-        n = positions.shape[0]
-        charges, vectors, distance, kernel = self._matrix(
-            positions, cell, pbc, chi, hardness
-        )
-        energy = self._energy_from(charges, chi, hardness, kernel)
-        forces = None
-        stress = None
-        if want_forces or want_stress:
-            radius = do("sqrt", do("sum", vectors * vectors, axis=-1))
-            radius_safe = do("where", radius > 0.0, radius, 1.0)
-            eye = do("eye", n, like=positions)
-            dK_dr = -KE * radius_safe / (distance**3)
-            dE_dr = charges[:, None] * charges[None, :] * dK_dr
-            coefficient = do("where", eye > 0.0, 0.0, dE_dr / radius_safe)
-            if want_forces:
-                # F_i = -dE/dr_i = +dE/dr * (r_j - r_i) / r
-                forces = do("sum", coefficient[:, :, None] * vectors, axis=1)
-            if want_stress:
-                virial = 0.5 * do(
-                    "einsum", "ij,ijk,ijl->kl", coefficient, vectors, vectors
-                )
-                volume = do("abs", do("linalg.det", cell))
-                stress = virial / volume
-        return energy, forces, stress
+        """``(positions, cell) -> energy``; ``charges=None`` relaxes them."""
+        _, _, chi, hardness, images, kvectors, self_mask = arrays
 
-    def _stress_autodiff(
+        def energy(positions: Any, cell: Any) -> Any:
+            geometry = self._real_geometry(
+                positions, cell, images, self_mask, static
+            )
+            matrix = self._hamiltonian(
+                positions, cell, hardness, kvectors, geometry, static
+            )
+            q = self._solve(matrix, chi) if charges is None else charges
+            return self._energy(q, chi, matrix)
+
+        return energy
+
+    # -- analytic path -------------------------------------------------------
+    def _analytic(
         self,
-        positions: Any,
-        cell: Any,
-        pbc: np.ndarray,
-        chi: Any,
-        hardness: Any,
-        charges: Any,
-        volume: float,
-    ) -> Any:
-        basis = np.zeros((6, 3, 3), dtype=float)
-        basis[0, 0, 0] = 1.0
-        basis[1, 1, 1] = 1.0
-        basis[2, 2, 2] = 1.0
-        for index, (a, b) in enumerate(((1, 2), (0, 2), (0, 1))):
-            basis[3 + index, a, b] = 1.0
-            basis[3 + index, b, a] = 1.0
-        basis_b = to_backend(basis, self.backend)
-        zero = do("zeros", (6,), like=positions)
-
-        def energy(strain_params: Any) -> Any:
-            strain = do("einsum", "k,kij->ij", strain_params, basis_b)
-            eye = do("eye", 3, like=positions)
-            deform = eye + strain
-            moved = do("matmul", positions, deform)
-            deformed_cell = do("matmul", cell, deform)
-            if self.charge_response == "relaxed":
-                q, _, _, kernel = self._matrix(
-                    moved, deformed_cell, pbc, chi, hardness
-                )
-            else:
-                q = charges
-                _, _, _, kernel = self._matrix(
-                    moved, deformed_cell, pbc, chi, hardness
-                )
-            return self._energy_from(q, chi, hardness, kernel)
-
-        derivative = np.asarray(to_numpy(ad.jacrev(energy)(zero)), dtype=float)
-        factors = np.array([1.0, 1.0, 1.0, 0.5, 0.5, 0.5])
-        d = derivative * factors
-        sigma = np.array(
-            [
-                [d[0], d[5], d[4]],
-                [d[5], d[1], d[3]],
-                [d[4], d[3], d[2]],
-            ]
-        )
-        return sigma / volume
-
-    def clear_cache(self) -> None:
-        self._jit_cache.clear()
-
-    def _jit_evaluate(
-        self,
-        positions: Any,
-        cell: Any,
-        pbc: np.ndarray,
-        chi: Any,
-        hardness: Any,
-        want: tuple[str, ...],
+        arrays: tuple[Any, ...],
+        static: _Static,
+        *,
+        want_forces: bool = False,
+        want_stress: bool = False,
     ) -> dict[str, Any]:
+        """Energy, charges and (envelope-theorem) forces/stress."""
+        positions, cell, chi, hardness, images, kvectors, self_mask = arrays
+        geometry = self._real_geometry(
+            positions, cell, images, self_mask, static
+        )
+        matrix = self._hamiltonian(
+            positions, cell, hardness, kvectors, geometry, static
+        )
+        charges = self._solve(matrix, chi)
+        out = {
+            "energy": self._energy(charges, chi, matrix),
+            "charges": charges,
+        }
+        if not (want_forces or want_stress):
+            return out
+
+        vectors, r, include = geometry
+        _, dphi = self._pair_kernel(r, static)
+        qq = charges[:, None] * charges[None, :]
+        coefficient = do("where", include, qq[:, :, None] * dphi / r, 0.0)
+        forces = do("sum", coefficient[..., None] * vectors, axis=(1, 2))
+        virial = 0.5 * do(
+            "einsum", "ijm,ijmk,ijml->kl", coefficient, vectors, vectors
+        )
+        volume = do("abs", do("linalg.det", cell))
+        if static.periodic:
+            alpha = static.alpha
+            k, k2, weight = self._reciprocal(cell, kvectors, alpha)
+            phase = do("matmul", positions, do("transpose", k))
+            cos = do("cos", phase)
+            sin = do("sin", phase)
+            cos_q = do("matmul", charges, cos)
+            sin_q = do("matmul", charges, sin)
+            prefactor = KE / volume
+            term = charges[:, None] * (
+                sin * cos_q[None, :] - cos * sin_q[None, :]
+            )
+            forces = forces + prefactor * do(
+                "matmul", term * weight[None, :], k
+            )
+            if want_stress:
+                e_k = 0.5 * prefactor * weight * (cos_q**2 + sin_q**2)
+                eye = do("eye", 3, like=positions)
+                factor = 2.0 * e_k * (1.0 / k2 + 1.0 / (4.0 * alpha**2))
+                virial = virial + do("einsum", "k,ki,kj->ij", factor, k, k)
+                virial = virial - do("sum", e_k) * eye
+                total = do("sum", charges)
+                background = -0.5 * prefactor * pi * total**2 / alpha**2
+                virial = virial - background * eye
+        if want_forces:
+            out["forces"] = forces
+        if want_stress:
+            out["stress"] = virial / volume
+        return out
+
+    def _jit_analytic(
+        self,
+        arrays: tuple[Any, ...],
+        static: _Static,
+        want: tuple[str, ...],
+    ) -> dict[str, Any] | None:
+        names = ("energy", "charges") + tuple(
+            p for p in ("forces", "stress") if p in want
+        )
         key = (
             "qeq",
-            want,
-            tuple(np.shape(positions)),
-            tuple(np.shape(cell)),
-            tuple(np.shape(chi)),
-            tuple(np.shape(hardness)),
-            tuple(bool(x) for x in pbc),
+            names,
+            static,
+            tuple(
+                (tuple(getattr(a, "shape", ())), str(getattr(a, "dtype", "")))
+                for a in arrays
+            ),
         )
         compiled = self._jit_cache.get(key)
+        if compiled is FAILED:
+            return None
         if compiled is None:
 
             def kernel(*args: Any) -> tuple[Any, ...]:
-                pos, cel, chi_, hardness_ = args
-                energy, forces, stress = self._analytic_terms(
-                    pos,
-                    cel,
-                    pbc,
-                    chi_,
-                    hardness_,
-                    None,
-                    want_forces="forces" in want,
-                    want_stress="stress" in want,
+                out = self._analytic(
+                    args,
+                    static,
+                    want_forces="forces" in names,
+                    want_stress="stress" in names,
                 )
-                values = {"energy": energy}
-                if forces is not None:
-                    values["forces"] = forces
-                if stress is not None:
-                    values["stress"] = stress
-                return tuple(values[name] for name in want)
-
-            from arrayff.utils.jit import autojit
+                return tuple(out[name] for name in names)
 
             compiled = autojit(kernel, backend=self.backend)
             self._jit_cache[key] = compiled
-        values = compiled(positions, cell, chi, hardness)
-        return dict(zip(want, values))
+        try:
+            values = compiled(*arrays)
+        except Exception as exc:  # pragma: no cover - backend dependent
+            warnings.warn(
+                "QEq jit failed; falling back to eager: " + str(exc),
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            self._jit_cache[key] = FAILED
+            return None
+        return dict(zip(names, values))
+
+    # -- public API ----------------------------------------------------------
+    def clear_cache(self) -> None:
+        self._jit_cache.clear()
 
     def evaluate(
         self,
@@ -332,167 +508,56 @@ class QEq(PotentialBase):
         if "stress" in props and atoms.cell.rank != 3:
             raise ValueError("stress requires a fully periodic cell")
 
-        positions, cell, pbc, chi, hardness = self._setup(atoms)
-        charges_now, _, _, _ = self._matrix(
-            positions, cell, pbc, chi, hardness
-        )
         resolved = self._resolve_method(method)
-        volume = float(atoms.get_volume()) if "stress" in props else 1.0
-        result: dict[str, Any] = {}
+        arrays, static = self._setup(atoms)
+        want_forces = "forces" in props
+        want_stress = "stress" in props and resolved == "analytic"
 
-        if resolved == "analytic":
-            numeric_want = tuple(p for p in props if p != "charges")
-            if self.jit and numeric_want:
-                try:
-                    result.update(
-                        self._jit_evaluate(
-                            positions,
-                            cell,
-                            pbc,
-                            chi,
-                            hardness,
-                            numeric_want,
-                        )
-                    )
-                except Exception as exc:  # pragma: no cover - backend dependent
-                    import warnings
-
-                    warnings.warn(
-                        "QEq jit failed; falling back to eager: " + str(exc),
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                    self._jit_cache.clear()
-                    self.jit = False
-                    energy, forces, stress = self._analytic_terms(
-                        positions,
-                        cell,
-                        pbc,
-                        chi,
-                        hardness,
-                        charges_now,
-                        want_forces="forces" in props,
-                        want_stress="stress" in props,
-                    )
-                    if "energy" in props or "forces" in props:
-                        result["energy"] = energy
-                    if forces is not None:
-                        result["forces"] = forces
-                    if stress is not None:
-                        result["stress"] = stress
-            else:
-                energy, forces, stress = self._analytic_terms(
-                    positions,
-                    cell,
-                    pbc,
-                    chi,
-                    hardness,
-                    charges_now,
-                    want_forces="forces" in props,
-                    want_stress="stress" in props,
-                )
-                if "energy" in props or "forces" in props:
-                    result["energy"] = energy
-                if forces is not None:
-                    result["forces"] = forces
-                if stress is not None:
-                    result["stress"] = stress
-        elif resolved == "autodiff":
-            if "energy" in props or "forces" in props:
-                if self.charge_response == "relaxed":
-
-                    def value(p: Any) -> Any:
-                        q, _, _, kernel = self._matrix(
-                            p, cell, pbc, chi, hardness
-                        )
-                        return self._energy_from(q, chi, hardness, kernel)
-
-                else:
-                    fixed = ad.stop_gradient(charges_now)
-
-                    def value(p: Any) -> Any:
-                        _, _, _, kernel = self._matrix(
-                            p, cell, pbc, chi, hardness
-                        )
-                        return self._energy_from(fixed, chi, hardness, kernel)
-
-                if "forces" in props:
-                    energy, gradient = ad.value_and_grad(value)(positions)
-                    result["energy"] = energy
-                    result["forces"] = -gradient
-                else:
-                    result["energy"] = value(positions)
-            if "stress" in props:
-                result["stress"] = self._stress_autodiff(
-                    positions,
-                    cell,
-                    pbc,
-                    chi,
-                    hardness,
-                    charges_now,
-                    volume,
-                )
-        else:
-            energy, forces, _ = self._analytic_terms(
-                positions,
-                cell,
-                pbc,
-                chi,
-                hardness,
-                charges_now,
-                want_forces="forces" in props,
-                want_stress=False,
+        result: dict[str, Any] | None = None
+        if self.jit and resolved == "analytic":
+            want = tuple(p for p in ("forces", "stress") if p in props)
+            result = self._jit_analytic(arrays, static, want)
+        if result is None:
+            result = self._analytic(
+                arrays,
+                static,
+                want_forces=want_forces and resolved != "autodiff",
+                want_stress=want_stress,
             )
-            if "energy" in props or "forces" in props:
-                result["energy"] = energy
-            if forces is not None:
-                result["forces"] = forces
-            if "stress" in props:
-                result["stress"] = self._stress_finite_difference(atoms)
-        if "charges" in props:
-            result["charges"] = to_numpy(charges_now)
 
-        converted: dict[str, Any] = {}
-        for key, value in result.items():
-            if key == "energy":
-                converted[key] = float(to_numpy(value))
-            elif key == "charges":
-                converted[key] = np.asarray(to_numpy(value))
-            else:
-                converted[key] = np.asarray(to_numpy(value))
+        if resolved == "autodiff":
+            positions, cell = arrays[0], arrays[1]
+            relaxed = self.charge_response == "relaxed"
+            fixed = None if relaxed else ad.stop_gradient(result["charges"])
+            energy_fn = self._energy_fn(arrays, static, fixed)
+            if want_forces:
+                energy, gradient = ad.value_and_grad(
+                    lambda p: energy_fn(p, cell)
+                )(positions)
+                result["energy"] = energy
+                result["forces"] = -gradient
+            if "stress" in props:
+                result["stress"] = stress_autodiff(
+                    energy_fn,
+                    positions,
+                    cell,
+                    float(atoms.get_volume()),
+                    self.backend,
+                )
+        elif resolved == "finite-difference" and "stress" in props:
+            result["stress"] = stress_finite_difference(
+                lambda moved: self.energy(moved, method="analytic"), atoms
+            )
+
+        converted: dict[str, Any] = {
+            "energy": float(to_numpy(result["energy"]))
+        }
+        for name in ("forces", "stress", "charges"):
+            if name in props:
+                converted[name] = np.asarray(to_numpy(result[name]))
         return converted
 
     def charges(self, atoms: Atoms) -> np.ndarray:
         """Return the equilibrium charges in units of the elementary charge."""
-        positions, cell, pbc, chi, hardness = self._setup(atoms)
-        charges, _, _, _ = self._matrix(positions, cell, pbc, chi, hardness)
-        return np.asarray(to_numpy(charges))
-
-    def _stress_finite_difference(self, atoms: Atoms, step: float = 1e-5):
-        volume = float(atoms.get_volume())
-        positions = np.asarray(atoms.positions, dtype=np.float64)
-        cell = np.asarray(atoms.cell.array, dtype=np.float64)
-        identity = np.eye(3)
-        voigt = ((0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1))
-        derivative = np.zeros(6)
-        for index, (a, b) in enumerate(voigt):
-            for sign in (1.0, -1.0):
-                strain = np.zeros((3, 3))
-                strain[a, b] = sign * step
-                if a != b:
-                    strain[b, a] = sign * step
-                moved = atoms.copy()
-                moved.set_cell(cell @ (identity + strain), scale_atoms=False)
-                moved.positions = positions @ (identity + strain)
-                energy = self.energy(moved, method="analytic")
-                derivative[index] += sign * energy / (2.0 * step)
-            if a != b:
-                derivative[index] *= 0.5
-        sigma = derivative / volume
-        return np.array(
-            [
-                [sigma[0], sigma[5], sigma[4]],
-                [sigma[5], sigma[1], sigma[3]],
-                [sigma[4], sigma[3], sigma[2]],
-            ]
-        )
+        arrays, static = self._setup(atoms)
+        return np.asarray(to_numpy(self._analytic(arrays, static)["charges"]))

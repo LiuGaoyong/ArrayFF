@@ -1,3 +1,4 @@
+import dataclasses as dc
 from typing import Any
 
 import numpy as np
@@ -11,6 +12,7 @@ from ase.mep.dimer import MinModeTranslate
 from ._helper import _ERR_MSG, OptimizationResult, _trajectory_record
 
 
+@dc.dataclass(frozen=True)
 class DimerResult(OptimizationResult):
     pass
 
@@ -81,6 +83,8 @@ def call_dimer(
                 fixed_indices.extend(constr.get_indices())
         fixed_indices = list(set(fixed_indices))
         mask = [i not in fixed_indices for i in range(len(atoms))]
+    elif mask is None:
+        mask = [True] * len(atoms)
     else:
         mask = np.asarray(mask, dtype=bool).tolist()
     if calc is not None:

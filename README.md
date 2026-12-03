@@ -22,8 +22,11 @@ JAX are optional extras.
 uv pip install -e .
 uv pip install -e ".[torch]"     # optional PyTorch backend + nn wrappers
 uv pip install -e ".[jax]"       # optional JAX backend
-uv pip install -e ".[builders]"  # vesin / matscipy / pymatgen neighbours
+uv pip install -e ".[sklearn]"   # scikit-learn neighbour builder
+uv pip install -e ".[builders]"  # sklearn / vesin / matscipy / pymatgen neighbours
 ```
+
+The hard dependencies are NumPy, SciPy (>= 1.6), ASE, autoray and autograd.
 
 ## Quick start
 
@@ -45,11 +48,20 @@ Backends are selected at construction:
 ```python
 calc = EMT(backend="torch")  # or "jax"
 calc = EMT(backend="jax", jit=True)
+calc = EMT(backend="torch", dtype=torch.float32, device="cuda")
 ```
+
+Neighbour tables are built with `scipy.spatial.KDTree` (`builder="scipy"`,
+default). `sklearn` (scikit-learn `NearestNeighbors`, optional extra),
+`vesin`, `matscipy`, `pymatgen` and `ase_kdtree` are alternatives.
+They are built with `cutoff + skin` and reused until an atom has moved more
+than `skin / 2`; the default `skin=0.5` Angstrom suits MD and relaxations, and
+`skin=0.0` rebuilds whenever the positions change.
 
 `LennardJones()` without arguments uses the OpenKIM universal shifted
 parameters (118 elements, cutoff `4*sigma` per pair, Lorentz-Berthelot
-mixing: arithmetic `r0`/cutoff and geometric `epsilon`).
+mixing: arithmetic `r0`/cutoff and geometric `epsilon`). The neighbour
+table only reaches the largest cutoff of the elements actually present.
 
 Each potential exposes analytic and autodiff forces/stress:
 
@@ -63,7 +75,8 @@ calc.stress(atoms, method="analytic")
 ```
 
 `jit=True` compiles the array-level kernel with `autoray.autojit` (JAX and
-PyTorch are the useful backends; NumPy's compiler is best-effort).
+PyTorch only; NumPy runs eagerly). See
+[Backend and derivative support](#backend-and-derivative-support).
 
 ## Charge equilibration and composite potentials
 
@@ -80,6 +93,14 @@ energy, forces = composite.energy_and_forces(atoms)
 
 QEq supports `charge_response="frozen"` (Hellmann-Feynman, default) and
 `"relaxed"` (differentiate through the charge solve).
+
+Two pair kernels are available: `kernel="shielded"` (default,
+`1/sqrt(r^2 + lambda^2)`) and `kernel="gaussian"` (`erf(r/lambda)/r`,
+Gaussian charge clouds). Fully periodic cells are summed with Ewald
+(`ewald_accuracy`, `ewald_cutoff`). With the Gaussian kernel this is exact to
+`ewald_accuracy`; the shielded kernel's `r^-3` remainder is truncated at
+`shielded_cutoff`, which is approximate, so prefer `kernel="gaussian"` for
+periodic systems. Mixed boundary conditions are not supported.
 
 ## Training (optional)
 
@@ -110,6 +131,44 @@ The benchmark tables compare analytic vs autodiff forces/stress and
 | Lennard-Jones 9-3, Morse | implemented |
 | EMT (matches `ase.calculators.emt`, including `asap_cutoff`) | implemented |
 | EAM (setfl tables, matches `ase.calculators.eam`) | implemented |
-| QEq (shielded Coulomb, extended matrix, frozen/relaxed response) | implemented |
+| QEq (shielded/Gaussian kernels, Ewald for periodic cells, frozen/relaxed response) | implemented |
 | Additive composites (`LJ + QEq`, ...) | implemented |
 | MEAM, UF3, EEM, PQEq | declared placeholders |
+
+## Backend and derivative support
+
+Every implemented model runs on all three backends and provides energy,
+forces and (for fully periodic cells) stress through both derivative paths.
+Each combination below was checked against the NumPy analytic result.
+
+| Model | NumPy | PyTorch | JAX | Analytic forces/stress | Autodiff forces/stress | Trainable torch module |
+|---|---|---|---|---|---|---|
+| `LennardJones` (KIM or explicit sigma/epsilon) | yes | yes | yes | yes | yes | `LJTorch` |
+| `LJ93` | yes | yes | yes | yes | yes | `LJ93Torch` |
+| `Morse` | yes | yes | yes | yes | yes | `MorseTorch` |
+| `EMT` | yes | yes | yes | yes | yes | `EMTTorch` |
+| `EAM` | yes | yes | yes | yes | yes | `EAMTorch` |
+| `QEq` (shielded / Gaussian, cluster / periodic) | yes | yes | yes | yes, envelope theorem | yes, frozen or relaxed charges | - |
+| `CompositePotential` | yes | yes | yes | sum of components | sum of components | - |
+
+- `method="analytic"` (default) uses closed-form derivatives. For QEq, the
+  analytic forces and stress equal the relaxed-charge result to solver
+  accuracy, because the charge-response term vanishes at the QEq minimum.
+- `method="autodiff"` uses autograd for NumPy, `torch.func` for PyTorch and
+  `jax.grad` for JAX. Stress is the derivative with respect to a homogeneous
+  strain.
+- `method="finite-difference"` is a diagnostic: forces stay analytic and only
+  the stress is obtained by central differences.
+- `float32` and accelerators (`dtype=`, `device=`) are supported on PyTorch;
+  CPU and Apple MPS are tested.
+
+`jit=True` compiles the following paths; everything else runs eagerly and
+gives the same numbers:
+
+| Backend | Analytic | Autodiff energy+forces | Autodiff stress |
+|---|---|---|---|
+| NumPy | eager (autoray's lazy compiler lacks `logical_and`; falls back with a warning) | eager | eager |
+| PyTorch | compiled (`torch.jit.trace`) | compiled energy kernel, then `torch.autograd` | eager |
+| JAX | compiled (`jax.jit`) | compiled `value_and_grad` | eager |
+
+For QEq, `jit` applies to the analytic path only.

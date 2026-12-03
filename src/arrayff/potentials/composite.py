@@ -58,6 +58,16 @@ class CompositePotential(PotentialBase):
                 "All composite components must use the same dtype, got "
                 f"{dtypes}"
             )
+        devices = {
+            str(component.device)
+            for component in flattened
+            if getattr(component, "device", None) is not None
+        }
+        if len(devices) > 1:
+            raise TypeError(
+                "All composite components must use the same device, got "
+                f"{sorted(devices)}"
+            )
         charge_components = [
             component
             for component in flattened
@@ -71,6 +81,9 @@ class CompositePotential(PotentialBase):
         super().__init__(
             backend=next(iter(backends)),
             dtype=next(iter(dtypes), None),
+            device=next(
+                (c.device for c in flattened if c.device is not None), None
+            ),
             jit=False,
             method="analytic",
         )

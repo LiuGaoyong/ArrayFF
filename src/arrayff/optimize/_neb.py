@@ -13,9 +13,8 @@ class NEBResult(OptimizationResult):
     nimages: int
 
     @property
-    def latest(self) -> list[Atoms]:  # type: ignore
-        """The latest images list."""
-        assert self.converged, "Optimization did not converge."
+    def latest(self) -> list[Atoms]:  # type: ignore[override]
+        """The last recorded images (check ``converged`` separately)."""
         return self.lst[-abs(self.nimages) :]
 
 
@@ -31,6 +30,7 @@ def call_neb_raw(
     method4opt: str = "FIRE",
     max_steps: int = 100,
     fmax: float = 0.05,
+    record_interval: int = 1,
 ) -> NEBResult:
     """Call NEB method to search transition state.
 
@@ -61,17 +61,17 @@ def call_neb_raw(
             * spline: Paper IV spline interpolation (supports precon)
             * string: Paper IV string method (supports precon)
 
-    method4interpolate : str, optional
-        The method to use for interpolation. Defaults to "FIRE".
-        Method by which to interpolate: 'linear' or 'idpp'.
-            linear provides a standard straight-line interpolation, while
-            idpp uses an image-dependent pair potential.
+    method4interpolate : str | None, optional
+        Method by which to interpolate the images first: 'linear' or 'idpp'
+        (``None`` keeps the given positions). linear provides a standard
+        straight-line interpolation, while idpp uses an image-dependent pair
+        potential.
+    record_interval : int, optional
+        Record every ``record_interval``-th optimizer step (the final step is
+        always recorded). Defaults to 1.
 
 
     Paper I:
-        G. Henkelman and H. Jonsson, Chem. Phys, 113, 9978 (2000).
-        :doi:`10.1063/1.1323224`
-    Paper II:
         G. Henkelman, B. P. Uberuaga, and H. Jonsson, Chem. Phys,
         113, 9901 (2000).
         :doi:`10.1063/1.1329672`
@@ -90,26 +90,13 @@ def call_neb_raw(
     NEBResult
         The optimized images trajectory and whether the optimization converged.
     """
-    for at in images:
-        at.calc = deepcopy(calc)
-        at.calc.reset()
-        at.get_potential_energy()
-    if "dynamic_relaxation" in inspect.signature(DyNEB).parameters:
-        neb = DyNEB(
-            images=images,
-            dynamic_relaxation=dynamic_relaxation,
-            method=method4spring,
-            climb=climb,
-            k=k4spring,
-        )
-    elif dynamic_relaxation:
-        neb = DyNEB(
-            images=images,
-            fmax=fmax,
-            method=method4spring,
-            climb=climb,
-            k=k4spring,
-        )
+    if dynamic_relaxation:
+        # DyNEB zeroes the forces of images below its own ``fmax``; it must
+        # match the optimizer tolerance or convergence is reported early.
+        options = dict(fmax=fmax, method=method4spring, climb=climb, k=k4spring)
+        if "dynamic_relaxation" in inspect.signature(DyNEB).parameters:
+            options["dynamic_relaxation"] = True  # ASE < 3.30
+        neb = DyNEB(images=images, **options)
     else:
         neb = NEB(
             images=images,
@@ -120,12 +107,16 @@ def call_neb_raw(
 
     if method4interpolate is not None:
         neb.interpolate(method=method4interpolate)
+    for at in images:
+        at.calc = deepcopy(calc)
+        at.calc.reset()
     result = call_optimization(
-        neb,  # type: ignore
-        calc,
+        neb,  # type: ignore[arg-type]
+        None,
         method=method4opt,
         max_steps=max_steps,
         fmax=fmax,
+        record_interval=record_interval,
     )
     return NEBResult(
         lst=result.lst,
@@ -144,10 +135,11 @@ def call_neb(
     k4spring: float = 0.1,
     dynamic_relaxation: bool = True,
     method4spring: str = "improvedtangent",
-    method4interpolate: str = "linear",
+    method4interpolate: str = "idpp",
     method4opt: str = "FIRE",
     max_steps: int = 100,
     fmax: float = 0.05,
+    record_interval: int = 1,
 ) -> NEBResult:
     """Call NEB method to search transition state.
 
@@ -183,10 +175,12 @@ def call_neb(
             * string: Paper IV string method (supports precon)
 
     method4interpolate : str, optional
-        The method to use for interpolation. Defaults to "FIRE".
-        Method by which to interpolate: 'linear' or 'idpp'.
-            linear provides a standard straight-line interpolation, while
-            idpp uses an image-dependent pair potential.
+        Method by which to interpolate the images: 'idpp' (default) or
+        'linear'. idpp uses an image-dependent pair potential and avoids
+        unphysically short distances; linear is a straight-line path.
+    record_interval : int, optional
+        Record every ``record_interval``-th optimizer step (the final step is
+        always recorded). Defaults to 1.
 
 
     Paper I:
@@ -211,8 +205,8 @@ def call_neb(
 
     Returns:
     -------
-    tuple[list[Atoms], bool]
-        The optimized atoms trajectory and whether the optimization converged.
+    NEBResult
+        The optimized images trajectory and whether the optimization converged.
     """
     images: list[Atoms] = []
     assert nimages >= 3, "nimages must be at least 3."
@@ -243,4 +237,5 @@ def call_neb(
         max_steps=max_steps,
         k4spring=k4spring,
         fmax=fmax,
+        record_interval=record_interval,
     )

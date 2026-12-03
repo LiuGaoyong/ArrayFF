@@ -15,8 +15,8 @@ def test_non_periodic_cell_does_not_use_images():
     atoms = Atoms(
         "H2", positions=[[0, 0, 0], [1, 0, 0]], cell=np.eye(3) * 3, pbc=False
     )
-    for backend in ("sklearn", "pymatgen"):
-        pytest.importorskip(backend if backend == "sklearn" else "pymatgen")
+    for backend in ("scipy", "pymatgen"):
+        pytest.importorskip(backend)
         i, j, shift = neighbor_list("ijS", atoms, 4.0, backend=backend)
         assert len(i) == 2
         np.testing.assert_array_equal(shift, 0)
@@ -24,15 +24,15 @@ def test_non_periodic_cell_does_not_use_images():
 
 def test_single_atom_returns_requested_quantities():
     atoms = Atoms("H", positions=[[0, 0, 0]])
-    result = neighbor_list("d", atoms, 2.0, backend="sklearn")
+    result = neighbor_list("d", atoms, 2.0, backend="scipy")
     assert len(result) == 1
     assert result[0].shape == (0,)
 
 
 def test_indices_are_mapped_to_original_atoms():
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat((2, 2, 2))
-    for backend in ("sklearn", "pymatgen"):
-        pytest.importorskip(backend if backend == "sklearn" else "pymatgen")
+    for backend in ("scipy", "pymatgen"):
+        pytest.importorskip(backend)
         i, _, _ = neighbor_list(
             "ijS", atoms, 4.0, indices=[5], backend=backend
         )
@@ -41,7 +41,7 @@ def test_indices_are_mapped_to_original_atoms():
 
 def test_sorted_by_first_atom():
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat((2, 2, 2))
-    i, _, _ = neighbor_list("ijS", atoms, 4.0, backend="sklearn")
+    i, _, _ = neighbor_list("ijS", atoms, 4.0, backend="scipy")
     assert np.all(i[:-1] <= i[1:])
 
 

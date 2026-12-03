@@ -7,10 +7,47 @@ contents are Python objects that JAX cannot trace.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Any
 from collections.abc import Callable
 
 import autoray as ar
+
+#: Marker stored in a :class:`KernelCache` for keys whose compilation failed.
+FAILED = object()
+
+
+class KernelCache:
+    """Small LRU cache of compiled kernels.
+
+    Neighbour-table shapes change whenever the table is rebuilt, so an
+    unbounded cache keyed on shapes grows without limit during MD.
+    """
+
+    def __init__(self, maxsize: int = 8) -> None:
+        self.maxsize = int(maxsize)
+        self._data: OrderedDict[tuple, Any] = OrderedDict()
+
+    def get(self, key: tuple) -> Any:
+        value = self._data.get(key)
+        if value is not None:
+            self._data.move_to_end(key)
+        return value
+
+    def __setitem__(self, key: tuple, value: Any) -> None:
+        self._data[key] = value
+        self._data.move_to_end(key)
+        while len(self._data) > self.maxsize:
+            self._data.popitem(last=False)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __contains__(self, key: tuple) -> bool:
+        return key in self._data
+
+    def clear(self) -> None:
+        self._data.clear()
 
 
 def jit(

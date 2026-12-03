@@ -84,7 +84,7 @@ def test_qeq_frozen_relaxed_and_stress():
         )
 
 
-def test_qeq_mixed_pbc():
+def test_qeq_mixed_pbc_is_rejected():
     atoms = Atoms(
         "H2",
         positions=[[0, 0, 0], [1.0, 0, 0]],
@@ -92,6 +92,5 @@ def test_qeq_mixed_pbc():
         pbc=[True, False, False],
     )
     calc = QEq(chi=4.5, J=12.0)
-    charges = calc.charges(atoms)
-    assert charges.shape == (2,)
-    assert charges.sum() == pytest.approx(0.0, abs=1e-10)
+    with pytest.raises(NotImplementedError, match="pbc"):
+        calc.charges(atoms)

@@ -15,10 +15,10 @@ import numpy as np
 from ase.data import chemical_symbols
 from ase.units import Bohr
 
-from arrayff.potentials.pairwise._pairs import pair_distances, pair_vectors
+from arrayff.potentials.pairwise._pairs import pair_geometry
 from arrayff.potentials.base import Potential
 from arrayff.potentials.registry import register_potential
-from arrayff.utils.dispatch import do, to_backend
+from arrayff.utils.dispatch import do
 from arrayff.neighbors._table import NeighborPaddedTable
 
 __all__ = ["EMT", "EMT_PARAMETERS", "beta"]
@@ -91,9 +91,10 @@ class EMT(Potential):
         asap_cutoff: bool = False,
         backend: str = "numpy",
         dtype: Any = None,
+        device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "sklearn",
-        skin: float = 0.0,
+        builder: str = "scipy",
+        skin: float = 0.5,
         jit: bool = False,
         method: str = "analytic",
     ) -> None:
@@ -104,6 +105,7 @@ class EMT(Potential):
             cutoff or rc_list,
             backend=backend,
             dtype=dtype,
+            device=device,
             max_neighbors=max_neighbors,
             builder=builder,
             skin=skin,
@@ -155,8 +157,7 @@ class EMT(Potential):
             "cutoff": rc_list,
         }
         result = {
-            name: to_backend(value, self.backend)
-            for name, value in data.items()
+            name: self._to_backend(value) for name, value in data.items()
         }
         self._param_cache[key] = result
         return result
@@ -169,16 +170,19 @@ class EMT(Potential):
         cell: Any,
         params: dict[str, Any],
         *,
-        with_derivatives: bool,
+        want_forces: bool = False,
+        want_stress: bool = False,
     ) -> tuple[Any, Any, Any]:
+        with_derivatives = want_forces or want_stress
         index = table.index
         mask = table.mask
         if index.shape[1] == 0:
             energy = -do("sum", params["E0"][species])
-            if not with_derivatives:
-                return energy, None, None
-            zeros = do("zeros_like", positions)
-            return energy, zeros, do("zeros", (3, 3), like=positions)
+            forces = do("zeros_like", positions) if want_forces else None
+            stress = (
+                do("zeros", (3, 3), like=positions) if want_stress else None
+            )
+            return energy, forces, stress
 
         cutoff = params["cutoff"]
         rc = params["rc"]
@@ -199,8 +203,7 @@ class EMT(Potential):
         n0_j = params["n0"][species_j]
         chi = n0_j / n0_i
 
-        distance = pair_distances(positions, table, cell)
-        distance = do("where", mask, distance, 1.0)
+        vectors, distance = pair_geometry(positions, table, cell)
         inside = do("logical_and", mask, distance < cutoff)
         weight = 1.0 / (1.0 + do("exp", acut * (distance - rc)))
         weight = do("where", inside, weight, 0.0)
@@ -269,14 +272,17 @@ class EMT(Potential):
             "where", inside, embedding_derivative + pair_derivative, 0.0
         )
         coefficient = do("where", inside, derivative / distance, 0.0)
-        vectors = pair_vectors(positions, table, cell)
-        forces = do("sum", coefficient[:, :, None] * vectors, axis=1)
-        virial = 0.5 * do(
-            "einsum", "nm,nmi,nmj->ij", coefficient, vectors, vectors
-        )
-        # ``cell`` is only used for periodic stress; the caller validates it.
-        volume = do("abs", do("linalg.det", cell))
-        stress = virial / volume
+        forces = None
+        stress = None
+        if want_forces:
+            forces = do("sum", coefficient[:, :, None] * vectors, axis=1)
+        if want_stress:
+            virial = 0.5 * do(
+                "einsum", "nm,nmi,nmj->ij", coefficient, vectors, vectors
+            )
+            # ``cell`` is only used for periodic stress; the caller
+            # validates it.
+            stress = virial / do("abs", do("linalg.det", cell))
         return energy, forces, stress
 
     def energy_arrays(
@@ -289,12 +295,7 @@ class EMT(Potential):
         params: dict[str, Any],
     ) -> Any:
         energy, _, _ = self._emt_terms(
-            positions,
-            species,
-            table,
-            cell,
-            params,
-            with_derivatives=False,
+            positions, species, table, cell, params
         )
         return energy
 
@@ -315,39 +316,14 @@ class EMT(Potential):
             table,
             cell,
             params,
-            with_derivatives=True,
+            want_forces="forces" in want,
+            want_stress="stress" in want,
         )
         out: dict[str, Any] = {}
         if "energy" in want:
             out["energy"] = energy
-        if "forces" in want:
+        if forces is not None:
             out["forces"] = forces
-        if "stress" in want:
+        if stress is not None:
             out["stress"] = stress
         return out
-
-    def forces_arrays(  # type: ignore[override]
-        self,
-        positions: Any,
-        species: Any,
-        table: NeighborPaddedTable,
-        cell: Any,
-        pbc: Any,
-        params: dict[str, Any],
-    ) -> Any:
-        return self.evaluate_arrays(
-            positions, species, table, cell, pbc, params, want=("forces",)
-        )["forces"]
-
-    def stress_arrays(  # type: ignore[override]
-        self,
-        positions: Any,
-        species: Any,
-        table: NeighborPaddedTable,
-        cell: Any,
-        pbc: Any,
-        params: dict[str, Any],
-    ) -> Any:
-        return self.evaluate_arrays(
-            positions, species, table, cell, pbc, params, want=("stress",)
-        )["stress"]

@@ -8,7 +8,7 @@ Repository = "https://github.com/LiuGaoyong/ArrayFF"
 Issues = "https://github.com/LiuGaoyong/ArrayFF/issues/"
 [project]
 name = "arrayff"
-version = "0.0.2"
+version = "0.1.0"
 readme = "README.md"
 description = "The Force Field Library Based on Multiple Array Backends like NumPy, PyTorch and JAX."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]
@@ -16,27 +16,27 @@ license-files = ["src/LICENSE"]
 license = "GPL-3.0-or-later"
 requires-python = ">=3.12"
 keywords = [
-    "chemistry",    #
+    "chemistry",   #
     "Force Field",
 ]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 3 - Alpha",
     "Topic :: Scientific/Engineering :: Chemistry",
     "Intended Audience :: Science/Research",
 ]
 dependencies = [
-    "numpy>=2,<3",
+    "numpy",
     "ase>=3.23",
     "autoray>=0.6",
     "autograd>=1.6",
-    "scipy>=1.10,<2",
-    "scikit-learn>=1.5",
+    "scipy>=1.6",
 ]
 
 [project.optional-dependencies]
 torch = ["torch>=2.3"]
 jax = ["jax>=0.5"]
-builders = ["vesin", "matscipy", "pymatgen"]
+sklearn = ["scikit-learn>=1.5"]
+builders = ["vesin", "matscipy", "pymatgen", "scikit-learn>=1.5"]
 
 [dependency-groups]
 dev = [
@@ -53,6 +53,7 @@ dev = [
     "jax>=0.5",
     "torch>=2.10",
     "matscipy",
+    "scikit-learn>=1.5",
 ]
 
 # uv config
@@ -117,10 +118,10 @@ array-api-compat = ">=1.15.0"
 array-api-extra = ">=0.11.0"
 array-api-strict = ">=2.5.0"
 autoray = ">=0.1.0"
-scikit-learn = ">=1.8.0"
-numpy = ">=2.0.0"
+numpy = ">=1.20"
 autograd = ">=1.6"
-scipy = ">=1.10.2"
+scipy = ">=1.6.0"
+scikit-learn = ">=1.5.0"
 jupyterlab = ">=4.5.8"
 pytest-xdist = ">=3.8.0"
 nglview = ">=0.14.0"

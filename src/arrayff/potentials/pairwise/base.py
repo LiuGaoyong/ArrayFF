@@ -15,7 +15,7 @@ from ase import Atoms
 
 from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
 from arrayff.potentials.base import Potential
-from arrayff.potentials.pairwise._pairs import pair_distances, pair_vectors
+from arrayff.potentials.pairwise._pairs import pair_distances, pair_geometry
 from arrayff.potentials.pairwise.forms import MIXERS, PairForm
 from arrayff.potentials.pairwise.params import PairParameters
 from arrayff.utils.dispatch import do
@@ -106,9 +106,14 @@ class PairwisePotential(Potential):
                 max_neighbors=self.max_neighbors,
                 backend=self.backend,
                 builder=self.builder,
+                device=self.device,
             )
         return NeighborEdgeList.from_ase(
-            atoms, cutoff, backend=self.backend, builder=self.builder
+            atoms,
+            cutoff,
+            backend=self.backend,
+            builder=self.builder,
+            device=self.device,
         )
 
     # -- distance helpers ----------------------------------------------------
@@ -233,8 +238,7 @@ class PairwisePotential(Potential):
         want_stress: bool,
     ) -> tuple[Any, Any, Any, Any]:
         form = self.form
-        r = pair_distances(positions, table, cell)
-        vectors = pair_vectors(positions, table, cell)
+        vectors, r = pair_geometry(positions, table, cell)
         first = species[:, None]
         second = species[table.index]
         mixed = form.mix(
@@ -311,34 +315,6 @@ class PairwisePotential(Potential):
         if stress is not None:
             out["stress"] = stress
         return out
-
-    def forces_arrays(  # type: ignore[override]
-        self,
-        positions: Any,
-        species: Any,
-        table: Any,
-        cell: Any,
-        pbc: Any,
-        params: PairParameters,
-    ) -> Any:
-        return self.evaluate_arrays(
-            positions, species, table, cell, pbc, params,
-            want=("forces",),
-        )["forces"]
-
-    def stress_arrays(  # type: ignore[override]
-        self,
-        positions: Any,
-        species: Any,
-        table: Any,
-        cell: Any,
-        pbc: Any,
-        params: PairParameters,
-    ) -> Any:
-        return self.evaluate_arrays(
-            positions, species, table, cell, pbc, params,
-            want=("stress",),
-        )["stress"]
 
     def clear_cache(self) -> None:
         super().clear_cache()

@@ -20,12 +20,13 @@ def atoms_to_arrays(
     atoms: Atoms,
     backend: str = "numpy",
     dtype: Any = None,
+    device: Any = None,
 ) -> tuple[Any, Any, Any, Any]:
     """Return ``positions, numbers, cell, pbc`` arrays for ``atoms``.
 
     ``positions`` is ``(N, 3)`` float, ``numbers`` is ``(N,)`` int, ``cell`` is
     ``(3, 3)`` float (zeros when no cell is defined) and ``pbc`` is ``(3,)``
-    bool.
+    bool.  ``dtype`` applies to the float arrays only.
     """
     if not isinstance(atoms, Atoms):
         raise TypeError(
@@ -35,20 +36,12 @@ def atoms_to_arrays(
     numbers = np.asarray(atoms.numbers, dtype=np.int64)
     cell = np.asarray(atoms.cell.array, dtype=np.float64)
     pbc = np.asarray(atoms.pbc, dtype=bool)
-    positions_b = to_backend(positions, backend)
-    cell_b = to_backend(cell, backend)
-    if dtype is not None:
-        if backend == "torch":
-            positions_b = positions_b.to(dtype)
-            cell_b = cell_b.to(dtype)
-        else:
-            positions_b = positions_b.astype(dtype)
-            cell_b = cell_b.astype(dtype)
+    options = dict(dtype=dtype, device=device)
     return (
-        positions_b,
-        to_backend(numbers, backend),
-        cell_b,
-        to_backend(pbc, backend),
+        to_backend(positions, backend, **options),
+        to_backend(numbers, backend, **options),
+        to_backend(cell, backend, **options),
+        to_backend(pbc, backend, **options),
     )
 
 

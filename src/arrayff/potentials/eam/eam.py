@@ -18,10 +18,10 @@ import numpy as np
 
 from arrayff.potentials.eam.io.eam import EAMTable, read_setfl
 from arrayff.utils.interp import interp_rows, interp_rows_with_slope
-from arrayff.potentials.pairwise._pairs import pair_distances, pair_vectors
+from arrayff.potentials.pairwise._pairs import pair_geometry
 from arrayff.potentials.base import Potential
 from arrayff.potentials.registry import register_potential
-from arrayff.utils.dispatch import do, to_backend
+from arrayff.utils.dispatch import do
 from arrayff.neighbors._table import NeighborPaddedTable
 
 __all__ = ["EAM"]
@@ -40,9 +40,10 @@ class EAM(Potential):
         *,
         backend: str = "numpy",
         dtype: Any = None,
+        device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "sklearn",
-        skin: float = 0.0,
+        builder: str = "scipy",
+        skin: float = 0.5,
         jit: bool = False,
         method: str = "analytic",
     ) -> None:
@@ -52,6 +53,7 @@ class EAM(Potential):
             cutoff or self.table.cutoff,
             backend=backend,
             dtype=dtype,
+            device=device,
             max_neighbors=max_neighbors,
             builder=builder,
             skin=skin,
@@ -69,9 +71,9 @@ class EAM(Potential):
         rphi = self.table.rphi[np.ix_(index, index)].reshape(size * size, -1)
         result = {
             "size": size,
-            "embedded": to_backend(self.table.embedded[index], self.backend),
-            "density": to_backend(self.table.density[index], self.backend),
-            "rphi": to_backend(rphi, self.backend),
+            "embedded": self._to_backend(self.table.embedded[index]),
+            "density": self._to_backend(self.table.density[index]),
+            "rphi": self._to_backend(rphi),
             "nr": self.table.nr,
             "dr": self.table.dr,
             "nrho": self.table.nrho,
@@ -79,6 +81,88 @@ class EAM(Potential):
         }
         self._param_cache[key] = result
         return result
+
+    def _eam_terms(
+        self,
+        positions: Any,
+        species: Any,
+        table: NeighborPaddedTable,
+        cell: Any,
+        params: dict[str, Any],
+        *,
+        want_forces: bool = False,
+        want_stress: bool = False,
+    ) -> tuple[Any, Any, Any]:
+        """Return ``(energy, forces, stress)``; unrequested terms are None."""
+        if table.index.shape[1] == 0:
+            energy = do("sum", positions * 0.0)
+            forces = do("zeros_like", positions) if want_forces else None
+            stress = (
+                do("zeros", (3, 3), like=positions) if want_stress else None
+            )
+            return energy, forces, stress
+
+        index = table.index
+        mask = table.mask
+        size = params["size"]
+        species_j = species[index]
+        centre = species[:, None]
+        vectors, distance = pair_geometry(positions, table, cell)
+        inside = do(
+            "logical_and",
+            mask,
+            do("logical_and", distance < self.cutoff, distance > 0.0),
+        )
+        r_safe = do("where", inside, distance, self.cutoff)
+        pair_rows = centre * size + species_j
+        with_derivatives = want_forces or want_stress
+
+        # phi_a,b(r) = (r * phi)(r) / r
+        if with_derivatives:
+            rphi, drphi = interp_rows_with_slope(
+                params["rphi"], pair_rows, r_safe, 0.0, params["dr"]
+            )
+            density_value, density_slope = interp_rows_with_slope(
+                params["density"], species_j, r_safe, 0.0, params["dr"]
+            )
+        else:
+            rphi = interp_rows(
+                params["rphi"], pair_rows, r_safe, 0.0, params["dr"]
+            )
+            density_value = interp_rows(
+                params["density"], species_j, r_safe, 0.0, params["dr"]
+            )
+        pair_energy = 0.5 * do("sum", do("where", inside, rphi / r_safe, 0.0))
+
+        # rho_i = sum_j rho_{a_j}(r_ij)
+        density = do("sum", do("where", inside, density_value, 0.0), axis=-1)
+        if with_derivatives:
+            embedding, d_embedded = interp_rows_with_slope(
+                params["embedded"], species, density, 0.0, params["drho"]
+            )
+        else:
+            embedding = interp_rows(
+                params["embedded"], species, density, 0.0, params["drho"]
+            )
+        energy = pair_energy + do("sum", embedding)
+        if not with_derivatives:
+            return energy, None, None
+
+        dphi = drphi / r_safe - rphi / (r_safe * r_safe)
+        dE_dr = dphi + (d_embedded[:, None] + d_embedded[index]) * (
+            density_slope
+        )
+        coefficient = do("where", inside, dE_dr / r_safe, 0.0)
+        forces = None
+        stress = None
+        if want_forces:
+            forces = do("sum", coefficient[:, :, None] * vectors, axis=1)
+        if want_stress:
+            virial = 0.5 * do(
+                "einsum", "nm,nmi,nmj->ij", coefficient, vectors, vectors
+            )
+            stress = virial / do("abs", do("linalg.det", cell))
+        return energy, forces, stress
 
     def energy_arrays(
         self,
@@ -89,96 +173,10 @@ class EAM(Potential):
         pbc: Any,
         params: dict[str, Any],
     ) -> Any:
-        if table.index.shape[1] == 0:
-            return do("sum", positions * 0.0)
-
-        index = table.index
-        mask = table.mask
-        size = params["size"]
-
-        species_j = species[index]
-        centre = species[:, None]
-        distance = pair_distances(positions, table, cell)
-        distance = do("where", mask, distance, 1.0)
-
-        # phi_a,b(r) = (r * phi)(r) / r
-        inside = do("logical_and", mask, distance < self.cutoff)
-        pair_rows = centre * size + species_j
-        rphi = interp_rows(
-            params["rphi"], pair_rows, distance, 0.0, params["dr"]
+        energy, _, _ = self._eam_terms(
+            positions, species, table, cell, params
         )
-        pair_energy = do("sum", do("where", inside, rphi / distance, 0.0))
-        pair_energy = 0.5 * pair_energy
-
-        # rho_i = sum_j rho_{a_j}(r_ij)
-        density = interp_rows(
-            params["density"], species_j, distance, 0.0, params["dr"]
-        )
-        density = do("sum", do("where", inside, density, 0.0), axis=-1)
-
-        embedding = interp_rows(
-            params["embedded"], species, density, 0.0, params["drho"]
-        )
-        return pair_energy + do("sum", embedding)
-
-
-    def _eam_derivative_terms(
-        self,
-        positions: Any,
-        species: Any,
-        table: NeighborPaddedTable,
-        cell: Any,
-        params: dict[str, Any],
-    ) -> tuple[Any, Any]:
-        if table.index.shape[1] == 0:
-            zeros = do("zeros_like", positions)
-            return zeros, do("zeros", (3, 3), like=positions)
-
-        index = table.index
-        mask = table.mask
-        size = params["size"]
-        species_j = species[index]
-        centre = species[:, None]
-        distance = pair_distances(positions, table, cell)
-        distance = do("where", mask, distance, 1.0)
-        inside = do(
-            "logical_and",
-            mask,
-            do("logical_and", distance < self.cutoff, distance > 0.0),
-        )
-        r_safe = do("where", inside, distance, self.cutoff)
-
-        pair_rows = centre * size + species_j
-        rphi, drphi = interp_rows_with_slope(
-            params["rphi"], pair_rows, r_safe, 0.0, params["dr"]
-        )
-        dphi = drphi / r_safe - rphi / (r_safe * r_safe)
-
-        density_value, density_slope = interp_rows_with_slope(
-            params["density"], species_j, r_safe, 0.0, params["dr"]
-        )
-        density = do("sum", do("where", inside, density_value, 0.0), axis=-1)
-        embedded, d_embedded = interp_rows_with_slope(
-            params["embedded"], species, density, 0.0, params["drho"]
-        )
-        _ = embedded
-        d_embedded_j = d_embedded[index]
-        dE_dr = do("where", inside, dphi, 0.0)
-        dE_dr = dE_dr + do(
-            "where", inside, d_embedded[:, None] * density_slope, 0.0
-        )
-        dE_dr = dE_dr + do(
-            "where", inside, d_embedded_j * density_slope, 0.0
-        )
-        coefficient = do("where", inside, dE_dr / r_safe, 0.0)
-        vectors = pair_vectors(positions, table, cell)
-        forces = do("sum", coefficient[:, :, None] * vectors, axis=1)
-        virial = 0.5 * do(
-            "einsum", "nm,nmi,nmj->ij", coefficient, vectors, vectors
-        )
-        volume = do("abs", do("linalg.det", cell))
-        stress = virial / volume
-        return forces, stress
+        return energy
 
     def evaluate_arrays(  # type: ignore[override]
         self,
@@ -191,43 +189,20 @@ class EAM(Potential):
         *,
         want: tuple[str, ...] = ("energy", "forces", "stress"),
     ) -> dict[str, Any]:
+        energy, forces, stress = self._eam_terms(
+            positions,
+            species,
+            table,
+            cell,
+            params,
+            want_forces="forces" in want,
+            want_stress="stress" in want,
+        )
         out: dict[str, Any] = {}
         if "energy" in want:
-            out["energy"] = self.energy_arrays(
-                positions, species, table, cell, pbc, params
-            )
-        if "forces" in want or "stress" in want:
-            forces, stress = self._eam_derivative_terms(
-                positions, species, table, cell, params
-            )
-            if "forces" in want:
-                out["forces"] = forces
-            if "stress" in want:
-                out["stress"] = stress
+            out["energy"] = energy
+        if forces is not None:
+            out["forces"] = forces
+        if stress is not None:
+            out["stress"] = stress
         return out
-
-    def forces_arrays(  # type: ignore[override]
-        self,
-        positions: Any,
-        species: Any,
-        table: NeighborPaddedTable,
-        cell: Any,
-        pbc: Any,
-        params: dict[str, Any],
-    ) -> Any:
-        return self.evaluate_arrays(
-            positions, species, table, cell, pbc, params, want=("forces",)
-        )["forces"]
-
-    def stress_arrays(  # type: ignore[override]
-        self,
-        positions: Any,
-        species: Any,
-        table: NeighborPaddedTable,
-        cell: Any,
-        pbc: Any,
-        params: dict[str, Any],
-    ) -> Any:
-        return self.evaluate_arrays(
-            positions, species, table, cell, pbc, params, want=("stress",)
-        )["stress"]

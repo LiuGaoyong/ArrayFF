@@ -17,14 +17,16 @@ from typing import Any
 import numpy as np
 
 from arrayff.utils.backend import infer_backend
-from arrayff.utils.dispatch import do, to_backend
+from arrayff.utils.dispatch import device_of, do, dtype_of, to_backend
 
 __all__ = ["interp_rows", "interp_rows_with_slope"]
 
-def _prepare(table: np.ndarray, backend: str) -> np.ndarray:
+def _prepare(table: Any, like: Any, backend: str) -> Any:
     if backend == "numpy":
         return table
-    return to_backend(table, backend)
+    return to_backend(
+        table, backend, dtype=dtype_of(like), device=device_of(like)
+    )
 
 
 def _table_index(x: Any, table: np.ndarray, x0: float, dx: float):
@@ -50,7 +52,7 @@ def interp_rows(
     if table.ndim != 2 or table.shape[1] < 2:
         raise ValueError("interp_rows expects a (R, T>=2) table")
     backend = infer_backend(x)
-    table = _prepare(table, backend)
+    table = _prepare(table, x, backend)
     k, f = _table_index(x, table, x0, dx)
     low = table[rows, k]
     high = table[rows, k + 1]
@@ -68,7 +70,7 @@ def interp_rows_with_slope(
     if table.ndim != 2 or table.shape[1] < 2:
         raise ValueError("interp_rows_with_slope expects a (R, T>=2) table")
     backend = infer_backend(x)
-    table = _prepare(table, backend)
+    table = _prepare(table, x, backend)
     k, f = _table_index(x, table, x0, dx)
     low = table[rows, k]
     high = table[rows, k + 1]

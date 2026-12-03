@@ -1,4 +1,5 @@
 import itertools
+from collections.abc import Callable
 from typing import Literal
 
 import numpy as np
@@ -9,8 +10,7 @@ from ase.neighborlist import _calc_expansion as __ase_calc_expansion
 from ase.neighborlist import build_neighbor_list as __build_neighbor_list_ase
 from ase.neighborlist import neighbor_list as _ase_neighbor_list_3loop
 from numpy.typing import ArrayLike
-from scipy import sparse as sp
-from sklearn.neighbors import NearestNeighbors
+from scipy.spatial import KDTree
 
 from arrayff.utils.exceptions import MissingBackendError
 
@@ -19,59 +19,89 @@ __all__ = [
     "distance_pairs",
 ]
 
+_QueryBallPoint = Callable[
+    [np.ndarray, np.ndarray | None, float, bool],
+    tuple[np.ndarray, np.ndarray, np.ndarray | None],
+]
+
 
 #############################################################
-# sklearn/scipy for `distance_pairs`
-def _sklearn_query_ball_point(
+# scipy KDTree for `distance_pairs`
+def _kdtree_query_ball_point(
     p1: np.ndarray,
     p2: np.ndarray | None = None,
     max_distance: float = float("inf"),
     return_distance: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """Query ball point by distance.
+    """Query ball point by distance with :class:`scipy.spatial.KDTree`.
 
     Args:
         p1 (np.ndarray): The query point or points.
         p2 (np.ndarray): The query point or points.
         max_distance (float): Maximum distance of neighborhoods.
         return_distance (bool, optional): Whether to return distance.
+
+    Returns ``(row, col, distance)`` with ``row`` indexing ``p1`` and ``col``
+    indexing ``p2``; zero-distance pairs are kept.
     """
     p1 = np.asarray(p1, dtype=float)
-    if p2 is None:
-        p2_: np.ndarray = p1
-    else:
-        p2_ = np.asarray(p2, dtype=float)
-    assert isinstance(p2_, np.ndarray)
-    l1, l2 = p1.shape[0], p2_.shape[0]
-    if l1 >= l2:
-        swap = False
-    else:
-        swap, p1, p2_ = True, p2_, p1
-    assert p1.shape[0] >= p2_.shape[0]
-
-    nn = NearestNeighbors()
-    nn.fit(X=p1, y=None)
-    distance = nn.radius_neighbors_graph(
-        X=p2_,
-        radius=float(max_distance),
-        mode="distance" if return_distance else "connectivity",
+    p2_ = p1 if p2 is None else np.asarray(p2, dtype=float)
+    tree1 = KDTree(p1)
+    tree2 = tree1 if p2 is None else KDTree(p2_)
+    pairs = tree1.sparse_distance_matrix(
+        tree2, float(max_distance), output_type="ndarray"
     )
-    m = sp.coo_matrix(distance if swap else distance.T)
-    d = distance.data if return_distance else None
-    assert m.shape == (l1, l2), (
-        f"Invalid shape: {m.shape} "  #
-        f"(expect {l1, l2})"
-    )
-    return m.row, m.col, d
+    row = np.asarray(pairs["i"], dtype=np.int64)
+    col = np.asarray(pairs["j"], dtype=np.int64)
+    d = np.asarray(pairs["v"], dtype=float) if return_distance else None
+    return row, col, d
 
 
-def _sklearn_get_distance_pairs(
+#############################################################
+# sklearn for `distance_pairs`
+def _sklearn_query_ball_point(
+    p1: np.ndarray,
+    p2: np.ndarray | None = None,
+    max_distance: float = float("inf"),
+    return_distance: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Query ball point by distance with scikit-learn's ``NearestNeighbors``.
+
+    Same contract as :func:`_kdtree_query_ball_point`.
+    """
+    try:
+        from sklearn.neighbors import NearestNeighbors
+    except ImportError as exc:
+        raise MissingBackendError(
+            "scikit-learn is required for builder='sklearn'; "
+            "install it with `pip install arrayff[sklearn]`"
+        ) from exc
+    p1 = np.asarray(p1, dtype=float)
+    p2_ = p1 if p2 is None else np.asarray(p2, dtype=float)
+    nn = NearestNeighbors().fit(p2_)
+    graph = nn.radius_neighbors_graph(
+        p1, radius=float(max_distance), mode="distance"
+    ).tocoo()
+    row = np.asarray(graph.row, dtype=np.int64)
+    col = np.asarray(graph.col, dtype=np.int64)
+    d = np.asarray(graph.data, dtype=float) if return_distance else None
+    return row, col, d
+
+
+_QUERIES: dict[str, _QueryBallPoint] = {
+    "scipy": _kdtree_query_ball_point,
+    "sklearn": _sklearn_query_ball_point,
+}
+
+
+def _tree_get_distance_pairs(
     p1: np.ndarray,
     p2: np.ndarray | None = None,
     cell: np.ndarray | Cell | None = None,
     max_distance: float = float("inf"),
     return_distance: bool = True,
     pbc: np.ndarray | None = None,
+    query: _QueryBallPoint = _kdtree_query_ball_point,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     if not isinstance(cell, Cell):
         cell = Cell.new(cell=cell)
@@ -79,18 +109,15 @@ def _sklearn_get_distance_pairs(
         pbc = np.asarray(getattr(cell, "pbc", np.ones(3, dtype=bool)))
     pbc = np.asarray(pbc, dtype=bool)
     if not pbc.any():
-        source, target, dist = _sklearn_query_ball_point(
-            p1=p1,
-            p2=p2,
-            max_distance=max_distance,
-            return_distance=bool(return_distance),
+        source, target, dist = query(
+            p1, p2, max_distance, bool(return_distance)
         )
         shift = np.zeros((len(source), 3), int)
         return source, target, shift, dist
     if not pbc.all():
         raise NotImplementedError(
             "mixed periodic boundary conditions are not supported by the "
-            "sklearn neighbour backend; use backend='ase_3loop'"
+            "scipy/sklearn neighbour backends; use backend='ase_3loop'"
         )
     else:
         assert np.isfinite(max_distance), (
@@ -121,11 +148,8 @@ def _sklearn_get_distance_pairs(
         shift_vectors = np.array(list(itertools.product(*nrange3)), dtype=int)
         arr_p1 = p1_wrapped[None, :, :] + (shift_vectors @ rcell)[:, None, :]
         arr_p1 = arr_p1.reshape(-1, 3)
-        source, target, dist = _sklearn_query_ball_point(
-            p1=arr_p1,
-            p2=p2_wrapped,
-            max_distance=max_distance,
-            return_distance=bool(return_distance),
+        source, target, dist = query(
+            arr_p1, p2_wrapped, max_distance, bool(return_distance)
         )
         image_idx, source = np.divmod(source, l1)
         # The distance vector in the reduced cell is
@@ -172,7 +196,7 @@ def _pymatgen_get_distance_pairs(
     pbc = np.asarray(pbc, dtype=bool)
 
     if not pbc.any():
-        return _sklearn_get_distance_pairs(
+        return _tree_get_distance_pairs(
             p1=p1,
             p2=p2,
             cell=cell,
@@ -237,7 +261,7 @@ def distance_pairs(
     p2: np.ndarray | None = None,
     cell: np.ndarray | Cell | None = None,
     cutoff: float = 6.0,
-    backend: str | Literal["sklearn", "pmg", "pymatgen"] = "sklearn",
+    backend: str | Literal["scipy", "sklearn", "pmg", "pymatgen"] = "scipy",
     pbc: ArrayLike | None = None,
 ) -> tuple[np.ndarray, ...]:
     """Compute distance pairs for two points set.
@@ -289,14 +313,15 @@ def distance_pairs(
     if pbc.any() and not np.isfinite(cutoff):
         raise ValueError("cutoff must be finite for a periodic cell")
 
-    if backend.lower() == "sklearn":
-        i, j, S, d = _sklearn_get_distance_pairs(
+    if backend.lower() in _QUERIES:
+        i, j, S, d = _tree_get_distance_pairs(
             p1=p1,
             p2=p2,
             cell=cell,
             max_distance=cutoff,
             return_distance=bool("d" in quantities),
             pbc=pbc,
+            query=_QUERIES[backend.lower()],
         )
     elif backend.lower() in ("pmg", "pymatgen"):
         j, i, S, d = _pymatgen_get_distance_pairs(
@@ -311,7 +336,7 @@ def distance_pairs(
         #       D = p2[j] - p1[i] + S @ a.cell
     else:
         raise NotImplementedError(
-            f"Invalid backend='{backend}', only 'sklearn',"
+            f"Invalid backend='{backend}', only 'scipy', 'sklearn',"
             " 'pmg' and 'pymatgen' are supported."
         )
     dct = dict(zip("ijS", [i, j, S]))
@@ -344,14 +369,17 @@ def _ase_neighbor_list_kdtree(
         sorted=sorted,
         skin=0,
     )
-    i = np.array([], dtype=int)
-    j = np.array([], dtype=int)
-    S = np.zeros(shape=(0, 3), dtype=int)
+    i_parts: list[np.ndarray] = [np.empty(0, dtype=int)]
+    j_parts: list[np.ndarray] = [np.empty(0, dtype=int)]
+    s_parts: list[np.ndarray] = [np.zeros((0, 3), dtype=int)]
     for idx in indices:
         jj, SS = nl.get_neighbors(idx)
-        j = np.append(j, jj)
-        S = np.vstack([S, SS])
-        i = np.append(i, np.full(len(jj), idx))
+        j_parts.append(np.asarray(jj, dtype=int))
+        s_parts.append(np.asarray(SS, dtype=int).reshape(-1, 3))
+        i_parts.append(np.full(len(jj), idx, dtype=int))
+    i = np.concatenate(i_parts)
+    j = np.concatenate(j_parts)
+    S = np.concatenate(s_parts)
     dct: dict[str, np.ndarray] = {
         "i": i,
         "j": j,
@@ -395,7 +423,7 @@ def _matscipy_neighbor_list(
             p1=a.positions,
             p2=a.positions,
             cutoff=float(cutoff),
-            backend="sklearn",
+            backend="scipy",
             cell=None,
         )
 
@@ -437,6 +465,7 @@ type NeighborListBackendType = (
         "ase_3loop",
         "ase_kdtree",
         "pymatgen",
+        "scipy",
         "sklearn",
     ]
 )
@@ -446,7 +475,7 @@ def neighbor_list(
     quantities: str,
     a: Atoms,
     cutoff: float,
-    backend: NeighborListBackendType = "sklearn",
+    backend: NeighborListBackendType = "scipy",
     self_interaction: bool = False,
     bothways: bool = True,
     sorted: bool = True,
@@ -568,10 +597,10 @@ def neighbor_list(
             self_interaction=self_interaction,
             max_nbins=int(max_nbins),
         )  # type: ignore
-    elif backend in ("sklearn", "pmg", "pymatgen"):
+    elif backend in ("scipy", "sklearn", "pmg", "pymatgen"):
         pbc = np.asarray(a.pbc, dtype=bool)
         if pbc.any() and not pbc.all():
-            # The sklearn/pymatgen wrappers only implement all-periodic or
+            # The scipy/sklearn/pymatgen wrappers only implement all-periodic or
             # non-periodic cells; fall back to ASE for mixed boundary
             # conditions instead of silently treating all axes as periodic.
             if indices is not None:

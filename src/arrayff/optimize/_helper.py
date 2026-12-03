@@ -41,7 +41,6 @@ def call_vib(
     calc: Calculator,
     *,
     ignore_fqmin: float = 10.0,
-    **kwargs,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Vibration atoms (frequencies in cm^-1 & harmonic modes).
 
@@ -78,27 +77,32 @@ def call_vib(
 
 
 def call_optimization(
-    atoms: Atoms,
-    calc: Calculator,
+    atoms: Atoms | NEB,
+    calc: Calculator | None,
     *,
     method: str = "LBFGS",
     max_steps: int = 100,
     fmax: float = 0.01,
+    record_interval: int = 1,
 ) -> OptimizationResult:
-    """Optimize the `ase.Atoms`.
+    """Optimize the `ase.Atoms` (or a NEB band).
 
     Parameters
     ----------
-    atoms : Atoms
-        The atoms to optimize.
-    calc : Calculator
-        The calculator to use.
+    atoms : Atoms | NEB
+        The atoms to optimize. A NEB object must already carry one
+        calculator per image.
+    calc : Calculator | None
+        The calculator to use for ``Atoms``; ignored for a NEB band.
     method : str, optional
         The method to use. Defaults to "LBFGS".
     max_steps : int, optional
         The maximum number of steps. Defaults to 100.
     fmax : float, optional
-        The maximum force. Defaults to 1e-4.
+        The maximum force. Defaults to 0.01.
+    record_interval : int, optional
+        Record every ``record_interval``-th step; the last step is always
+        recorded. Defaults to 1.
 
     Returns:
     -------
@@ -108,37 +112,45 @@ def call_optimization(
     assert method in OPTIMIZE_METHODS, (
         f"Method {method} not found in `ase.optimize`."
     )
+    if record_interval < 1:
+        raise ValueError("record_interval must be a positive integer")
     OPT_CLS: type[Optimizer] = OPTIMIZE_METHODS[method]
     result_lst: list[Atoms] = []
     converged = False
 
-    atoms.calc = calc
-    atoms.calc.reset()
+    is_band = isinstance(atoms, (NEB, DyNEB, BaseNEB))
+    if not is_band:
+        if calc is not None:
+            atoms.calc = calc
+        assert atoms.calc is not None, "Please set calculator."
+        atoms.calc.reset()
     optimizer: Optimizer = OPT_CLS(atoms)
-    optimizer.attach(
-        _trajectory_record,
-        container=result_lst,
-        object=optimizer,
-        interval=1,
-    )
-    try:
-        for _ in range(max_steps):
-            converged = optimizer.run(steps=1, fmax=fmax)
-            # Check for infinite/NaN positions (handle both Atoms and NEB)
-            if hasattr(atoms, "images"):
-                arr = [img.positions for img in atoms.images]  # type: ignore
-                positions = np.concatenate(arr)
-            else:
-                positions = atoms.positions
-            if np.any(np.isinf(positions)):
-                raise RuntimeError(_ERR_MSG)
-            if np.any(np.isnan(positions)):
-                raise RuntimeError(_ERR_MSG)
-            if converged:
-                break
-    except RuntimeError as e:
-        converged = False
-        raise e
+    recorded_at = [-1]
+
+    def record() -> None:
+        if optimizer.nsteps == recorded_at[0]:
+            return
+        _trajectory_record(container=result_lst, object=optimizer)
+        recorded_at[0] = optimizer.nsteps
+
+    def record_every() -> None:
+        if optimizer.nsteps % record_interval == 0:
+            record()
+
+    optimizer.attach(record_every, interval=1)
+    for _ in range(max_steps):
+        converged = optimizer.run(steps=1, fmax=fmax)
+        if is_band:
+            positions = np.concatenate(
+                [img.positions for img in atoms.images]  # type: ignore[union-attr]
+            )
+        else:
+            positions = atoms.positions
+        if not np.all(np.isfinite(positions)):
+            raise RuntimeError(_ERR_MSG)
+        if converged:
+            break
+    record()
     return OptimizationResult(
         converged=converged,
         lst=result_lst,

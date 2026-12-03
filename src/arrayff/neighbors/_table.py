@@ -1,7 +1,7 @@
 """Neighbour tables in a backend friendly, statically shaped form.
 
 Kernels need fixed shape neighbour arrays so that JAX can trace them, while
-:mod:`arrayff.neighborlist` (sklearn backend by default) returns the usual
+:mod:`arrayff.neighbors` (scipy ``KDTree`` by default) returns the usual
 flat ``(i, j, S)`` edge list. This module converts one into the other with
 vectorised numpy operations only: no Python loop over atoms or pairs.
 """
@@ -11,7 +11,7 @@ from __future__ import annotations
 import dataclasses as dc
 from abc import ABC, abstractmethod
 from functools import cached_property
-from typing import Literal, Self, override
+from typing import Any, Literal, Self, override
 
 import numpy as np
 from ase import Atoms
@@ -19,7 +19,7 @@ from numpy.typing import DTypeLike
 
 from arrayff.neighbors._list import NeighborListBackendType, neighbor_list
 from arrayff.utils.backend import infer_backend
-from arrayff.utils.dispatch import do, to_backend, to_numpy
+from arrayff.utils.dispatch import device_of, do, to_backend, to_numpy
 
 __all__ = ["NeighborPaddedTable", "NeighborEdgeList"]
 
@@ -49,10 +49,12 @@ class NeighborListABC(ABC):
             values[name] = array.astype(bool if name == "mask" else dtype)
         return self.__class__(**values)
 
-    def to_backend(self, backend: str, dtype: DTypeLike = int) -> Self:
-        """Return a copy whose arrays live on `backend`."""
+    def to_backend(
+        self, backend: str, dtype: DTypeLike = int, device: Any = None
+    ) -> Self:
+        """Return a copy whose arrays live on `backend` (and `device`)."""
         current = infer_backend(self._first_array())
-        if current == backend:
+        if current == backend and device is None:
             return self
         if current != "numpy":
             # Detach from the current backend first (torch/jax -> numpy).
@@ -64,13 +66,13 @@ class NeighborListABC(ABC):
             )
             if backend == "numpy":
                 return detached
-            return detached.to_backend(backend, dtype=dtype)
+            return detached.to_backend(backend, dtype=dtype, device=device)
         obj = self.astype(dtype=dtype)
         if backend == "numpy":
             return obj
         return self.__class__(
             **{
-                name: to_backend(getattr(obj, name), backend)
+                name: to_backend(getattr(obj, name), backend, device=device)
                 for name in self.__dataclass_fields__
             }
         )
@@ -88,7 +90,7 @@ class NeighborListABC(ABC):
         cutoff: float,
         *,
         backend: str | Literal["numpy", "jax", "torch"] = "numpy",
-        builder: NeighborListBackendType = "sklearn",
+        builder: NeighborListBackendType = "scipy",
         **kwargs,
     ) -> Self:
         pass
@@ -147,10 +149,11 @@ class NeighborEdgeList(NeighborListABC):
         cutoff: float,
         *,
         backend: str | Literal["numpy", "jax", "torch"] = "numpy",
-        builder: NeighborListBackendType = "sklearn",
+        builder: NeighborListBackendType = "scipy",
+        device: Any = None,
         **kwargs,
     ) -> Self:
-        """Build a padded neighbour table for ``atoms``.
+        """Build a flat neighbour edge list for ``atoms``.
 
         Parameters
         ----------
@@ -159,8 +162,10 @@ class NeighborEdgeList(NeighborListABC):
         backend:
             Backend to use for the table. Defaults to ``"numpy"``.
         builder:
-            Neighbour list implementation, ``"sklearn"`` (default) or any other
-            backend supported by :func:`arrayff.neighborlist.neighbor_list`.
+            Neighbour list implementation, ``"scipy"`` (default) or any other
+            backend supported by :func:`arrayff.neighbors.neighbor_list`.
+        device:
+            Device of the torch/JAX arrays.
         """
         if not isinstance(atoms, Atoms):
             raise TypeError(
@@ -169,7 +174,7 @@ class NeighborEdgeList(NeighborListABC):
             )
         n_atoms = len(atoms)
         if n_atoms == 0 or cutoff <= 0.0:
-            return cls.empty().to_backend(backend)
+            return cls.empty().to_backend(backend, device=device)
         i, j, shift = neighbor_list(
             "ijS",
             a=atoms,
@@ -189,7 +194,7 @@ class NeighborEdgeList(NeighborListABC):
                 shift_z=z,
             )
             .astype(int)
-            .to_backend(backend)
+            .to_backend(backend, device=device)
         )
 
     def to_padded(
@@ -201,14 +206,17 @@ class NeighborEdgeList(NeighborListABC):
         """Return a padded view of this edge list.
 
         The conversion is a pure table operation (integer indices only);
-        values are copied to the current backend afterwards.
+        values are copied to the current backend and device afterwards.
         """
         backend = infer_backend(self.source)
+        device = device_of(self.source)
         source = np.asarray(to_numpy(self.source), dtype=np.int64)
         target = np.asarray(to_numpy(self.target), dtype=np.int64)
         shift = np.asarray(to_numpy(self.shift), dtype=np.int64)
         if len(source) == 0:
-            return NeighborPaddedTable.empty(n_atoms).to_backend(backend)
+            return NeighborPaddedTable.empty(n_atoms).to_backend(
+                backend, device=device
+            )
 
         counts = np.bincount(source, minlength=n_atoms)
         width = int(np.max(counts, initial=0))
@@ -232,7 +240,7 @@ class NeighborEdgeList(NeighborListABC):
         table_shift[rows, cols] = shift[order]
         mask[rows, cols] = True
         table = NeighborPaddedTable(index=index, shift=table_shift, mask=mask)
-        return table.to_backend(backend)
+        return table.to_backend(backend, device=device)
 
 
 @dc.dataclass(frozen=True)
@@ -296,8 +304,9 @@ class NeighborPaddedTable(NeighborListABC):
         cutoff: float,
         *,
         backend: str | Literal["numpy", "jax", "torch"] = "numpy",
-        builder: NeighborListBackendType = "sklearn",
+        builder: NeighborListBackendType = "scipy",
         max_neighbors: int | None = None,
+        device: Any = None,
         **kwargs,
     ) -> Self:
         """Build a padded neighbour table for ``atoms``.
@@ -309,62 +318,18 @@ class NeighborPaddedTable(NeighborListABC):
         backend:
             Backend to use for the table. Defaults to ``"numpy"``.
         builder:
-            Neighbour list implementation, ``"sklearn"`` (default) or any other
-            backend supported by :func:`arrayff.neighborlist.neighbor_list`.
+            Neighbour list implementation, ``"scipy"`` (default) or any other
+            backend supported by :func:`arrayff.neighbors.neighbor_list`.
         max_neighbors:
             Fixed second dimension of the table. Required for JAX when the shape
             must stay constant between calls; defaults to the largest neighbour
             count found.
         """
-        if not isinstance(atoms, Atoms):
-            raise TypeError(
-                f"Expected an ase.Atoms instance,"  #
-                f" but got {type(atoms).__name__}."
-            )
-        n_atoms = len(atoms)
-        if n_atoms == 0 or cutoff <= 0.0:
-            return cls.empty(n_atoms).to_backend(backend)
-        i, j, shift = neighbor_list(
-            "ijS",
-            a=atoms,
-            backend=builder,
-            cutoff=float(cutoff),
-            self_interaction=False,
-            bothways=True,
-            sorted=False,
+        edges = NeighborEdgeList.from_ase(atoms, cutoff, builder=builder)
+        table = edges.to_padded(len(atoms), max_neighbors=max_neighbors)
+        return table.to_backend(  # type: ignore[return-value]
+            backend, device=device
         )
-        i = np.asarray(i, dtype=np.int64)
-        j = np.asarray(j, dtype=np.int64)
-        shift = np.asarray(shift, dtype=np.int64)
-        if len(i) == 0:
-            return cls.empty(n_atoms).to_backend(backend)
-
-        counts = np.bincount(i, minlength=n_atoms)
-        width = int(np.max(counts, initial=0))
-        if max_neighbors is not None:
-            if int(max_neighbors) < width:
-                raise ValueError(
-                    f"max_neighbors={max_neighbors} is smaller than the "
-                    f"largest "
-                    f"neighbour count ({width})."
-                )
-            width = int(max_neighbors)
-
-        # Vectorised grouping: sort by centre atom, then compute each entry's
-        # column inside its row from the running offsets.
-        order = np.argsort(i, kind="stable")
-        rows = i[order]
-        offsets = np.concatenate(([0], np.cumsum(counts)[:-1]))
-        cols = np.arange(len(order), dtype=np.int64) - offsets[rows]
-
-        index = np.zeros((n_atoms, width), dtype=np.int64)
-        table_shift = np.zeros((n_atoms, width, 3), dtype=np.int64)
-        mask = np.zeros((n_atoms, width), dtype=bool)
-        index[rows, cols] = j[order]
-        table_shift[rows, cols] = shift[order]
-        mask[rows, cols] = True
-        table = cls(index=index, shift=table_shift, mask=mask)
-        return table.to_backend(backend)
 
     def to_edgelist(self) -> NeighborEdgeList:
         """Flatten the padded table into an edge list (numpy tables only)."""

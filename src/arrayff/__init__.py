@@ -7,6 +7,8 @@ never import a concrete array library.
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version
+
 from arrayff import utils
 from arrayff.electrostatics import QEq
 from arrayff.potentials import (
@@ -16,7 +18,10 @@ from arrayff.potentials import (
     get_potential,
 )
 
-__version__ = "0.0.1"
+try:
+    __version__ = version("arrayff")
+except PackageNotFoundError:  # pragma: no cover - source tree without install
+    __version__ = "0.0.0+unknown"
 
 __all__ = [
     "CompositePotential",

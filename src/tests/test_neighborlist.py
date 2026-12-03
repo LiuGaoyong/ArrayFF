@@ -6,28 +6,51 @@ from ase.build import fcc111, molecule
 from arrayff.neighbors._list import (
     _ase_neighbor_list_3loop,
     _ase_neighbor_list_kdtree,
+    _kdtree_query_ball_point,
     _sklearn_query_ball_point,
     distance_pairs,
     neighbor_list,
 )
 
 _LST_2 = ["vesin", "matscipy"]
-_LST_1 = ["pymatgen", "sklearn"]
+_LST_1 = ["pymatgen", "scipy", "sklearn"]
 
 
-def test_sklearn_query_ball_point() -> None:
+def test_kdtree_query_ball_point() -> None:
     rng = np.random.default_rng(0)
     arr0 = rng.random((10, 3))
     arr1 = rng.random((3, 3))
     max_distance = 0.5
-    i, j, _ = _sklearn_query_ball_point(arr0, arr1, max_distance)
-    print("", i, j, sep="\n")
+    i, j, d = _kdtree_query_ball_point(arr0, arr1, max_distance, True)
     assert i.max() < len(arr0)
     assert j.max() < len(arr1)
+    np.testing.assert_allclose(d, np.linalg.norm(arr0[i] - arr1[j], axis=1))
+    brute = np.linalg.norm(arr0[:, None] - arr1[None], axis=-1) <= 0.5
+    assert len(i) == int(brute.sum())
+
+
+def test_sklearn_matches_scipy() -> None:
+    pytest.importorskip("sklearn")
+    rng = np.random.default_rng(1)
+    arr0 = rng.random((12, 3))
+    arr1 = rng.random((5, 3))
+    for p2 in (None, arr1):
+        ref = _kdtree_query_ball_point(arr0, p2, 0.6, True)
+        new = _sklearn_query_ball_point(arr0, p2, 0.6, True)
+        key = lambda r: np.lexsort((r[1], r[0]))  # noqa: E731
+        for a, b in zip(ref, new):
+            np.testing.assert_allclose(a[key(ref)], b[key(new)])
+    atoms = fcc111("Cu", [2, 2, 1], vacuum=10, orthogonal=True, periodic=True)
+    for a, b in zip(
+        neighbor_list("ijSd", atoms, 3.0, backend="scipy"),
+        neighbor_list("ijSd", atoms, 3.0, backend="sklearn"),
+    ):
+        np.testing.assert_allclose(a, b)
 
 
 @pytest.mark.parametrize("backend", _LST_1)
 def test_distance_pairs_atoms(backend: str) -> None:
+    pytest.importorskip(backend)
     atoms = fcc111(
         "Cu",
         [6, 8, 1],

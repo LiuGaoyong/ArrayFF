@@ -24,11 +24,29 @@ def test_table_is_cached_for_unchanged_geometry():
 
 def test_table_is_rebuilt_after_displacement():
     atoms = _atoms()
-    calc = EMT()
+    calc = EMT(skin=0.0)
     first = calc._table(atoms)
     atoms.positions[0, 0] += 0.05
     second = calc._table(atoms)
     assert second is not first
+
+
+def test_default_skin_reuses_table():
+    atoms = _atoms()
+    calc = EMT()
+    assert calc.skin == 0.5
+    first = calc._table(atoms)
+    atoms.positions[0, 0] += 0.05
+    assert calc._table(atoms) is first
+
+
+def test_skin_zero_matches_default_skin():
+    atoms = _atoms()
+    atoms.rattle(0.05, seed=1)
+    a = EMT(skin=0.0).energy_and_forces(atoms)
+    b = EMT().energy_and_forces(atoms)
+    assert a[0] == pytest.approx(b[0], rel=1e-12)
+    np.testing.assert_allclose(a[1], b[1], atol=1e-12)
 
 
 def test_clear_cache():
@@ -39,11 +57,11 @@ def test_clear_cache():
     assert calc._table(atoms) is not first
 
 
-@pytest.mark.parametrize("builder", ["vesin", "matscipy"])
-def test_alternative_builders_match_sklearn(builder):
+@pytest.mark.parametrize("builder", ["vesin", "matscipy", "sklearn"])
+def test_alternative_builders_match_scipy(builder):
     pytest.importorskip(builder)
     atoms = _atoms()
-    reference = NeighborPaddedTable.from_ase(atoms, 6.0, builder="sklearn")
+    reference = NeighborPaddedTable.from_ase(atoms, 6.0, builder="scipy")
     other = NeighborPaddedTable.from_ase(atoms, 6.0, builder=builder)
     assert other.index.shape == reference.index.shape
     assert int(other.mask.sum()) == int(reference.mask.sum())

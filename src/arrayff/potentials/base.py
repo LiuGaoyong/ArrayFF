@@ -20,13 +20,22 @@ from ase import Atoms
 from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
 from arrayff.utils import ad
 from arrayff.utils.ase import atoms_to_arrays, species_of
-from arrayff.utils.dispatch import do, to_backend, to_numpy
+from arrayff.utils.dispatch import to_backend, to_numpy
 from arrayff.utils.exceptions import ScopeError
-from arrayff.utils.jit import autojit
+from arrayff.utils.jit import FAILED, KernelCache, autojit
+from arrayff.utils.stress import stress_autodiff, stress_finite_difference
 
 __all__ = ["Potential", "PotentialBase"]
 
 _METHODS = ("analytic", "autodiff", "finite-difference")
+
+
+def _signature(arrays: tuple[Any, ...]) -> tuple:
+    """Shape/dtype key of ``arrays`` without copying device data to host."""
+    return tuple(
+        (tuple(getattr(a, "shape", ())), str(getattr(a, "dtype", type(a))))
+        for a in arrays
+    )
 
 
 class PotentialBase(abc.ABC):
@@ -41,17 +50,29 @@ class PotentialBase(abc.ABC):
         *,
         backend: str = "numpy",
         dtype: Any = None,
+        device: Any = None,
         jit: bool = False,
         method: str = "analytic",
     ) -> None:
+        if backend == "numpy" and device not in (None, "cpu"):
+            raise ValueError(
+                f"the numpy backend runs on the CPU only, got device={device!r}"
+            )
         self.backend = backend
         self.dtype = dtype
+        self.device = device
         self.jit = bool(jit)
         if method not in _METHODS:
             raise ValueError(
                 f"method must be one of {_METHODS}, got {method!r}"
             )
         self.method = method
+
+    def _to_backend(self, value: Any) -> Any:
+        """Place ``value`` on this potential's backend, dtype and device."""
+        return to_backend(
+            value, self.backend, dtype=self.dtype, device=self.device
+        )
 
     # -- evaluation ----------------------------------------------------------
     @abc.abstractmethod
@@ -122,12 +143,19 @@ class Potential(PotentialBase):
     backend:
         ``"numpy"`` (default), ``"torch"`` or ``"jax"``.
     dtype:
-        Floating point dtype used when converting the ``Atoms`` positions.
+        Floating point dtype of positions, cell and parameters.
+    device:
+        Device for torch/JAX arrays (e.g. ``"cuda"``); ``None`` keeps the
+        backend default.
     max_neighbors:
         Fixed neighbour-table width; required to keep shapes static for JAX.
     builder:
-        Neighbour list implementation: ``"sklearn"`` (default), ``"vesin"``,
-        ``"matscipy"``, ``"pymatgen"`` or ``"ase_kdtree"``.
+        Neighbour list implementation: ``"scipy"`` (default), ``"sklearn"``,
+        ``"vesin"``, ``"matscipy"``, ``"pymatgen"`` or ``"ase_kdtree"``.
+    skin:
+        Verlet skin in Angstrom. The table is built with ``cutoff + skin`` and
+        reused until some atom moved more than ``skin / 2``. ``0`` rebuilds
+        whenever the positions change.
     jit:
         Compile the array level kernels with :func:`arrayff.utils.jit`.
     method:
@@ -143,14 +171,19 @@ class Potential(PotentialBase):
         *,
         backend: str = "numpy",
         dtype: Any = None,
+        device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "sklearn",
-        skin: float = 0.0,
+        builder: str = "scipy",
+        skin: float = 0.5,
         jit: bool = False,
         method: str = "analytic",
     ) -> None:
         super().__init__(
-            backend=backend, dtype=dtype, jit=jit, method=method
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            jit=jit,
+            method=method,
         )
         self.cutoff = float(cutoff)
         self.max_neighbors = max_neighbors
@@ -161,7 +194,7 @@ class Potential(PotentialBase):
         self._table_static: tuple | None = None
         self._table_positions: np.ndarray | None = None
         self._table_cache: NeighborPaddedTable | NeighborEdgeList | None = None
-        self._jit_cache: dict[tuple, Any] = {}
+        self._jit_cache = KernelCache()
 
     # -- to be implemented by subclasses ---------------------------------------
     @abc.abstractmethod
@@ -180,6 +213,11 @@ class Potential(PotentialBase):
     ) -> Any:
         """Return the total energy as a scalar array."""
 
+    def _overrides_evaluate_arrays(self) -> bool:
+        return (
+            type(self).evaluate_arrays is not Potential.evaluate_arrays
+        )
+
     def forces_arrays(
         self,
         positions: Any,
@@ -189,9 +227,13 @@ class Potential(PotentialBase):
         pbc: Any,
         params: Any,
     ) -> Any:
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement analytic forces"
-        )
+        if not self._overrides_evaluate_arrays():
+            raise NotImplementedError(
+                f"{type(self).__name__} does not implement analytic forces"
+            )
+        return self.evaluate_arrays(
+            positions, species, table, cell, pbc, params, want=("forces",)
+        )["forces"]
 
     def stress_arrays(
         self,
@@ -202,9 +244,13 @@ class Potential(PotentialBase):
         pbc: Any,
         params: Any,
     ) -> Any:
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement analytic stress"
-        )
+        if not self._overrides_evaluate_arrays():
+            raise NotImplementedError(
+                f"{type(self).__name__} does not implement analytic stress"
+            )
+        return self.evaluate_arrays(
+            positions, species, table, cell, pbc, params, want=("stress",)
+        )["stress"]
 
     def evaluate_arrays(
         self,
@@ -246,9 +292,9 @@ class Potential(PotentialBase):
     def _context(self, atoms: Atoms) -> tuple:
         elements, species_np = species_of(atoms.numbers)
         positions, _, cell, pbc = atoms_to_arrays(
-            atoms, self.backend, self.dtype
+            atoms, self.backend, self.dtype, self.device
         )
-        species = to_backend(species_np, self.backend)
+        species = self._to_backend(species_np)
         table = self._table(atoms)
         return (
             positions,
@@ -271,6 +317,7 @@ class Potential(PotentialBase):
             self.builder,
             self.backend,
             self.skin,
+            str(self.device),
         )
 
     def _table(self, atoms: Atoms) -> NeighborPaddedTable | NeighborEdgeList:
@@ -310,6 +357,7 @@ class Potential(PotentialBase):
             max_neighbors=self.max_neighbors,
             backend=self.backend,
             builder=self.builder,
+            device=self.device,
         )
 
     def clear_cache(self) -> None:
@@ -331,7 +379,7 @@ class Potential(PotentialBase):
     def _as_jit_arg(self, value: Any) -> Any:
         if isinstance(value, (np.ndarray,)) or hasattr(value, "shape"):
             return value
-        return to_backend(np.asarray(value), self.backend)
+        return self._to_backend(np.asarray(value))
 
     def _table_arrays(
         self, table: NeighborPaddedTable | NeighborEdgeList
@@ -381,13 +429,15 @@ class Potential(PotentialBase):
         key = (
             kind,
             want,
-            tuple(tuple(np.shape(a)) for a in table_arrays),
-            tuple(tuple(np.shape(a)) for a in param_arrays),
-            tuple(np.asarray(a).dtype.str for a in table_arrays),
-            tuple(np.asarray(a).dtype.str for a in param_arrays),
-            tuple(np.shape(positions)),
+            _signature(table_arrays),
+            _signature(param_arrays),
+            _signature((positions,)),
         )
         compiled = self._jit_cache.get(key)
+        if compiled is FAILED:
+            return self.evaluate_arrays(
+                positions, species, table, cell, pbc, params, want=want
+            )
         if compiled is None:
             n_table = len(table_arrays)
 
@@ -427,8 +477,7 @@ class Potential(PotentialBase):
                 RuntimeWarning,
                 stacklevel=2,
             )
-            self._jit_cache[key] = None
-            self.jit = False
+            self._jit_cache[key] = FAILED
             return self.evaluate_arrays(
                 positions, species, table, cell, pbc, params, want=want
             )
@@ -453,11 +502,13 @@ class Potential(PotentialBase):
             self.backend,
             kind,
             want,
-            tuple(tuple(np.shape(a)) for a in table_arrays),
-            tuple(tuple(np.shape(a)) for a in param_arrays),
-            tuple(np.shape(positions)),
+            _signature(table_arrays),
+            _signature(param_arrays),
+            _signature((positions,)),
         )
         compiled = self._jit_cache.get(key)
+        if compiled is FAILED:
+            return None
         if compiled is None:
             n_table = len(table_arrays)
 
@@ -521,7 +572,7 @@ class Potential(PotentialBase):
                 RuntimeWarning,
                 stacklevel=2,
             )
-            self._jit_cache[key] = None
+            self._jit_cache[key] = FAILED
             return None
         if len(want) == 1 and want[0] == "forces":
             assert forces is not None
@@ -634,38 +685,13 @@ class Potential(PotentialBase):
         volume: float,
     ) -> Any:
         """Differentiate the energy with respect to an affine strain."""
-        basis = np.zeros((6, 3, 3), dtype=float)
-        basis[0, 0, 0] = 1.0
-        basis[1, 1, 1] = 1.0
-        basis[2, 2, 2] = 1.0
-        for index, (a, b) in enumerate(((1, 2), (0, 2), (0, 1))):
-            basis[3 + index, a, b] = 1.0
-            basis[3 + index, b, a] = 1.0
-        basis_b = to_backend(basis, self.backend)
-        zero = do("zeros", (6,), like=positions)
 
-        def energy(strain_params: Any) -> Any:
-            strain = do("einsum", "k,kij->ij", strain_params, basis_b)
-            eye = do("eye", 3, like=positions)
-            deform = eye + strain
-            moved = do("matmul", positions, deform)
-            deformed_cell = do("matmul", cell, deform)
+        def energy(moved: Any, deformed_cell: Any) -> Any:
             return self.energy_arrays(
                 moved, species, table, deformed_cell, pbc, params
             )
 
-        derivative = to_numpy(ad.jacrev(energy)(zero))
-        derivative = np.asarray(derivative, dtype=float)
-        factors = np.array([1.0, 1.0, 1.0, 0.5, 0.5, 0.5])
-        d = derivative * factors
-        sigma = np.array(
-            [
-                [d[0], d[5], d[4]],
-                [d[5], d[1], d[3]],
-                [d[4], d[3], d[2]],
-            ]
-        )
-        return sigma / volume
+        return stress_autodiff(energy, positions, cell, volume, self.backend)
 
     def _evaluate_finite_difference(
         self, atoms: Atoms, properties: tuple[str, ...]
@@ -684,37 +710,11 @@ class Potential(PotentialBase):
     def _stress_finite_difference(
         self, atoms: Atoms, step: float = 1e-5
     ) -> np.ndarray:
-        volume = float(atoms.get_volume())
-        positions = np.asarray(atoms.positions, dtype=np.float64)
-        cell = np.asarray(atoms.cell.array, dtype=np.float64)
-        identity = np.eye(3)
-        voigt = ((0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1))
-        derivative = np.zeros(6)
-        try:
+        def energy(moved: Atoms) -> float:
             self.clear_cache()
-            for index, (a, b) in enumerate(voigt):
-                for sign in (1.0, -1.0):
-                    strain = np.zeros((3, 3))
-                    strain[a, b] = sign * step
-                    if a != b:
-                        strain[b, a] = sign * step
-                    moved = atoms.copy()
-                    moved.set_cell(
-                        cell @ (identity + strain), scale_atoms=False
-                    )
-                    moved.positions = positions @ (identity + strain)
-                    self.clear_cache()
-                    energy = self.energy(moved, method="analytic")
-                    derivative[index] += sign * energy / (2.0 * step)
-                if a != b:
-                    derivative[index] *= 0.5
+            return self.energy(moved, method="analytic")
+
+        try:
+            return stress_finite_difference(energy, atoms, step)
         finally:
             self.clear_cache()
-        sigma = derivative / volume
-        return np.array(
-            [
-                [sigma[0], sigma[5], sigma[4]],
-                [sigma[5], sigma[1], sigma[3]],
-                [sigma[4], sigma[3], sigma[2]],
-            ]
-        )

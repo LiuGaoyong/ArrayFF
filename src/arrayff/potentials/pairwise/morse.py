@@ -10,7 +10,6 @@ from arrayff.potentials.pairwise.base import PairwisePotential
 from arrayff.potentials.pairwise.forms import Morse as MorseForm
 from arrayff.potentials.pairwise.params import PairParameters
 from arrayff.potentials.registry import register_potential
-from arrayff.utils.dispatch import to_backend
 
 __all__ = ["Morse"]
 
@@ -45,9 +44,10 @@ class Morse(PairwisePotential):
         layout: str = "edges",
         backend: str = "numpy",
         dtype: Any = None,
+        device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "sklearn",
-        skin: float = 0.0,
+        builder: str = "scipy",
+        skin: float = 0.5,
         jit: bool = False,
         method: str = "analytic",
     ) -> None:
@@ -58,6 +58,7 @@ class Morse(PairwisePotential):
             layout=layout,
             backend=backend,
             dtype=dtype,
+            device=device,
             max_neighbors=max_neighbors,
             builder=builder,
             skin=skin,
@@ -88,7 +89,7 @@ class Morse(PairwisePotential):
         return PairParameters(
             elements=np.asarray(elements, dtype=np.int64),
             values={
-                name: to_backend(value, self.backend)
+                name: self._to_backend(value)
                 for name, value in values.items()
             },
             mixing={

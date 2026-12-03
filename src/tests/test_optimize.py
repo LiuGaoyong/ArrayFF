@@ -180,6 +180,85 @@ def test_call_neb_raw():
     assert len(result.lst) > 0
 
 
+def test_neb_passes_fmax_to_dyneb(monkeypatch):
+    """DyNEB must use the optimizer fmax, not its own 0.05 default."""
+    import arrayff.optimize._neb as neb_module
+
+    captured = {}
+    real = neb_module.DyNEB
+
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(neb_module, "DyNEB", spy)
+    images = [_ar_cluster() for _ in range(3)]
+    images[-1].positions[0] += 2.0
+    call_neb_raw(
+        images,
+        _lj_calc(),
+        climb=False,
+        max_steps=1,
+        fmax=0.02,
+        method4interpolate="linear",
+    )
+    assert captured["fmax"] == 0.02
+
+
+def test_call_dimer_without_mask():
+    """mask=None with parse_mask_from_atoms=False moves every atom."""
+    atoms = _ar_cluster()
+    atoms.positions[0] += 0.5
+    result = call_dimer(
+        atoms,
+        _lj_calc(),
+        parse_mask_from_atoms=False,
+        max_steps=2,
+        fmax=0.1,
+        logfile=None,
+    )
+    assert isinstance(result, DimerResult)
+
+
+def test_record_interval_keeps_last_step():
+    full = call_optimization(
+        molecule("C6H6"), EMT(), fmax=1e-4, record_interval=1
+    )
+    sparse = call_optimization(
+        molecule("C6H6"), EMT(), fmax=1e-4, record_interval=4
+    )
+    assert sparse.converged
+    assert len(sparse.lst) < len(full.lst)
+    np.testing.assert_allclose(
+        sparse.latest.positions, full.latest.positions, atol=1e-12
+    )
+    with pytest.raises(ValueError, match="record_interval"):
+        call_optimization(molecule("H2O"), EMT(), record_interval=0)
+
+
+def test_neb_latest_without_convergence():
+    images = [_ar_cluster() for _ in range(3)]
+    images[-1].positions[0] += 2.0
+    result = call_neb_raw(
+        images,
+        _lj_calc(),
+        climb=False,
+        max_steps=1,
+        fmax=1e-6,
+        method4interpolate="linear",
+    )
+    assert not result.converged
+    assert len(result.latest) == 3
+
+
+def test_version_matches_metadata():
+    from importlib.metadata import version
+
+    import arrayff
+
+    assert arrayff.__version__ == version("arrayff")
+
+
 def test_optimize_methods() -> None:
     for k, cls in OPTIMIZE_METHODS.items():
         print(k, cls)

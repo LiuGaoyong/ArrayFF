@@ -11,7 +11,6 @@ from arrayff.potentials.pairwise.forms import GeneralizedLJ
 from arrayff.potentials.pairwise.lj_kim import KIM_LJ_PARAMETERS
 from arrayff.potentials.pairwise.params import PairParameters
 from arrayff.potentials.registry import register_potential
-from arrayff.utils.dispatch import to_backend
 
 __all__ = ["KIM_LJ_PARAMETERS", "LennardJones"]
 
@@ -55,9 +54,10 @@ class LennardJones(PairwisePotential):
         layout: str = "edges",
         backend: str = "numpy",
         dtype: Any = None,
+        device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "sklearn",
-        skin: float = 0.0,
+        builder: str = "scipy",
+        skin: float = 0.5,
         jit: bool = False,
         method: str = "analytic",
     ) -> None:
@@ -91,6 +91,7 @@ class LennardJones(PairwisePotential):
             layout=layout,
             backend=backend,
             dtype=dtype,
+            device=device,
             max_neighbors=max_neighbors,
             builder=builder,
             skin=skin,
@@ -100,6 +101,20 @@ class LennardJones(PairwisePotential):
         self.sigma = sigma
         self.epsilon = epsilon
         self.mixing = mixing
+
+    def _cutoff_for(self, atoms) -> float:
+        """Largest pair cutoff among the elements present in ``atoms``.
+
+        The KIM model mixes per element cutoffs arithmetically, so the
+        largest element cutoff bounds every pair cutoff.
+        """
+        if not self.kim:
+            return self.cutoff
+        numbers = np.unique(np.asarray(atoms.numbers, dtype=np.int64))
+        try:
+            return max(KIM_LJ_PARAMETERS[int(z)][0] for z in numbers)
+        except (KeyError, ValueError):
+            return self.cutoff
 
     def element_parameters(self, elements: np.ndarray) -> PairParameters:
         if self.kim:
@@ -126,9 +141,9 @@ class LennardJones(PairwisePotential):
         return PairParameters(
             elements=np.asarray(elements, dtype=np.int64),
             values={
-                name: to_backend(value, self.backend)
+                name: self._to_backend(value)
                 for name, value in values.items()
             },
             mixing=self.mixing,
-            cutoff=None if cutoff is None else to_backend(cutoff, self.backend),
+            cutoff=None if cutoff is None else self._to_backend(cutoff),
         )

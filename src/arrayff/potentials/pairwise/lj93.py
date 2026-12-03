@@ -10,7 +10,6 @@ from arrayff.potentials.pairwise.base import PairwisePotential
 from arrayff.potentials.pairwise.forms import GeneralizedLJ
 from arrayff.potentials.pairwise.params import PairParameters
 from arrayff.potentials.registry import register_potential
-from arrayff.utils.dispatch import to_backend
 
 __all__ = ["LennardJones93"]
 
@@ -44,9 +43,10 @@ class LennardJones93(PairwisePotential):
         layout: str = "edges",
         backend: str = "numpy",
         dtype: Any = None,
+        device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "sklearn",
-        skin: float = 0.0,
+        builder: str = "scipy",
+        skin: float = 0.5,
         jit: bool = False,
         method: str = "analytic",
     ) -> None:
@@ -57,6 +57,7 @@ class LennardJones93(PairwisePotential):
             layout=layout,
             backend=backend,
             dtype=dtype,
+            device=device,
             max_neighbors=max_neighbors,
             builder=builder,
             skin=skin,
@@ -77,8 +78,8 @@ class LennardJones93(PairwisePotential):
         return PairParameters(
             elements=np.asarray(elements, dtype=np.int64),
             values={
-                "r0": to_backend(r0, self.backend),
-                "depth": to_backend(depth, self.backend),
+                "r0": self._to_backend(r0),
+                "depth": self._to_backend(depth),
             },
             mixing=self.mixing,
             cutoff=None,
