@@ -63,9 +63,9 @@ def get_function(backend: str, name: str) -> Any:
         module = _FALLBACK_SPECIAL[backend]
         attr = name.removeprefix("scipy.special.")
     else:
-        module, _, attr = (
-            _FALLBACK_MODULES[backend] + "." + name
-        ).rpartition(".")
+        module, _, attr = (_FALLBACK_MODULES[backend] + "." + name).rpartition(
+            "."
+        )
     fn = getattr(importlib.import_module(module), attr)
     _FUNCTIONS[backend, name] = fn
     return fn

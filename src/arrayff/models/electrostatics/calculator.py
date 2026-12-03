@@ -4,4 +4,4 @@ from __future__ import annotations
 
 from arrayff.interfaces.ase import QEqCalculator
 
-__all__ = ['QEqCalculator']
+__all__ = ["QEqCalculator"]

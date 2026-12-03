@@ -8,7 +8,7 @@ from typing import Any
 from arrayff.models.electrostatics.placeholders import EEM, PQEq
 from arrayff.models.electrostatics.qeq import QEq
 
-__all__ = ["EEM", "PQEq", "QEq", "QEqCalculator"]
+__all__ = ["EEM", "PQEq", "QEq", "QEqCalculator"]  # type: ignore
 
 
 def __getattr__(name: str) -> Any:

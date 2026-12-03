@@ -42,15 +42,15 @@ from typing import Any, NamedTuple
 import numpy as np
 from ase import Atoms
 
-from arrayff.models.electrostatics.ewald import ewald_setup
-from arrayff.neighbors._list import neighbor_list
-from arrayff.models.base import Capabilities, PotentialBase
 from arrayff.core import ad
 from arrayff.core.atoms import atoms_to_arrays, species_of
 from arrayff.core.dispatch import do, dtype_of, segment_sum, to_numpy
 from arrayff.core.exceptions import AccuracyWarning, ScopeError
 from arrayff.core.jit import FAILED, KernelCache, autojit
 from arrayff.core.stress import stress_autodiff, stress_finite_difference
+from arrayff.models.base import Capabilities, PotentialBase
+from arrayff.models.electrostatics.ewald import ewald_setup
+from arrayff.neighbors._list import neighbor_list
 
 __all__ = ["KE", "QEq"]
 
@@ -287,10 +287,9 @@ class QEq(PotentialBase):
         alpha = static.alpha
         erfc = do("scipy.special.erfc", alpha * r)
         phi = erfc / r
-        dphi = (
-            -2.0 * alpha / _SQRT_PI * do("exp", -((alpha * r) ** 2)) / r
-            - erfc / (r * r)
-        )
+        dphi = -2.0 * alpha / _SQRT_PI * do(
+            "exp", -((alpha * r) ** 2)
+        ) / r - erfc / (r * r)
         if self.kernel == "gaussian":
             erfc_lam = do("scipy.special.erfc", r / lam)
             phi = phi - erfc_lam / r
@@ -339,9 +338,7 @@ class QEq(PotentialBase):
         geometry = self._real_geometry(positions, cell, arrays)
         phi, _ = self._pair_kernel(geometry[1], static)
         n = positions.shape[0]
-        matrix = do(
-            "reshape", segment_sum(phi, arrays.pair, n * n), (n, n)
-        )
+        matrix = do("reshape", segment_sum(phi, arrays.pair, n * n), (n, n))
         diagonal = arrays.hardness
         if static.periodic:
             alpha = static.alpha
@@ -350,9 +347,9 @@ class QEq(PotentialBase):
             phase = do("matmul", positions, do("transpose", k))
             cos = do("cos", phase)
             sin = do("sin", phase)
-            reciprocal = do(
-                "matmul", cos * weight, do("transpose", cos)
-            ) + do("matmul", sin * weight, do("transpose", sin))
+            reciprocal = do("matmul", cos * weight, do("transpose", cos)) + do(
+                "matmul", sin * weight, do("transpose", sin)
+            )
             matrix = matrix + KE / volume * reciprocal
             # Neutralising background (a constant once sum(q) is fixed).
             matrix = matrix - KE * pi / (volume * alpha * alpha)

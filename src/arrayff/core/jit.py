@@ -8,8 +8,8 @@ contents are Python objects that JAX cannot trace.
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Any
 from collections.abc import Callable
+from typing import Any
 
 #: Marker stored in a :class:`KernelCache` for keys whose compilation failed.
 FAILED = object()
@@ -68,9 +68,7 @@ def jit(
     Only functions written with :func:`arrayff.core.dispatch.do` are traced,
     so kernels must not call backend specific functions directly.
     """
-    return _autoray().autojit(
-        fn, backend=backend, compiler_opts=compiler_opts
-    )
+    return _autoray().autojit(fn, backend=backend, compiler_opts=compiler_opts)
 
 
 def autojit(fn: Callable[..., Any], backend: str) -> Callable[..., Any]:

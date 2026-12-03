@@ -6,9 +6,9 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator
 
 from ._helper import (
-    DyNEB,
     NEB,
     CalculatorLike,
+    DyNEB,
     OptimizationResult,
     call_optimization,
     make_calculator,
@@ -104,7 +104,7 @@ def call_neb_raw(
         options = dict(fmax=fmax, method=method4spring, climb=climb, k=k4spring)
         if "dynamic_relaxation" in inspect.signature(DyNEB).parameters:
             options["dynamic_relaxation"] = True  # ASE < 3.30
-        neb = DyNEB(images=images, **options)
+        neb = DyNEB(images=images, **options)  # type: ignore
     else:
         neb = NEB(
             images=images,
@@ -120,7 +120,7 @@ def call_neb_raw(
             at.calc = deepcopy(calc)
         else:
             at.calc = make_calculator(calc)
-        at.calc.reset()
+        at.calc.reset()  # type: ignore
     result = call_optimization(
         neb,  # type: ignore[arg-type]
         None,

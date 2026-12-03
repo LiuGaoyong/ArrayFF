@@ -32,21 +32,21 @@ __all__ = [
     "LJ93",
     "MEAM",
     "UF3",
-    "ArrayFFCalculator",
-    "CompositePotential",
-    "EAMCalculator",
-    "EAMTorch",
-    "EMTCalculator",
-    "EMTTorch",
-    "LJ93Calculator",
-    "LJ93Torch",
-    "LJCalculator",
-    "LJTorch",
+    "ArrayFFCalculator",  # type: ignore
+    "CompositePotential",  # type: ignore
+    "EAMCalculator",  # type: ignore
+    "EAMTorch",  # type: ignore
+    "EMTCalculator",  # type: ignore
+    "EMTTorch",  # type: ignore
+    "LJ93Calculator",  # type: ignore
+    "LJ93Torch",  # type: ignore
+    "LJCalculator",  # type: ignore
+    "LJTorch",  # type: ignore
     "LennardJones",
     "Morse",
-    "MorseCalculator",
-    "MorseTorch",
-    "PairwiseTorch",
+    "MorseCalculator",  # type: ignore
+    "MorseTorch",  # type: ignore
+    "PairwiseTorch",  # type: ignore
     "Potential",
     "PotentialBase",
     "available_potentials",
@@ -54,7 +54,7 @@ __all__ = [
     "get_potential",
     "parse_spec",
     "register_potential",
-]
+]  # type: ignore
 
 _LAZY: dict[str, str] = {
     "ArrayFFCalculator": "arrayff.interfaces.ase",

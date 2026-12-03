@@ -86,6 +86,7 @@ class ArrayFFCalculator(Calculator):
             if key in _CALCULATOR_PARAMETERS
         }
         super().__init__(**ase_kwargs)
+        assert self.parameters is not None
         if isinstance(potential, str):
             if method is not None:
                 kwargs["method"] = method

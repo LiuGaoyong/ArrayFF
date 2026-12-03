@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
-from typing import Any, Generic, TypeVar
+from typing import Any, TypeVar
 
 import numpy as np
 from ase import Atoms
@@ -19,7 +19,7 @@ __all__ = ["NeighborCache"]
 T = TypeVar("T")
 
 
-class NeighborCache(Generic[T]):
+class NeighborCache[T]:
     """Single-entry cache rebuilt when an atom moved more than ``skin / 2``.
 
     * ``skin == 0``: reuse only when the geometry is bitwise unchanged.

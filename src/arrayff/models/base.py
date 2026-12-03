@@ -118,9 +118,7 @@ class PotentialBase(abc.ABC):
             )
         if resolved == "auto":
             return (
-                "analytic"
-                if self.capabilities.analytic_forces
-                else "autodiff"
+                "analytic" if self.capabilities.analytic_forces else "autodiff"
             )
         return resolved
 
@@ -136,9 +134,7 @@ class PotentialBase(abc.ABC):
         )
         return float(result["energy"]), np.asarray(result["forces"])
 
-    def stress(
-        self, atoms: Atoms, *, method: str | None = None
-    ) -> np.ndarray:
+    def stress(self, atoms: Atoms, *, method: str | None = None) -> np.ndarray:
         result = self.evaluate(atoms, properties=("stress",), method=method)
         return np.asarray(result["stress"])
 
@@ -257,9 +253,7 @@ class Potential(PotentialBase):
     ) -> Any:
         """Return the ``(N,)`` per-atom energies."""
 
-    def total_energy(
-        self, system: System, nbrs: Neighbors, params: Any
-    ) -> Any:
+    def total_energy(self, system: System, nbrs: Neighbors, params: Any) -> Any:
         """Return the ``(B,)`` energy of every structure."""
         return graph_sum(self.per_atom_energy(system, nbrs, params), system)
 
@@ -288,9 +282,12 @@ class Potential(PotentialBase):
         )
         if self.layout == "padded":
             return NeighborPaddedTable.from_ase(
-                atoms, cutoff, max_neighbors=self.max_neighbors, **options
+                atoms,
+                cutoff,
+                max_neighbors=self.max_neighbors,
+                **options,  # type: ignore
             )
-        return NeighborEdgeList.from_ase(atoms, cutoff, **options)
+        return NeighborEdgeList.from_ase(atoms, cutoff, **options)  # type: ignore
 
     def _table_options(self) -> tuple[Any, ...]:
         return (
@@ -320,8 +317,10 @@ class Potential(PotentialBase):
         system = System.from_atoms(
             atoms, self.backend, dtype=self.dtype, device=self.device
         )
-        return system, self._table(atoms), self.element_parameters(
-            system.elements
+        return (
+            system,
+            self._table(atoms),
+            self.element_parameters(system.elements),
         )
 
     def _batch_context(

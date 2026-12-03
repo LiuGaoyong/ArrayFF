@@ -136,11 +136,11 @@ class EAM(Potential):
         _, density_slope_i = spline_rows(
             params["density"], species_i, r_safe, 0.0, dr, with_slope=True
         )
-        dphi = drphi / r_safe - rphi / (r_safe * r_safe)
+        dphi = drphi / r_safe - rphi / (r_safe * r_safe)  # type: ignore
         dE_dr = (
             dphi
-            + view.gather_i(d_embedded) * density_slope_j
-            + view.gather_j(d_embedded) * density_slope_i
+            + view.gather_i(d_embedded) * density_slope_j  # type: ignore
+            + view.gather_j(d_embedded) * density_slope_i  # type: ignore
         )
         coefficient = do("where", inside, dE_dr / r_safe, 0.0)
         return energies, view, coefficient

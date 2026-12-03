@@ -59,23 +59,35 @@ def concatenate_tables(
     if isinstance(numpy_tables[0], NeighborEdgeList):
         joined = NeighborEdgeList(
             source=np.concatenate(
-                [np.asarray(t.source) + o for t, o in zip(numpy_tables, offsets)]
+                [
+                    np.asarray(t.source) + o  # type: ignore
+                    for t, o in zip(numpy_tables, offsets)
+                ]
             ),
             target=np.concatenate(
-                [np.asarray(t.target) + o for t, o in zip(numpy_tables, offsets)]
+                [
+                    np.asarray(t.target) + o  # type: ignore
+                    for t, o in zip(numpy_tables, offsets)
+                ]
             ),
-            shift_x=np.concatenate([np.asarray(t.shift_x) for t in numpy_tables]),
-            shift_y=np.concatenate([np.asarray(t.shift_y) for t in numpy_tables]),
-            shift_z=np.concatenate([np.asarray(t.shift_z) for t in numpy_tables]),
+            shift_x=np.concatenate(
+                [np.asarray(t.shift_x) for t in numpy_tables]  # type: ignore
+            ),
+            shift_y=np.concatenate(
+                [np.asarray(t.shift_y) for t in numpy_tables]  # type: ignore
+            ),
+            shift_z=np.concatenate(
+                [np.asarray(t.shift_z) for t in numpy_tables]  # type: ignore
+            ),
         )
     else:
-        width = max(int(t.index.shape[1]) for t in numpy_tables)
+        width = max(int(t.index.shape[1]) for t in numpy_tables)  # type: ignore
         index, shift, mask = [], [], []
         for table, offset, count in zip(numpy_tables, offsets, n_atoms):
-            pad = width - int(table.index.shape[1])
-            idx = np.asarray(table.index) + offset
+            pad = width - int(table.index.shape[1])  # type: ignore
+            idx = np.asarray(table.index) + offset  # type: ignore
             sft = np.asarray(table.shift)
-            msk = np.asarray(table.mask, dtype=bool)
+            msk = np.asarray(table.mask, dtype=bool)  # type: ignore
             if pad:
                 idx = np.pad(idx, ((0, 0), (0, pad)), constant_values=offset)
                 sft = np.pad(sft, ((0, 0), (0, pad), (0, 0)))

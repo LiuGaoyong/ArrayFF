@@ -23,7 +23,7 @@ import numpy as np
 
 from arrayff.core import ad
 from arrayff.core.backend import is_available
-from arrayff.core.dispatch import do, dtype_of, device_of, to_backend
+from arrayff.core.dispatch import device_of, do, dtype_of, to_backend
 from arrayff.core.exceptions import MissingBackendError, ScopeError
 from arrayff.core.jit import FAILED, KernelCache, autojit
 from arrayff.core.stress import strain_basis
@@ -236,7 +236,9 @@ class Evaluator:
             return {"energy": self.model.total_energy(system, nbrs, params)}
 
         def value(positions: Any) -> Any:
-            return self._total(system.replace(positions=positions), nbrs, params)
+            return self._total(
+                system.replace(positions=positions), nbrs, params
+            )
 
         total, gradient = ad.value_and_grad(value)(system.positions)
         return {
@@ -303,7 +305,7 @@ class Evaluator:
         return out
 
     def stress(self, system: System, nbrs: Any, params: Any) -> Any:
-        """``(B, 3, 3)`` stress from the derivative w.r.t. homogeneous strain."""
+        """``(B, 3, 3)`` stress from the derivative (homogeneous strain)."""
         positions = system.positions
         basis = to_backend(
             strain_basis(),

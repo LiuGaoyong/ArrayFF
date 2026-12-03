@@ -134,9 +134,7 @@ def _register_autograd() -> None:
         return apply
 
     register_function("autograd", "grad", autograd.grad)
-    register_function(
-        "autograd", "value_and_grad", autograd.value_and_grad
-    )
+    register_function("autograd", "value_and_grad", autograd.value_and_grad)
     register_function("autograd", "jacrev", autograd.jacobian)
     register_function("autograd", "jvp", jvp)
     register_function("autograd", "vjp", vjp)

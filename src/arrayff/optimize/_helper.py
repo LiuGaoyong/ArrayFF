@@ -7,8 +7,8 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.calculators.singlepoint import SinglePointCalculator as SPC
+from ase.mep.dimer import DimerTranslate, MinModeAtoms, MinModeTranslate
 from ase.mep.neb import NEB, DyNEB
-from ase.mep.dimer import DimerTranslate, MinModeTranslate, MinModeAtoms
 from ase.optimize.optimize import Dynamics, Optimizer
 from ase.units import invcm
 from ase.vibrations import Vibrations, VibrationsData
@@ -158,7 +158,7 @@ def call_optimization(
             atoms.calc = make_calculator(calc)
         assert atoms.calc is not None, "Please set calculator."
         atoms.calc.reset()
-    optimizer: Optimizer = OPT_CLS(atoms)
+    optimizer: Optimizer = OPT_CLS(atoms)  # type: ignore
     recorded_at = [-1]
 
     def record() -> None:

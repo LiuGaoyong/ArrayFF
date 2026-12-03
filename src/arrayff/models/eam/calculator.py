@@ -4,4 +4,4 @@ from __future__ import annotations
 
 from arrayff.interfaces.ase import EAMCalculator
 
-__all__ = ['EAMCalculator']
+__all__ = ["EAMCalculator"]

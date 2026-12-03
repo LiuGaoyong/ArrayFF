@@ -55,21 +55,23 @@ class TorchPotential(nn.Module):
         ``positions`` replaces the positions of ``atoms`` (e.g. a leaf shared
         by several components that is differentiated afterwards).
         """
-        system, nbrs, params = self._context(atoms)
+        system, nbrs, params = self._context(atoms)  # type: ignore
         if positions is not None:
             system = system.replace(positions=positions)
-        return self.total_energy(system, nbrs, params).sum()
+        return self.total_energy(system, nbrs, params).sum()  # type: ignore
 
     def forces_tensor(
         self, atoms: Any, *, method: str = "autodiff"
     ) -> torch.Tensor:
         """Return forces (eV/Angstrom) as a tensor."""
-        system, nbrs, params = self._context(atoms)
+        system, nbrs, params = self._context(atoms)  # type: ignore
         if method == "analytic":
-            return self.analytic(system, nbrs, params, ("forces",))["forces"]
+            return self.analytic(system, nbrs, params, ("forces",))["forces"]  # type: ignore
         positions = system.positions.detach().clone().requires_grad_(True)
         energy = self.total_energy(
-            system.replace(positions=positions), nbrs, params
+            system.replace(positions=positions),
+            nbrs,
+            params,  # type: ignore
         ).sum()
         (gradient,) = torch.autograd.grad(
             energy, positions, create_graph=self.training

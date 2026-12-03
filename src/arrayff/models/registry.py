@@ -186,8 +186,7 @@ def _accepted(cls: type) -> tuple[set[str], bool]:
     names = {
         p.name
         for p in parameters.values()
-        if p.kind
-        in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+        if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
         and p.name != "self"
     }
     variadic = any(p.kind is p.VAR_KEYWORD for p in parameters.values())
@@ -228,9 +227,7 @@ def route_kwargs(
                 f"{name!r} does not accept {sorted(unknown)}; accepted "
                 f"options: {sorted(accepted)}"
             )
-        options = {
-            k: v for k, v in shared.items() if variadic or k in accepted
-        }
+        options = {k: v for k, v in shared.items() if variadic or k in accepted}
         options.update(own)
         routed[name] = options
     return routed

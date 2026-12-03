@@ -44,9 +44,7 @@ def strain_basis() -> np.ndarray:
     return basis
 
 
-def voigt_derivative_to_stress(
-    derivative: Any, volume: float
-) -> np.ndarray:
+def voigt_derivative_to_stress(derivative: Any, volume: float) -> np.ndarray:
     """Turn ``dE/ds_k`` along :func:`strain_basis` into a 3x3 stress.
 
     Off-diagonal unit strains move two tensor entries at once, hence the

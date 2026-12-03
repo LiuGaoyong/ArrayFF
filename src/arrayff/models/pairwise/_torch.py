@@ -84,7 +84,7 @@ class PairwiseTorch(nn.Module):
 
     def _apply(self, fn, *args, **kwargs):
         module = super()._apply(fn, *args, **kwargs)
-        sync_placement(self.potential, self._placement)
+        sync_placement(self.potential, self._placement)  # type: ignore
         return module
 
     def parameters_for_pairs(self) -> PairParameters:
@@ -111,9 +111,9 @@ class PairwiseTorch(nn.Module):
         system, nbrs, _ = self.potential._context(atoms)
         params = self.parameters_for_pairs()
         if method == "analytic":
-            return self.potential.analytic(
-                system, nbrs, params, ("forces",)
-            )["forces"]
+            return self.potential.analytic(system, nbrs, params, ("forces",))[
+                "forces"
+            ]
         positions = system.positions.detach().clone().requires_grad_(True)
         energy = self.potential.total_energy(
             system.replace(positions=positions), nbrs, params

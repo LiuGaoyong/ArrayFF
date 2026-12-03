@@ -15,9 +15,9 @@ import numpy as np
 from ase.data import chemical_symbols
 from ase.units import Bohr
 
-from arrayff.models.base import Potential
 from arrayff.core.dispatch import do
 from arrayff.core.system import System, graph_sum, graph_volume
+from arrayff.models.base import Potential
 from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import pair_view
 
@@ -157,9 +157,7 @@ class EMT(Potential):
             "acut": acut,
             "cutoff": rc_list,
         }
-        result = {
-            name: self._to_backend(value) for name, value in data.items()
-        }
+        result = {name: self._to_backend(value) for name, value in data.items()}
         self._param_cache[key] = result
         return result
 
@@ -196,7 +194,9 @@ class EMT(Potential):
 
         exp_eta_j = do("exp", -eta2_j * (r - beta * s0_j))
         sigma1 = view.to_atoms(exp_eta_j * chi * weight)
-        has_neighbor = view.to_atoms(do("where", inside, r * 0.0 + 1.0, 0.0)) > 0
+        has_neighbor = (
+            view.to_atoms(do("where", inside, r * 0.0 + 1.0, 0.0)) > 0
+        )
         sigma1_safe = do("where", has_neighbor, sigma1, 1.0)
         eta2 = params["eta2"][species]
         ds = -do("log", sigma1_safe * params["inv12gamma1"][species]) / (
@@ -211,17 +211,21 @@ class EMT(Potential):
         e_embedding = e0 * (1.0 + lam * ds) * exp_lam + 6.0 * v0 * exp_kappa
 
         nhalf = params["neghalfv0overgamma2"][species]
-        es = view.gather_i(nhalf) * do(
-            "exp", -kappa_j * (r / beta - s0_j)
-        ) * chi * weight
-        eo = view.gather_j(nhalf) * do(
-            "exp", -kappa_i * (r / beta - s0_i)
-        ) / chi * weight
+        es = (
+            view.gather_i(nhalf)
+            * do("exp", -kappa_j * (r / beta - s0_j))
+            * chi
+            * weight
+        )
+        eo = (
+            view.gather_j(nhalf)
+            * do("exp", -kappa_i * (r / beta - s0_i))
+            / chi
+            * weight
+        )
         e_pair = 0.5 * view.to_atoms(es + eo)
 
-        energies = do(
-            "where", has_neighbor, e_embedding + e_pair - e0, -e0
-        )
+        energies = do("where", has_neighbor, e_embedding + e_pair - e0, -e0)
         if not with_derivatives:
             return energies, view, None
 

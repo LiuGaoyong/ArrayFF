@@ -13,8 +13,8 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from arrayff.models.base import PotentialBase
 from arrayff.core.exceptions import ScopeError
+from arrayff.models.base import PotentialBase
 
 __all__ = ["CompositePotential"]
 
@@ -128,9 +128,7 @@ class CompositePotential(PotentialBase):
             dict.fromkeys(("energy", *(p for p in props if p != "charges")))
         )
         results = [
-            component.evaluate(
-                atoms, properties=component_props, method=method
-            )
+            component.evaluate(atoms, properties=component_props, method=method)
             for component in self.components
         ]
         out: dict[str, Any] = {
@@ -142,9 +140,7 @@ class CompositePotential(PotentialBase):
             )
         for name in ("stress", "energies"):
             if name in props:
-                out[name] = np.sum(
-                    [result[name] for result in results], axis=0
-                )
+                out[name] = np.sum([result[name] for result in results], axis=0)
         if "charges" in props:
             if self._charge_component is None:
                 raise ScopeError("This composite has no charge model")
