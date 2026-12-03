@@ -6,12 +6,17 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.calculators.singlepoint import SinglePointCalculator as SPC
-from ase.mep import MinModeAtoms
-from ase.mep.dimer import DimerTranslate, MinModeTranslate
-from ase.mep.neb import NEB, BaseNEB, DyNEB
+from ase.mep.neb import NEB, DyNEB
+from ase.mep.dimer import DimerTranslate, MinModeTranslate, MinModeAtoms
 from ase.optimize.optimize import Dynamics, Optimizer
 from ase.units import invcm
 from ase.vibrations import Vibrations, VibrationsData
+
+try:
+    from ase.mep.neb import BaseNEB
+except ImportError:
+    # ASE 3.30 removed BaseNEB; NEB is the base class and DyNEB subclasses it.
+    BaseNEB = NEB
 
 _ERR_MSG = "Optimization failed because of infinite position."
 OPTIMIZE_METHODS: dict[str, type[Optimizer]] = {}

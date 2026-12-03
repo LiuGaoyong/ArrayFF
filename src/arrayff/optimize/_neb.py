@@ -1,11 +1,11 @@
 import dataclasses as dc
+import inspect
 from copy import deepcopy
 
 from ase import Atoms
 from ase.calculators.calculator import Calculator
-from ase.mep.neb import DyNEB
 
-from ._helper import OptimizationResult, call_optimization
+from ._helper import OptimizationResult, call_optimization, NEB, DyNEB
 
 
 @dc.dataclass(frozen=True)
@@ -94,13 +94,30 @@ def call_neb_raw(
         at.calc = deepcopy(calc)
         at.calc.reset()
         at.get_potential_energy()
-    neb = DyNEB(
-        images,
-        method=method4spring,
-        dynamic_relaxation=dynamic_relaxation,
-        climb=climb,
-        k=k4spring,
-    )
+    if "dynamic_relaxation" in inspect.signature(DyNEB).parameters:
+        neb = DyNEB(
+            images=images,
+            dynamic_relaxation=dynamic_relaxation,
+            method=method4spring,
+            climb=climb,
+            k=k4spring,
+        )
+    elif dynamic_relaxation:
+        neb = DyNEB(
+            images=images,
+            fmax=fmax,
+            method=method4spring,
+            climb=climb,
+            k=k4spring,
+        )
+    else:
+        neb = NEB(
+            images=images,
+            method=method4spring,
+            climb=climb,
+            k=k4spring,
+        )
+
     if method4interpolate is not None:
         neb.interpolate(method=method4interpolate)
     result = call_optimization(
