@@ -32,7 +32,8 @@ jobs:
         shell: bash
 
   minimal:
-    # Only the hard dependencies: torch/jax/pymatgen/matscipy tests must skip.
+    # Hard dependencies only: no autograd, autoray, torch or jax. Autodiff
+    # tests must skip, and torch/jax/builder tests must skip.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

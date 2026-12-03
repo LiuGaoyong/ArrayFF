@@ -47,6 +47,10 @@ class KernelCache:
     def clear(self) -> None:
         self._data.clear()
 
+    def failed(self) -> bool:
+        """Whether any cached kernel fell back after a failed compilation."""
+        return any(value is FAILED for value in self._data.values())
+
 
 def jit(
     fn: Callable[..., Any] | None = None,

@@ -27,6 +27,8 @@ uv pip install -e ".[torch]"     # PyTorch backend + nn wrappers (with autoray)
 uv pip install -e ".[jax]"       # JAX backend (with autoray)
 uv pip install -e ".[sklearn]"   # scikit-learn neighbour builder
 uv pip install -e ".[builders]"  # sklearn / vesin / matscipy / pymatgen neighbours
+uv pip install -e ".[uf3]"       # autodiff stack for UF3 (model still planned)
+uv pip install -e ".[reaxff]"    # autodiff stack for ReaxFF (model still planned)
 ```
 
 The hard dependencies are NumPy, SciPy (>= 1.6) and ASE. Without autograd
@@ -39,16 +41,36 @@ install command.
 
 ```python
 from ase.build import bulk
-from arrayff.potentials import EMT, EMTCalculator
+from arrayff import ArrayFFCalculator, build_potential
 
 atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
 
-calc = EMT()  # numpy backend, closed-form forces
-energy, forces = calc.energy_and_forces(atoms, method="analytic")
+calc = build_potential("emt")  # numpy backend; "auto" uses analytic forces
+energy, forces = calc.energy_and_forces(atoms)
+energies = calc.energies(atoms)  # per atom; they sum to `energy`
 
-atoms.calc = EMTCalculator()  # ASE calculator interface
+atoms.calc = ArrayFFCalculator("emt")  # same model, ASE calculator
 energy = atoms.get_potential_energy()
+per_atom = atoms.calc.get_property("energies", atoms)
 ```
+
+`build_potential` and `ArrayFFCalculator` take a name or a sum of names.
+Options shared by every component (`backend`, `dtype`, `device`, `jit`,
+`method`, `builder`, `skin`, `max_neighbors`) are passed directly; options of
+one component go in a dict named after it:
+
+```python
+atoms.calc = ArrayFFCalculator(
+    "lj+qeq",
+    lj={"sigma": 3.405, "epsilon": 0.01032, "cutoff": 8.0},
+    qeq={"chi": {8: 8.5, 1: 4.5}, "J": {8: 10.0, 1: 12.0}},
+    backend="torch",
+)
+```
+
+Several structures can be evaluated in one call.
+`EMT().evaluate_batch([atoms_a, atoms_b])` returns `energy` with shape
+`(B,)`, `forces` with shape `(N, 3)` and `stress` with shape `(B, 3, 3)`.
 
 Backends are selected at construction:
 
@@ -76,7 +98,7 @@ Each potential exposes analytic and autodiff forces/stress:
 from arrayff.potentials import LennardJones
 
 calc = LennardJones(cutoff=8.0, sigma=3.405, epsilon=0.01032)
-calc.energy_and_forces(atoms, method="analytic")
+calc.energy_and_forces(atoms)  # method="auto": analytic when the model has it
 calc.energy_and_forces(atoms, method="autodiff")
 calc.stress(atoms, method="analytic")
 ```
@@ -139,17 +161,32 @@ pytest -s src/tests-benchmark/bench_derivatives.py
 The benchmark tables compare analytic vs autodiff forces/stress and
 `jit=False/True` across backends.
 
+## Layout
+
+| Package | Contents |
+|---|---|
+| `arrayff.core` | dispatch, autodiff, jit, `System` (one structure or a batch) |
+| `arrayff.neighbors` | neighbour lists, Verlet cache |
+| `arrayff.models` | potentials and charge models |
+| `arrayff.engine` | derivative method, compilation, stress |
+| `arrayff.io` | file readers (EAM setfl) |
+| `arrayff.interfaces` | `ArrayFFCalculator` |
+| `arrayff.optimize` | ASE optimization, NEB and dimer helpers |
+
+`arrayff.potentials`, `arrayff.electrostatics` and `arrayff.utils` still
+import, and warn that they moved.
+
 ## Status
 
 | Potential | State |
 |---|---|
-| Lennard-Jones (OpenKIM universal shifted) | implemented |
-| Lennard-Jones 9-3, Morse | implemented |
-| EMT (matches `ase.calculators.emt`, including `asap_cutoff`) | implemented |
-| EAM (setfl tables, cubic-spline interpolation as in `ase.calculators.eam`, continuous forces) | implemented |
+| Lennard-Jones (OpenKIM universal shifted), per-atom energies | implemented |
+| Lennard-Jones 9-3, Morse, per-atom energies | implemented |
+| EMT (matches `ase.calculators.emt`, including `asap_cutoff`), per-atom energies | implemented |
+| EAM (setfl tables, cubic-spline interpolation as in `ase.calculators.eam`, continuous forces), per-atom energies | implemented |
 | QEq (shielded/Gaussian kernels, Ewald for periodic cells, frozen/relaxed response) | implemented |
-| Additive composites (`LJ + QEq`, ...) | implemented |
-| MEAM, UF3, EEM, PQEq | declared placeholders |
+| Additive composites (`"lj+qeq"`, ...) | implemented |
+| MEAM, UF3, EEM, PQEq, ReaxFF | declared placeholders |
 
 ## Backend and derivative support
 
@@ -167,7 +204,10 @@ Each combination below was checked against the NumPy analytic result.
 | `QEq` (shielded / Gaussian, cluster / periodic) | yes | yes | yes | yes, envelope theorem | yes, frozen or relaxed charges | - |
 | `CompositePotential` | yes | yes | yes | sum of components | sum of components | - |
 
-- `method="analytic"` (default) uses closed-form derivatives. For QEq, the
+- `method="auto"` (default) uses closed-form derivatives when the model
+  provides them, and automatic differentiation otherwise. `method="analytic"`
+  is the closed-form path and raises `ScopeError` when the model has none.
+  For QEq, the
   analytic forces and stress equal the relaxed-charge result to solver
   accuracy, because the charge-response term vanishes at the QEq minimum.
 - `method="autodiff"` uses autograd for NumPy (optional extra
