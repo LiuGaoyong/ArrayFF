@@ -11,11 +11,41 @@ from typing import Any
 import torch
 from torch import nn
 
-__all__ = ["TorchPotential"]
+__all__ = ["TorchPotential", "sync_placement"]
+
+
+def sync_placement(potential: Any, anchor: torch.Tensor) -> None:
+    """Point ``potential`` at the device/dtype of ``anchor``; drop caches."""
+    potential.device = anchor.device
+    potential.dtype = anchor.dtype
+    potential.clear_cache()
+    cache = getattr(potential, "_param_cache", None)
+    if cache is not None:
+        cache.clear()
 
 
 class TorchPotential(nn.Module):
-    """Mixin adding tensor energy/forces on top of a :class:`Potential`."""
+    """Mixin adding tensor energy/forces on top of a :class:`Potential`.
+
+    ``module.to(device)`` / ``module.double()`` also move the arrays the
+    potential builds itself (positions, neighbour tables, cached parameters):
+    an empty non-persistent buffer tracks the module placement.
+    """
+
+    def _init_placement(self, dtype: torch.dtype, device: Any) -> None:
+        """Register the placement anchor; call after ``nn.Module.__init__``."""
+        self.register_buffer(
+            "_placement", torch.zeros(0, dtype=dtype), persistent=False
+        )
+        if device is not None:
+            self.to(device)
+
+    def _apply(self, fn, *args, **kwargs):
+        module = super()._apply(fn, *args, **kwargs)
+        anchor = getattr(self, "_placement", None)
+        if anchor is not None:
+            sync_placement(self, anchor)
+        return module
 
     def energy_tensor(self, atoms: Any) -> torch.Tensor:
         """Return the energy as a scalar tensor (graph attached)."""

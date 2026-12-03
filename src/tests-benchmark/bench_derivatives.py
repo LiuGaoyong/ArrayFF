@@ -98,7 +98,7 @@ def _rows():
                         "QEq",
                         _case("Cu", 3.6),
                         lambda b=backend: QEq(
-                            chi=4.5, J=12.0, backend=b
+                            chi=4.5, J=12.0, kernel="gaussian", backend=b
                         ),
                     ),
                 ]

@@ -8,25 +8,32 @@
 The Force Field Library Based on Multiple Array Backends like NumPy, PyTorch
 and JAX.
 
-Kernels are written once with [`autoray`](https://github.com/jcmgray/autoray),
-so the backend is chosen by the arrays you pass in. Structural I/O uses
+Kernels are written once against a small dispatch layer, so the backend is
+chosen by the arrays you pass in: NumPy (and autograd) run on a built-in
+dispatcher, PyTorch and JAX go through
+[`autoray`](https://github.com/jcmgray/autoray). Structural I/O uses
 `ase.Atoms` throughout.
 
-The only required array backends are NumPy and
-[`autograd`](https://github.com/HIPS/autograd) (for NumPy autodiff); PyTorch and
-JAX are optional extras.
+The only required array backend is NumPy. Automatic differentiation of NumPy
+arrays uses [`autograd`](https://github.com/HIPS/autograd); autograd, autoray,
+PyTorch and JAX are optional extras.
 
 ## Install
 
 ```bash
 uv pip install -e .
-uv pip install -e ".[torch]"     # optional PyTorch backend + nn wrappers
-uv pip install -e ".[jax]"       # optional JAX backend
+uv pip install -e ".[autograd]"  # NumPy autodiff (method="autodiff")
+uv pip install -e ".[torch]"     # PyTorch backend + nn wrappers (with autoray)
+uv pip install -e ".[jax]"       # JAX backend (with autoray)
 uv pip install -e ".[sklearn]"   # scikit-learn neighbour builder
 uv pip install -e ".[builders]"  # sklearn / vesin / matscipy / pymatgen neighbours
 ```
 
-The hard dependencies are NumPy, SciPy (>= 1.6), ASE, autoray and autograd.
+The hard dependencies are NumPy, SciPy (>= 1.6) and ASE. Without autograd
+every NumPy feature works except `method="autodiff"`; torch/JAX arrays and
+`jit=True` on those backends need autoray (pulled in by the `torch`/`jax`
+extras). A missing optional dependency raises `MissingBackendError` with the
+install command.
 
 ## Quick start
 
@@ -36,7 +43,7 @@ from arrayff.potentials import EMT, EMTCalculator
 
 atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
 
-calc = EMT()  # numpy backend + autograd for forces
+calc = EMT()  # numpy backend, closed-form forces
 energy, forces = calc.energy_and_forces(atoms, method="analytic")
 
 atoms.calc = EMTCalculator()  # ASE calculator interface
@@ -99,8 +106,11 @@ Two pair kernels are available: `kernel="shielded"` (default,
 Gaussian charge clouds). Fully periodic cells are summed with Ewald
 (`ewald_accuracy`, `ewald_cutoff`). With the Gaussian kernel this is exact to
 `ewald_accuracy`; the shielded kernel's `r^-3` remainder is truncated at
-`shielded_cutoff`, which is approximate, so prefer `kernel="gaussian"` for
-periodic systems. Mixed boundary conditions are not supported.
+`shielded_cutoff`, which is approximate (QEq emits an `AccuracyWarning`), so
+prefer `kernel="gaussian"` for periodic systems. The real-space sum uses a
+neighbour list, so memory grows linearly with the number of atoms (the
+`N x N` QEq matrix itself is dense). Mixed boundary conditions are not
+supported.
 
 ## Training (optional)
 
@@ -110,7 +120,13 @@ from arrayff.potentials import LJTorch
 model = LJTorch(species=[18])  # epsilon/sigma trainable
 loss = (model(atoms) - target_energy) ** 2
 loss.backward()
+
+model.to(device="cuda", dtype=torch.float32)  # tables and inputs follow
 ```
+
+The torch modules (`LJTorch`, `LJ93Torch`, `MorseTorch`, `EMTTorch`,
+`EAMTorch`) follow `module.to(...)`: positions, neighbour tables and cached
+parameters are rebuilt on the module's device and dtype.
 
 ## Tests and benchmarks
 
@@ -130,7 +146,7 @@ The benchmark tables compare analytic vs autodiff forces/stress and
 | Lennard-Jones (OpenKIM universal shifted) | implemented |
 | Lennard-Jones 9-3, Morse | implemented |
 | EMT (matches `ase.calculators.emt`, including `asap_cutoff`) | implemented |
-| EAM (setfl tables, matches `ase.calculators.eam`) | implemented |
+| EAM (setfl tables, cubic-spline interpolation as in `ase.calculators.eam`, continuous forces) | implemented |
 | QEq (shielded/Gaussian kernels, Ewald for periodic cells, frozen/relaxed response) | implemented |
 | Additive composites (`LJ + QEq`, ...) | implemented |
 | MEAM, UF3, EEM, PQEq | declared placeholders |
@@ -154,7 +170,8 @@ Each combination below was checked against the NumPy analytic result.
 - `method="analytic"` (default) uses closed-form derivatives. For QEq, the
   analytic forces and stress equal the relaxed-charge result to solver
   accuracy, because the charge-response term vanishes at the QEq minimum.
-- `method="autodiff"` uses autograd for NumPy, `torch.func` for PyTorch and
+- `method="autodiff"` uses autograd for NumPy (optional extra
+  `arrayff[autograd]`), `torch.func` for PyTorch and
   `jax.grad` for JAX. Stress is the derivative with respect to a homogeneous
   strain.
 - `method="finite-difference"` is a diagnostic: forces stay analytic and only
@@ -167,7 +184,7 @@ gives the same numbers:
 
 | Backend | Analytic | Autodiff energy+forces | Autodiff stress |
 |---|---|---|---|
-| NumPy | eager (autoray's lazy compiler lacks `logical_and`; falls back with a warning) | eager | eager |
+| NumPy | eager (`jit` is ignored silently) | eager | eager |
 | PyTorch | compiled (`torch.jit.trace`) | compiled energy kernel, then `torch.autograd` | eager |
 | JAX | compiled (`jax.jit`) | compiled `value_and_grad` | eager |
 

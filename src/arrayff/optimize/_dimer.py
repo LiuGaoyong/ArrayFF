@@ -65,10 +65,10 @@ def call_dimer(
     max_steps : int, optional
         The maximum number of steps. Defaults to 1000.
     fmax : float, optional
-        The maximum force. Defaults to 0.01.
-    debug : bool, optional
-        Whether to print debug information. Defaults to False.
-        If True, the optimization will print log information to stdout.
+        The maximum force. Defaults to 0.02.
+    **kwargs
+        Passed to :class:`ase.mep.DimerControl`. ``logfile`` defaults to
+        ``None`` (silent); pass ``logfile="-"`` to log to stdout.
 
     Returns:
     -------
@@ -92,7 +92,7 @@ def call_dimer(
     assert atoms.calc is not None, "Please set calculator."
 
     param: dict[str, Any] = kwargs.copy()
-    param.setdefault("logfile", "-")
+    param.setdefault("logfile", None)
     param.update({"mask": mask})
     if displacement is not None:
         param["initial_eigenmode_method"] = "displacement"

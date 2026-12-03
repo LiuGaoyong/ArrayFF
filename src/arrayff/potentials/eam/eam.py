@@ -5,8 +5,9 @@ Follows ``ase.calculators.eam``::
     E = sum_i F_i(rho_i) + 1/2 sum_{i,j} phi_{a_i,a_j}(r_ij)
     rho_i = sum_{j != i} rho_{a_j}(r_ij)
 
-All three functions are tabulated on uniform grids and evaluated through
-:func:`arrayff.utils.interp.interp_rows`, so the kernel stays vectorised and
+All three functions are tabulated on uniform grids and evaluated with the
+not-a-knot cubic spline of :mod:`arrayff.utils.interp` (the interpolant used
+by ASE), so forces are continuous and the kernel stays vectorised and
 differentiable on every backend.
 """
 
@@ -17,7 +18,7 @@ from typing import Any
 import numpy as np
 
 from arrayff.potentials.eam.io.eam import EAMTable, read_setfl
-from arrayff.utils.interp import interp_rows, interp_rows_with_slope
+from arrayff.utils.interp import spline_coefficients, spline_rows
 from arrayff.potentials.pairwise._pairs import pair_geometry
 from arrayff.potentials.base import Potential
 from arrayff.potentials.registry import register_potential
@@ -69,15 +70,20 @@ class EAM(Potential):
         index = np.array([self.table.index_of(int(z)) for z in elements])
         size = len(elements)
         rphi = self.table.rphi[np.ix_(index, index)].reshape(size * size, -1)
+        dr, drho = self.table.dr, self.table.drho
         result = {
             "size": size,
-            "embedded": self._to_backend(self.table.embedded[index]),
-            "density": self._to_backend(self.table.density[index]),
-            "rphi": self._to_backend(rphi),
+            "embedded": self._to_backend(
+                spline_coefficients(self.table.embedded[index], drho)
+            ),
+            "density": self._to_backend(
+                spline_coefficients(self.table.density[index], dr)
+            ),
+            "rphi": self._to_backend(spline_coefficients(rphi, dr)),
             "nr": self.table.nr,
-            "dr": self.table.dr,
+            "dr": dr,
             "nrho": self.table.nrho,
-            "drho": self.table.drho,
+            "drho": drho,
         }
         self._param_cache[key] = result
         return result
@@ -118,32 +124,24 @@ class EAM(Potential):
         with_derivatives = want_forces or want_stress
 
         # phi_a,b(r) = (r * phi)(r) / r
+        spline = dict(with_slope=with_derivatives)
+        dr = params["dr"]
+        rphi = spline_rows(params["rphi"], pair_rows, r_safe, 0.0, dr, **spline)
+        density_value = spline_rows(
+            params["density"], species_j, r_safe, 0.0, dr, **spline
+        )
         if with_derivatives:
-            rphi, drphi = interp_rows_with_slope(
-                params["rphi"], pair_rows, r_safe, 0.0, params["dr"]
-            )
-            density_value, density_slope = interp_rows_with_slope(
-                params["density"], species_j, r_safe, 0.0, params["dr"]
-            )
-        else:
-            rphi = interp_rows(
-                params["rphi"], pair_rows, r_safe, 0.0, params["dr"]
-            )
-            density_value = interp_rows(
-                params["density"], species_j, r_safe, 0.0, params["dr"]
-            )
+            rphi, drphi = rphi
+            density_value, density_slope = density_value
         pair_energy = 0.5 * do("sum", do("where", inside, rphi / r_safe, 0.0))
 
         # rho_i = sum_j rho_{a_j}(r_ij)
         density = do("sum", do("where", inside, density_value, 0.0), axis=-1)
+        embedding = spline_rows(
+            params["embedded"], species, density, 0.0, params["drho"], **spline
+        )
         if with_derivatives:
-            embedding, d_embedded = interp_rows_with_slope(
-                params["embedded"], species, density, 0.0, params["drho"]
-            )
-        else:
-            embedding = interp_rows(
-                params["embedded"], species, density, 0.0, params["drho"]
-            )
+            embedding, d_embedded = embedding
         energy = pair_energy + do("sum", embedding)
         if not with_derivatives:
             return energy, None, None

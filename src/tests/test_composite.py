@@ -10,6 +10,11 @@ from arrayff.electrostatics import QEq
 from arrayff.potentials import LennardJones
 from arrayff.potentials.composite import CompositePotential
 
+# The periodic water box uses QEq's default (shielded) kernel.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore::arrayff.utils.exceptions.AccuracyWarning"
+)
+
 
 def _lj():
     return LennardJones(cutoff=8.0, sigma=3.405, epsilon=0.01032)

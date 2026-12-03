@@ -129,13 +129,17 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "ase" },
-    { name = "autograd" },
-    { name = "autoray" },
     { name = "numpy" },
     { name = "scipy" },
 ]
 
 [package.optional-dependencies]
+autograd = [
+    { name = "autograd" },
+]
+autoray = [
+    { name = "autoray" },
+]
 builders = [
     { name = "matscipy" },
     { name = "pymatgen" },
@@ -143,12 +147,14 @@ builders = [
     { name = "vesin" },
 ]
 jax = [
+    { name = "autoray" },
     { name = "jax" },
 ]
 sklearn = [
     { name = "scikit-learn" },
 ]
 torch = [
+    { name = "autoray" },
     { name = "torch", version = "2.13.0", source = { registry = "https://mirrors.cernet.edu.cn/pypi/web/simple" }, marker = "python_full_version < '3.15' and sys_platform != 'darwin' and sys_platform != 'win32'" },
     { name = "torch", version = "2.14.1", source = { registry = "https://mirrors.cernet.edu.cn/pypi/web/simple" }, marker = "python_full_version >= '3.15' or sys_platform == 'darwin' or sys_platform == 'win32'" },
 ]
@@ -157,6 +163,7 @@ torch = [
 dev = [
     { name = "array-api-strict" },
     { name = "autograd" },
+    { name = "autoray" },
     { name = "chemiscope" },
     { name = "jax" },
     { name = "jupyterlab" },
@@ -174,8 +181,10 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "ase", specifier = ">=3.23" },
-    { name = "autograd", specifier = ">=1.6" },
-    { name = "autoray", specifier = ">=0.6" },
+    { name = "autograd", marker = "extra == 'autograd'", specifier = ">=1.6" },
+    { name = "autoray", marker = "extra == 'autoray'", specifier = ">=0.6" },
+    { name = "autoray", marker = "extra == 'jax'", specifier = ">=0.6" },
+    { name = "autoray", marker = "extra == 'torch'", specifier = ">=0.6" },
     { name = "jax", marker = "extra == 'jax'", specifier = ">=0.5" },
     { name = "matscipy", marker = "extra == 'builders'" },
     { name = "numpy" },
@@ -186,12 +195,13 @@ requires-dist = [
     { name = "torch", marker = "extra == 'torch'", specifier = ">=2.3" },
     { name = "vesin", marker = "extra == 'builders'" },
 ]
-provides-extras = ["torch", "jax", "sklearn", "builders"]
+provides-extras = ["autograd", "autoray", "torch", "jax", "sklearn", "builders"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "array-api-strict", specifier = ">=2.5" },
     { name = "autograd", specifier = ">=1.6" },
+    { name = "autoray", specifier = ">=0.6" },
     { name = "chemiscope" },
     { name = "jax", specifier = ">=0.5" },
     { name = "jupyterlab" },

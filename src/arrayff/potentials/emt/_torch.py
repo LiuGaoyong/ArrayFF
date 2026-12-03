@@ -26,6 +26,7 @@ class EMTTorch(EMT, TorchPotential):
         *,
         max_neighbors: int | None = None,
         dtype: torch.dtype = torch.float64,
+        device: Any = None,
         **kwargs: Any,
     ) -> None:
         nn.Module.__init__(self)
@@ -36,3 +37,4 @@ class EMTTorch(EMT, TorchPotential):
             max_neighbors=max_neighbors,
             **kwargs,
         )
+        self._init_placement(dtype, device)

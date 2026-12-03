@@ -43,11 +43,12 @@ import numpy as np
 from ase import Atoms
 
 from arrayff.electrostatics.ewald import ewald_setup
+from arrayff.neighbors._list import neighbor_list
 from arrayff.potentials.base import PotentialBase
 from arrayff.utils import ad
 from arrayff.utils.ase import atoms_to_arrays, species_of
-from arrayff.utils.dispatch import do, dtype_of, to_numpy
-from arrayff.utils.exceptions import ScopeError
+from arrayff.utils.dispatch import do, dtype_of, segment_sum, to_numpy
+from arrayff.utils.exceptions import AccuracyWarning, ScopeError
 from arrayff.utils.jit import FAILED, KernelCache, autojit
 from arrayff.utils.stress import stress_autodiff, stress_finite_difference
 
@@ -81,7 +82,20 @@ class _Static(NamedTuple):
 
     periodic: bool
     alpha: float
-    cutoff: float
+
+
+class _Arrays(NamedTuple):
+    """Backend arrays handed to the (possibly compiled) kernels."""
+
+    positions: Any
+    cell: Any
+    chi: Any
+    hardness: Any
+    source: Any  # (E,) pair start
+    target: Any  # (E,) pair end
+    pair: Any  # (E,) flat index source * N + target
+    shifts: Any  # (E, 3) lattice translation of target
+    kvectors: Any  # (K, 3) reciprocal lattice indices
 
 
 class QEq(PotentialBase):
@@ -158,6 +172,20 @@ class QEq(PotentialBase):
         self.shielded_cutoff = float(shielded_cutoff)
         self.charge_response = charge_response
         self._jit_cache = KernelCache()
+        self._warned_shielded = False
+
+    def _warn_shielded_periodic(self) -> None:
+        if self.kernel != "shielded" or self._warned_shielded:
+            return
+        self._warned_shielded = True
+        warnings.warn(
+            "QEq(kernel='shielded') in a periodic cell truncates the r^-3 "
+            f"shielding remainder at shielded_cutoff={self.shielded_cutoff} "
+            "Angstrom, an approximation that can shift equilibrated energies "
+            "noticeably; use kernel='gaussian' for an exact Ewald sum.",
+            AccuracyWarning,
+            stacklevel=4,
+        )
 
     # -- setup ---------------------------------------------------------------
     def _per_element(self, value: float | dict[int, float], elements):
@@ -171,11 +199,13 @@ class QEq(PotentialBase):
             return np.array([float(value[int(z)]) for z in elements])
         return np.full(len(elements), float(value))
 
-    def _setup(self, atoms: Atoms) -> tuple[tuple[Any, ...], _Static]:
+    def _setup(self, atoms: Atoms) -> tuple[_Arrays, _Static]:
         """Return the kernel arrays and the static branch selectors.
 
-        The arrays are ``(positions, cell, chi, hardness, images, kvectors,
-        self_mask)`` on the potential backend.
+        The real-space sum runs over a flat list of directed pairs
+        ``source -> target + shift`` within the real-space cutoff (all pairs
+        for clusters), so memory grows with the number of neighbours rather
+        than with ``N^2`` times the number of lattice images.
         """
         pbc = np.asarray(atoms.pbc, dtype=bool)
         if pbc.any() and not pbc.all():
@@ -196,41 +226,46 @@ class QEq(PotentialBase):
         n = len(atoms)
 
         if periodic:
+            self._warn_shielded_periodic()
             extra = (
                 self.shielded_cutoff
                 if self.kernel == "shielded"
                 else self.shielding * sqrt(-np.log(self.ewald_accuracy))
             )
             setup = ewald_setup(
-                np.asarray(atoms.positions, dtype=float),
                 np.asarray(atoms.cell.array, dtype=float),
                 accuracy=self.ewald_accuracy,
                 real_cutoff=self.ewald_cutoff,
                 extra_cutoff=extra,
             )
-            images = setup.images
+            source, target, shifts = neighbor_list(
+                "ijS", atoms, setup.cutoff, backend="scipy", sorted=False
+            )
             kvectors = setup.kvectors
-            static = _Static(True, setup.alpha, setup.cutoff)
+            static = _Static(True, setup.alpha)
         else:
-            images = np.zeros((1, 3), dtype=int)
+            source, target = np.nonzero(~np.eye(n, dtype=bool))
+            shifts = np.zeros((len(source), 3), dtype=int)
             kvectors = np.zeros((0, 3), dtype=int)
-            static = _Static(False, 0.0, float("inf"))
+            static = _Static(False, 0.0)
 
-        origin = np.all(images == 0, axis=1)
-        self_mask = ~(np.eye(n, dtype=bool)[:, :, None] & origin[None, None])
+        source = np.asarray(source, dtype=np.int64)
+        target = np.asarray(target, dtype=np.int64)
         dtype = dtype_of(positions)
 
         def as_float(value: np.ndarray) -> Any:
             return do("astype", self._to_backend(value), dtype)
 
-        arrays = (
-            positions,
-            cell,
-            as_float(chi),
-            as_float(hardness),
-            as_float(images.astype(float)),
-            as_float(kvectors.astype(float)),
-            self._to_backend(self_mask),
+        arrays = _Arrays(
+            positions=positions,
+            cell=cell,
+            chi=as_float(chi),
+            hardness=as_float(hardness),
+            source=self._to_backend(source),
+            target=self._to_backend(target),
+            pair=self._to_backend(source * n + target),
+            shifts=as_float(np.asarray(shifts, dtype=float)),
+            kvectors=as_float(kvectors.astype(float)),
         )
         return arrays, static
 
@@ -270,26 +305,15 @@ class QEq(PotentialBase):
         return KE * phi, KE * dphi
 
     def _real_geometry(
-        self,
-        positions: Any,
-        cell: Any,
-        images: Any,
-        self_mask: Any,
-        static: _Static,
-    ) -> tuple[Any, Any, Any]:
-        """Return ``(vectors, r, include)`` with shape ``(N, N, M[, 3])``."""
-        shifts = do("matmul", images, cell)
+        self, positions: Any, cell: Any, arrays: _Arrays
+    ) -> tuple[Any, Any]:
+        """Return the ``(E, 3)`` pair vectors and ``(E,)`` distances."""
         vectors = (
-            positions[None, :, None, :]
-            - positions[:, None, None, :]
-            + shifts[None, None, :, :]
+            positions[arrays.target]
+            - positions[arrays.source]
+            + do("matmul", arrays.shifts, cell)
         )
-        squared = do("sum", vectors * vectors, axis=-1)
-        include = do(
-            "logical_and", squared < static.cutoff**2, self_mask
-        )
-        squared = do("where", include, squared, 1.0)
-        return vectors, do("sqrt", squared), include
+        return vectors, do("sqrt", do("sum", vectors * vectors, axis=-1))
 
     def _reciprocal(
         self, cell: Any, kvectors: Any, alpha: float
@@ -301,23 +325,25 @@ class QEq(PotentialBase):
         weight = 4.0 * pi * do("exp", -k2 / (4.0 * alpha * alpha)) / k2
         return k, k2, weight
 
-    def _hamiltonian(
+    def _matrix(
         self,
         positions: Any,
         cell: Any,
-        hardness: Any,
-        kvectors: Any,
-        geometry: tuple[Any, Any, Any],
+        arrays: _Arrays,
         static: _Static,
-    ) -> Any:
-        _, r, include = geometry
-        phi, _ = self._pair_kernel(r, static)
-        matrix = do("sum", do("where", include, phi, 0.0), axis=-1)
-        diagonal = hardness
+    ) -> tuple[Any, tuple[Any, Any]]:
+        """Return the QEq hardness matrix and the real-space geometry."""
+        geometry = self._real_geometry(positions, cell, arrays)
+        phi, _ = self._pair_kernel(geometry[1], static)
+        n = positions.shape[0]
+        matrix = do(
+            "reshape", segment_sum(phi, arrays.pair, n * n), (n, n)
+        )
+        diagonal = arrays.hardness
         if static.periodic:
             alpha = static.alpha
             volume = do("abs", do("linalg.det", cell))
-            k, _, weight = self._reciprocal(cell, kvectors, alpha)
+            k, _, weight = self._reciprocal(cell, arrays.kvectors, alpha)
             phase = do("matmul", positions, do("transpose", k))
             cos = do("cos", phase)
             sin = do("sin", phase)
@@ -328,7 +354,7 @@ class QEq(PotentialBase):
             # Neutralising background (a constant once sum(q) is fixed).
             matrix = matrix - KE * pi / (volume * alpha * alpha)
             diagonal = diagonal - KE * 2.0 * alpha / _SQRT_PI
-        return matrix + do("diag", diagonal)
+        return matrix + do("diag", diagonal), geometry
 
     def _solve(self, matrix: Any, chi: Any) -> Any:
         n = matrix.shape[0]
@@ -359,42 +385,31 @@ class QEq(PotentialBase):
 
     def _energy_fn(
         self,
-        arrays: tuple[Any, ...],
+        arrays: _Arrays,
         static: _Static,
         charges: Any | None,
     ):
         """``(positions, cell) -> energy``; ``charges=None`` relaxes them."""
-        _, _, chi, hardness, images, kvectors, self_mask = arrays
 
         def energy(positions: Any, cell: Any) -> Any:
-            geometry = self._real_geometry(
-                positions, cell, images, self_mask, static
-            )
-            matrix = self._hamiltonian(
-                positions, cell, hardness, kvectors, geometry, static
-            )
-            q = self._solve(matrix, chi) if charges is None else charges
-            return self._energy(q, chi, matrix)
+            matrix, _ = self._matrix(positions, cell, arrays, static)
+            q = self._solve(matrix, arrays.chi) if charges is None else charges
+            return self._energy(q, arrays.chi, matrix)
 
         return energy
 
     # -- analytic path -------------------------------------------------------
     def _analytic(
         self,
-        arrays: tuple[Any, ...],
+        arrays: _Arrays,
         static: _Static,
         *,
         want_forces: bool = False,
         want_stress: bool = False,
     ) -> dict[str, Any]:
         """Energy, charges and (envelope-theorem) forces/stress."""
-        positions, cell, chi, hardness, images, kvectors, self_mask = arrays
-        geometry = self._real_geometry(
-            positions, cell, images, self_mask, static
-        )
-        matrix = self._hamiltonian(
-            positions, cell, hardness, kvectors, geometry, static
-        )
+        positions, cell, chi = arrays.positions, arrays.cell, arrays.chi
+        matrix, (vectors, r) = self._matrix(positions, cell, arrays, static)
         charges = self._solve(matrix, chi)
         out = {
             "energy": self._energy(charges, chi, matrix),
@@ -403,18 +418,19 @@ class QEq(PotentialBase):
         if not (want_forces or want_stress):
             return out
 
-        vectors, r, include = geometry
         _, dphi = self._pair_kernel(r, static)
-        qq = charges[:, None] * charges[None, :]
-        coefficient = do("where", include, qq[:, :, None] * dphi / r, 0.0)
-        forces = do("sum", coefficient[..., None] * vectors, axis=(1, 2))
+        qq = charges[arrays.source] * charges[arrays.target]
+        coefficient = qq * dphi / r
+        forces = segment_sum(
+            coefficient[:, None] * vectors, arrays.source, positions.shape[0]
+        )
         virial = 0.5 * do(
-            "einsum", "ijm,ijmk,ijml->kl", coefficient, vectors, vectors
+            "einsum", "e,ek,el->kl", coefficient, vectors, vectors
         )
         volume = do("abs", do("linalg.det", cell))
         if static.periodic:
             alpha = static.alpha
-            k, k2, weight = self._reciprocal(cell, kvectors, alpha)
+            k, k2, weight = self._reciprocal(cell, arrays.kvectors, alpha)
             phase = do("matmul", positions, do("transpose", k))
             cos = do("cos", phase)
             sin = do("sin", phase)
@@ -467,7 +483,7 @@ class QEq(PotentialBase):
 
             def kernel(*args: Any) -> tuple[Any, ...]:
                 out = self._analytic(
-                    args,
+                    _Arrays(*args),
                     static,
                     want_forces="forces" in names,
                     want_stress="stress" in names,
@@ -514,7 +530,7 @@ class QEq(PotentialBase):
         want_stress = "stress" in props and resolved == "analytic"
 
         result: dict[str, Any] | None = None
-        if self.jit and resolved == "analytic":
+        if self._compiles and resolved == "analytic":
             want = tuple(p for p in ("forces", "stress") if p in props)
             result = self._jit_analytic(arrays, static, want)
         if result is None:
@@ -526,7 +542,7 @@ class QEq(PotentialBase):
             )
 
         if resolved == "autodiff":
-            positions, cell = arrays[0], arrays[1]
+            positions, cell = arrays.positions, arrays.cell
             relaxed = self.charge_response == "relaxed"
             fixed = None if relaxed else ad.stop_gradient(result["charges"])
             energy_fn = self._energy_fn(arrays, static, fixed)

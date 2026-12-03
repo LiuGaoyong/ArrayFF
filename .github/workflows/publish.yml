@@ -1,12 +1,13 @@
 name: Build, Test & Publish to PyPI
 
+# Packaging is only built for releases; tests run in pytest.yml.
 on:
   release:
     types: [published]
   push:
-    # tags:
-    #   - 'v*' # Alternative: only build for tags.
-  pull_request:
+    tags:
+      - "v*"
+  workflow_dispatch:
 
 jobs:
   build:
@@ -64,6 +65,7 @@ jobs:
       - build
       - build_conda
     runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
     steps:
       - name: Download all the dists A
         uses: actions/download-artifact@v8

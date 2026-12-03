@@ -1,22 +1,93 @@
-"""Thin wrappers around :mod:`autoray` used by every numerical module.
+"""Backend dispatch used by every numerical module.
 
-``arrayff`` talks to arrays exclusively through :func:`do`. The wrapper exists
-so that (a) the ``autograd`` module alias is registered exactly once, before
-any dispatch happens, and (b) error messages point at arrayff instead of
-autoray.
+``arrayff`` talks to arrays exclusively through :func:`do`.  When
+:mod:`autoray` is installed (needed for torch, JAX and ``jit``) the call is
+forwarded to ``autoray.do``.  Without it, NumPy and autograd arrays are
+dispatched by a small built-in resolver that looks functions up in
+``numpy`` / ``autograd.numpy`` (and their ``scipy.special``).
 """
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
 
-import autoray as ar
 import numpy as np
-from autoray.autoray import register_module_alias
 
-from arrayff.utils.backend import infer_backend
+from arrayff.utils.backend import backend_name, infer_backend
+from arrayff.utils.exceptions import MissingBackendError
+
+try:
+    import autoray as ar
+    from autoray.autoray import register_module_alias
+except ImportError:  # optional: NumPy/autograd work without it
+    ar = None
+    register_module_alias = None
 
 _AUTOGRAD_ALIAS_REGISTERED = False
+
+#: Functions registered by arrayff, keyed by ``(backend, name)``.
+_FUNCTIONS: dict[tuple[str, str], Any] = {
+    ("numpy", "stop_gradient"): lambda x: x,
+    ("numpy", "astype"): lambda x, dtype: x.astype(dtype),
+    ("autograd", "astype"): lambda x, dtype: x.astype(dtype),
+}
+
+_FALLBACK_MODULES = {"numpy": "numpy", "autograd": "autograd.numpy"}
+_FALLBACK_SPECIAL = {
+    "numpy": "scipy.special",
+    "autograd": "autograd.scipy.special",
+}
+
+
+def register_function(backend: str, name: str, fn: Any) -> None:
+    """Register ``fn`` as ``name`` for ``backend`` (also with autoray)."""
+    _FUNCTIONS[backend, name] = fn
+    if ar is not None:
+        ar.register_function(backend, name, fn)
+
+
+def get_function(backend: str, name: str) -> Any:
+    """Return the implementation of ``name`` for ``backend``."""
+    fn = _FUNCTIONS.get((backend, name))
+    if fn is not None:
+        return fn
+    if ar is not None:
+        return ar.get_lib_fn(backend, name)
+    if backend not in _FALLBACK_MODULES:
+        raise MissingBackendError(
+            f"autoray is required for the {backend!r} backend; install it "
+            f"with `pip install arrayff[{backend}]` (or `pip install autoray`)"
+        )
+    if name.startswith("scipy.special."):
+        module = _FALLBACK_SPECIAL[backend]
+        attr = name.removeprefix("scipy.special.")
+    else:
+        module, _, attr = (
+            _FALLBACK_MODULES[backend] + "." + name
+        ).rpartition(".")
+    fn = getattr(importlib.import_module(module), attr)
+    _FUNCTIONS[backend, name] = fn
+    return fn
+
+
+def _dispatch_backend(args: tuple[Any, ...], like: Any) -> str:
+    """Backend chosen by :func:`do` when autoray is not installed."""
+    if isinstance(like, str):
+        return like
+    if like is not None:
+        candidates: tuple[Any, ...] = (like,)
+    else:
+        candidates = args
+    for arg in candidates:
+        if isinstance(arg, (list, tuple)) and arg:
+            arg = arg[0]
+        if isinstance(arg, (str, int, float, bool, type(None), tuple, list)):
+            continue
+        name = backend_name(arg)
+        if name != "builtins":
+            return name
+    return "numpy"
 
 
 def _autograd_special(name: str):
@@ -38,24 +109,25 @@ def _torch_special(name: str):
 
 
 def register_autograd_alias() -> None:
-    """Teach autoray how to dispatch on :mod:`autograd` traced arrays.
+    """Teach the dispatcher about :mod:`autograd` traced arrays.
 
-    ``autoray`` infers the backend name ``"autograd"`` for HIPS autograd
-    ``ArrayBox`` objects.  The module mapping is registered lazily and only
-    once; importing arrayff does not import autograd itself.
+    The backend name ``"autograd"`` is used for HIPS autograd ``ArrayBox``
+    objects.  The mappings are registered lazily and only once; importing
+    arrayff does not import autograd (or torch) itself.
     """
     global _AUTOGRAD_ALIAS_REGISTERED
     if _AUTOGRAD_ALIAS_REGISTERED:
         return
-    register_module_alias("autograd", "autograd.numpy")
+    _AUTOGRAD_ALIAS_REGISTERED = True
+    if register_module_alias is not None:
+        register_module_alias("autograd", "autograd.numpy")
     for name in ("erf", "erfc"):
-        ar.register_function(
+        register_function(
             "autograd", f"scipy.special.{name}", _autograd_special(name)
         )
-        ar.register_function(
+        register_function(
             "torch", f"scipy.special.{name}", _torch_special(name)
         )
-    _AUTOGRAD_ALIAS_REGISTERED = True
 
 
 def _contains_autograd(value: Any) -> bool:
@@ -92,7 +164,9 @@ def do(fn: str, *args: Any, like: str | None = None, **kwargs: Any) -> Any:
         # Autograd table/index arrays are plain numpy arrays; force the
         # dispatch backend when the first argument is one of those tables.
         like = "autograd"
-    return ar.do(fn, *args, like=like, **kwargs)
+    if ar is not None:
+        return ar.do(fn, *args, like=like, **kwargs)
+    return get_function(_dispatch_backend(args, like), fn)(*args, **kwargs)
 
 
 def require_same_backend(*arrays: Any) -> str:
@@ -159,12 +233,68 @@ def device_of(array: Any) -> Any:
     return None
 
 
+def _numpy_segment_sum(
+    data: np.ndarray, segment_ids: np.ndarray, num_segments: int
+) -> np.ndarray:
+    out = np.zeros((num_segments,) + data.shape[1:], dtype=data.dtype)
+    np.add.at(out, segment_ids, data)
+    return out
+
+
+_AUTOGRAD_SEGMENT_SUM: Any = None
+
+
+def _autograd_segment_sum(
+    data: Any, segment_ids: np.ndarray, num_segments: int
+) -> Any:
+    global _AUTOGRAD_SEGMENT_SUM
+    if _AUTOGRAD_SEGMENT_SUM is None:
+        from autograd.extend import defvjp, primitive
+
+        @primitive
+        def segment_sum_primitive(data, segment_ids, num_segments):
+            return _numpy_segment_sum(data, segment_ids, num_segments)
+
+        defvjp(
+            segment_sum_primitive,
+            lambda ans, data, segment_ids, num_segments: (
+                lambda g: g[segment_ids]
+            ),
+        )
+        _AUTOGRAD_SEGMENT_SUM = segment_sum_primitive
+    return _AUTOGRAD_SEGMENT_SUM(data, segment_ids, num_segments)
+
+
+def segment_sum(data: Any, segment_ids: Any, num_segments: int) -> Any:
+    """Sum the rows of ``data`` into ``num_segments`` bins.
+
+    ``out[s] = sum(data[i] for i where segment_ids[i] == s)``; differentiable
+    with respect to ``data`` on every backend.
+    """
+    register_autograd_alias()
+    backend = backend_name(data)
+    if backend == "torch":
+        import torch
+
+        ids = torch.as_tensor(segment_ids, device=data.device)
+        out = data.new_zeros((num_segments,) + tuple(data.shape[1:]))
+        return out.index_add(0, ids, data)
+    if backend == "jax":
+        import jax
+
+        return jax.ops.segment_sum(data, segment_ids, num_segments)
+    ids = np.asarray(to_numpy(segment_ids))
+    if backend == "autograd":
+        return _autograd_segment_sum(data, ids, num_segments)
+    return _numpy_segment_sum(np.asarray(data), ids, num_segments)
+
+
 def to_numpy(array: Any) -> Any:
     """Convert a backend array to ``numpy`` (detaching any autograd graph)."""
     register_autograd_alias()
     if isinstance(array, np.ndarray):
         return array
-    backend = ar.infer_backend(array)
+    backend = backend_name(array)
     if backend == "torch":
         return array.detach().cpu().numpy()
     if backend == "jax":

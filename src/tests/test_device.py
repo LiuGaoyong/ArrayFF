@@ -83,6 +83,35 @@ def test_numpy_backend_rejects_devices():
         EMT(device="cuda")
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_torch_modules_follow_module_to(device):
+    from arrayff.potentials import EMTTorch, LJTorch, MorseTorch
+
+    ar = bulk("Ar", "fcc", a=5.26, cubic=True)
+    cu = _cu()
+    morse_init = {29: {"r0": 2.5, "depth": 0.3, "a": 1.5}}
+    cases = [
+        (LJTorch(species=[18]), ar),
+        (EMTTorch(), cu),
+        (MorseTorch(species=[29], initial=morse_init, cutoff=6.0), cu),
+    ]
+    for module, atoms in cases:
+        reference = module(atoms).item()
+        module.to(device=device, dtype=torch.float32)
+        energy = module(atoms)
+        assert energy.device.type == torch.device(device).type
+        assert energy.dtype == torch.float32
+        assert energy.item() == pytest.approx(reference, abs=5e-4)
+        if any(p.requires_grad for p in module.parameters()):
+            energy.backward()
+        # Two steps: torch 2.14 zeroes MPS tensors on a combined
+        # device+dtype conversion to the CPU.
+        module.to("cpu").to(torch.float64)
+        assert module(atoms).item() == pytest.approx(
+            reference, rel=1e-6, abs=1e-6
+        )
+
+
 def test_composite_rejects_mixed_devices():
     if len(DEVICES) < 2:
         pytest.skip("needs a second torch device")

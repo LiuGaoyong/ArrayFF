@@ -1,7 +1,7 @@
 """Backend agnostic automatic differentiation.
 
 This module merges the former ``arrayff.ad`` package into a single file:
-detach helpers, the autoray transform registry and the public transforms.
+detach helpers, the transform registry and the public transforms.
 Importing it never imports torch/jax/autograd; registration happens when a
 transform is first requested for a backend.
 """
@@ -11,10 +11,9 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
-import autoray as ar
-
-from arrayff.utils.backend import is_available, resolve_ad_backend
-from arrayff.utils.dispatch import do
+from arrayff.utils.backend import backend_name, is_available, resolve_ad_backend
+from arrayff.utils.dispatch import do, get_function, register_function
+from arrayff.utils.exceptions import MissingBackendError
 
 __all__ = [
     "grad",
@@ -34,9 +33,11 @@ __all__ = [
 def stop_gradient(x: Any) -> Any:
     """Return ``x`` with its gradient contribution removed.
 
-    Dispatches through autoray, so the same call works for numpy (identity),
-    torch (``.detach()``), JAX (``lax.stop_gradient``) and autograd.
+    Works for numpy (identity), torch (``.detach()``), JAX
+    (``lax.stop_gradient``) and autograd.
     """
+    if backend_name(x) == "autograd":
+        register_backend("autograd")
     return do("stop_gradient", x)
 
 
@@ -76,11 +77,11 @@ def _vjp_from_immediate(module: Any) -> Callable[[Callable], Callable]:
 def _register_jax() -> None:
     import jax
 
-    ar.register_function("jax", "grad", jax.grad)
-    ar.register_function("jax", "value_and_grad", jax.value_and_grad)
-    ar.register_function("jax", "jacrev", jax.jacrev)
-    ar.register_function("jax", "jvp", _jvp_from_immediate(jax))
-    ar.register_function("jax", "vjp", _vjp_from_immediate(jax))
+    register_function("jax", "grad", jax.grad)
+    register_function("jax", "value_and_grad", jax.value_and_grad)
+    register_function("jax", "jacrev", jax.jacrev)
+    register_function("jax", "jvp", _jvp_from_immediate(jax))
+    register_function("jax", "vjp", _vjp_from_immediate(jax))
 
 
 def _register_torch() -> None:
@@ -94,11 +95,11 @@ def _register_torch() -> None:
 
         return transformed
 
-    ar.register_function("torch", "grad", tf.grad)
-    ar.register_function("torch", "value_and_grad", value_and_grad)
-    ar.register_function("torch", "jacrev", tf.jacrev)
-    ar.register_function("torch", "jvp", _jvp_from_immediate(tf))
-    ar.register_function("torch", "vjp", _vjp_from_immediate(tf))
+    register_function("torch", "grad", tf.grad)
+    register_function("torch", "value_and_grad", value_and_grad)
+    register_function("torch", "jacrev", tf.jacrev)
+    register_function("torch", "jvp", _jvp_from_immediate(tf))
+    register_function("torch", "vjp", _vjp_from_immediate(tf))
 
 
 def _register_autograd() -> None:
@@ -132,21 +133,21 @@ def _register_autograd() -> None:
 
         return apply
 
-    ar.register_function("autograd", "grad", autograd.grad)
-    ar.register_function(
+    register_function("autograd", "grad", autograd.grad)
+    register_function(
         "autograd", "value_and_grad", autograd.value_and_grad
     )
-    ar.register_function("autograd", "jacrev", autograd.jacobian)
-    ar.register_function("autograd", "jvp", jvp)
-    ar.register_function("autograd", "vjp", vjp)
-    ar.register_function("autograd", "stop_gradient", _stop_gradient)
+    register_function("autograd", "jacrev", autograd.jacobian)
+    register_function("autograd", "jvp", jvp)
+    register_function("autograd", "vjp", vjp)
+    register_function("autograd", "stop_gradient", _stop_gradient)
 
 
 def _register_numpy() -> None:
     import numpy as np
 
     # Plain numpy arrays carry no derivative information: detaching is a no-op.
-    ar.register_function("numpy", "stop_gradient", lambda x: np.asarray(x))
+    register_function("numpy", "stop_gradient", lambda x: np.asarray(x))
 
 
 def _REGISTRARS() -> dict[str, Callable[[], None]]:
@@ -166,8 +167,16 @@ def register_backend(backend: str) -> None:
     if registrar is None:
         raise ValueError(f"No autodiff backend named {backend!r}")
     if backend != "numpy" and not is_available(backend):
-        raise ImportError(
-            f"The {backend!r} backend is not installed; install its extra"
+        hint = (
+            "autograd differentiates NumPy arrays; install it with "
+            "`pip install arrayff[autograd]`, or use method='analytic' / "
+            "the torch or jax backend"
+            if backend == "autograd"
+            else f"install it with `pip install arrayff[{backend}]`"
+        )
+        raise MissingBackendError(
+            f"Automatic differentiation needs {backend!r}, which is not "
+            f"installed; {hint}."
         )
     registrar()
     _REGISTERED.add(backend)
@@ -195,7 +204,7 @@ def _unary(f: Callable[..., Any], argnum: int, primals: tuple) -> Callable:
 def _factory(name: str, primals: tuple, argnum: int) -> Callable:
     backend = resolve_ad_backend(primals[argnum])
     register_backend(backend)
-    return ar.get_lib_fn(backend, name)
+    return get_function(backend, name)
 
 
 def grad(f: Callable[..., Any], argnum: int = 0) -> Callable[..., Any]:

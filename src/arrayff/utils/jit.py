@@ -11,8 +11,6 @@ from collections import OrderedDict
 from typing import Any
 from collections.abc import Callable
 
-import autoray as ar
-
 #: Marker stored in a :class:`KernelCache` for keys whose compilation failed.
 FAILED = object()
 
@@ -66,12 +64,20 @@ def jit(
     Only functions written with :func:`arrayff.utils.dispatch.do` are traced,
     so kernels must not call backend specific functions directly.
     """
-    return ar.autojit(fn, backend=backend, compiler_opts=compiler_opts)
+    return _autoray().autojit(
+        fn, backend=backend, compiler_opts=compiler_opts
+    )
 
 
 def autojit(fn: Callable[..., Any], backend: str) -> Callable[..., Any]:
     """Alias used by :class:`arrayff.potentials.base.Potential`."""
-    return ar.autojit(fn, backend=backend)
+    return _autoray().autojit(fn, backend=backend)
+
+
+def _autoray() -> Any:
+    from arrayff.utils.optional import require
+
+    return require("autoray", extra="torch")
 
 
 def enable_x64() -> None:

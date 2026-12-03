@@ -23,6 +23,7 @@ def _cu():
 @pytest.mark.parametrize("layout", ["edges", "padded"])
 @pytest.mark.parametrize("smooth", [False, True])
 def test_lj_analytic_matches_autodiff(layout, smooth):
+    pytest.importorskip("autograd")
     atoms = _ar()
     calc = LennardJones(
         cutoff=8.0,
@@ -45,6 +46,7 @@ def test_lj_analytic_matches_autodiff(layout, smooth):
 
 @pytest.mark.parametrize("asap_cutoff", [False, True])
 def test_emt_analytic_matches_autodiff_and_ase(asap_cutoff):
+    pytest.importorskip("autograd")
     atoms = _cu()
     calc = EMT(asap_cutoff=asap_cutoff)
     analytic = calc.energy_and_forces(atoms, method="analytic")
@@ -63,7 +65,9 @@ def test_emt_analytic_matches_autodiff_and_ase(asap_cutoff):
     np.testing.assert_allclose(analytic[1], atoms.get_forces(), atol=1e-11)
 
 
+@pytest.mark.filterwarnings("ignore::arrayff.utils.exceptions.AccuracyWarning")
 def test_qeq_frozen_relaxed_and_stress():
+    pytest.importorskip("autograd")
     atoms = Atoms(
         "OH2",
         positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]],

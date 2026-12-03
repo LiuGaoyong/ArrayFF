@@ -216,7 +216,9 @@ def _rows():
         n = len(atoms)
         for backend in BACKENDS:
             try:
-                qeq = QEq(chi=4.5, J=12.0, backend=backend)
+                qeq = QEq(
+                    chi=4.5, J=12.0, kernel="gaussian", backend=backend
+                )
                 rows.append(
                     _row(
                         n,
@@ -227,7 +229,13 @@ def _rows():
                         *_arrayff_case(qeq, atoms),
                     )
                 )
-                qeq_jit = QEq(chi=4.5, J=12.0, backend=backend, jit=True)
+                qeq_jit = QEq(
+                    chi=4.5,
+                    J=12.0,
+                    kernel="gaussian",
+                    backend=backend,
+                    jit=True,
+                )
                 seconds, compile_seconds = _arrayff_case(qeq_jit, atoms)
                 rows.append(
                     _row(n, "QEq", backend, "analytic", True, seconds,
@@ -241,7 +249,7 @@ def _rows():
             composite = LennardJones(
                 cutoff=8.0, sigma=3.405, epsilon=0.01032,
                 backend=backend,
-            ) + QEq(chi=4.5, J=12.0, backend=backend)
+            ) + QEq(chi=4.5, J=12.0, kernel="gaussian", backend=backend)
             rows.append(
                 _row(
                     len(atoms),

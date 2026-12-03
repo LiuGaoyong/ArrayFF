@@ -15,6 +15,8 @@ from arrayff.utils import enable_x64
 @pytest.mark.parametrize("method", ["analytic", "autodiff"])
 def test_lj_jit_matches_eager(backend, method):
     pytest.importorskip(backend)
+    if backend == "numpy" and method == "autodiff":
+        pytest.importorskip("autograd")
     if backend == "jax":
         enable_x64()
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat((2, 2, 2))
@@ -30,6 +32,18 @@ def test_lj_jit_matches_eager(backend, method):
         eager.stress(atoms),
         atol=1e-8,
     )
+
+
+def test_numpy_jit_runs_eagerly_without_warning():
+    import warnings
+
+    atoms = bulk("Cu", "fcc", a=3.6, cubic=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        jitted = EMT(jit=True).energy_and_forces(atoms)
+    eager = EMT().energy_and_forces(atoms)
+    assert jitted[0] == eager[0]
+    np.testing.assert_array_equal(jitted[1], eager[1])
 
 
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")

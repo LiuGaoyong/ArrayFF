@@ -20,6 +20,7 @@ F = lambda x: do("sum", x**2)  # noqa: E731
 
 
 def test_numpy_routes_to_autograd():
+    pytest.importorskip("autograd")
     x = np.array([1.0, 2.0, 3.0])
     np.testing.assert_allclose(grad(F)(x), 2 * x)
     value, gradient = value_and_grad(F)(x)
@@ -28,7 +29,18 @@ def test_numpy_routes_to_autograd():
     assert "autograd" in registered_backends()
 
 
+def test_missing_autograd_has_install_hint(monkeypatch):
+    from arrayff.utils import ad
+    from arrayff.utils.exceptions import MissingBackendError
+
+    monkeypatch.setattr(ad, "_REGISTERED", set())
+    monkeypatch.setattr(ad, "is_available", lambda name: False)
+    with pytest.raises(MissingBackendError, match=r"arrayff\[autograd\]"):
+        grad(F)(np.array([1.0, 2.0]))
+
+
 def test_numpy_jacrev():
+    pytest.importorskip("autograd")
     jacobian = np.asarray(jacrev(lambda x: x**2)(np.array([1.0, 2.0, 3.0])))
     np.testing.assert_allclose(jacobian, np.diag([2.0, 4.0, 6.0]))
 
@@ -66,6 +78,7 @@ def test_jax_transforms():
 
 
 def test_stop_gradient_cuts_the_tape():
+    pytest.importorskip("autograd")
     x = np.array([1.0, 2.0])
     detached = stop_gradient(x)
     np.testing.assert_allclose(detached, x)

@@ -29,6 +29,11 @@ def test_kdtree_query_ball_point() -> None:
     assert len(i) == int(brute.sum())
 
 
+def test_unknown_keyword_is_rejected() -> None:
+    with pytest.raises(TypeError, match="cutof"):
+        neighbor_list("ij", molecule("CH4"), 1.5, cutof=1.0)
+
+
 def test_sklearn_matches_scipy() -> None:
     pytest.importorskip("sklearn")
     rng = np.random.default_rng(1)

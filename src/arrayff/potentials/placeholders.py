@@ -19,7 +19,7 @@ class _Placeholder:
     def __init__(self, *args, **kwargs) -> None:
         raise ScopeError(
             f"{type(self).__name__} is declared in the API but not implemented "
-            "yet; see docs/architecture.md for the roadmap."
+            "yet; see the Status table in the README for the roadmap."
         )
 
 

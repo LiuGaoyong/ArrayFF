@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 from torch import nn
 
@@ -20,6 +22,7 @@ class EAMTorch(EAM, TorchPotential):
         *,
         max_neighbors: int | None = None,
         dtype: torch.dtype = torch.float64,
+        device: Any = None,
     ) -> None:
         nn.Module.__init__(self)
         EAM.__init__(
@@ -29,3 +32,4 @@ class EAMTorch(EAM, TorchPotential):
             dtype=dtype,
             max_neighbors=max_neighbors,
         )
+        self._init_placement(dtype, device)

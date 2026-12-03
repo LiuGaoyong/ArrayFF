@@ -24,17 +24,13 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Chemistry",
     "Intended Audience :: Science/Research",
 ]
-dependencies = [
-    "numpy",
-    "ase>=3.23",
-    "autoray>=0.6",
-    "autograd>=1.6",
-    "scipy>=1.6",
-]
+dependencies = ["numpy", "ase>=3.23", "scipy>=1.6"]
 
 [project.optional-dependencies]
-torch = ["torch>=2.3"]
-jax = ["jax>=0.5"]
+autograd = ["autograd>=1.6"]
+autoray = ["autoray>=0.6"]
+torch = ["torch>=2.3", "autoray>=0.6"]
+jax = ["jax>=0.5", "autoray>=0.6"]
 sklearn = ["scikit-learn>=1.5"]
 builders = ["vesin", "matscipy", "pymatgen", "scikit-learn>=1.5"]
 
@@ -49,6 +45,7 @@ dev = [
     "chemiscope",
     # "playwright>=1.52", # chemiscope [headless]
     "autograd>=1.6",
+    "autoray>=0.6",
     "nglview",
     "jax>=0.5",
     "torch>=2.10",

@@ -68,6 +68,15 @@ class PotentialBase(abc.ABC):
             )
         self.method = method
 
+    @property
+    def _compiles(self) -> bool:
+        """Whether ``jit`` takes effect: only torch and JAX compile kernels.
+
+        autoray's NumPy "compiler" cannot trace these kernels, so
+        ``jit=True`` on the NumPy backend runs eagerly, without a warning.
+        """
+        return self.jit and self.backend in ("torch", "jax")
+
     def _to_backend(self, value: Any) -> Any:
         """Place ``value`` on this potential's backend, dtype and device."""
         return to_backend(
@@ -608,7 +617,7 @@ class Potential(PotentialBase):
 
         if resolved == "analytic":
             analytic_table = self._analytic_table(table, len(atoms))
-            if self.jit:
+            if self._compiles:
                 result = self._jit_evaluate(
                     positions,
                     species,
@@ -634,7 +643,7 @@ class Potential(PotentialBase):
                 self._jit_evaluate_ad(
                     positions, species, table, cell, pbc, params, props
                 )
-                if self.jit
+                if self._compiles
                 else None
             )
             if jitted is not None:

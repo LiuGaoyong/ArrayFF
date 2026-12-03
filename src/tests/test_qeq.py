@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -9,6 +11,12 @@ from ase.build import bulk
 
 from arrayff.electrostatics import QEq
 from arrayff.electrostatics.qeq import KE
+from arrayff.utils.exceptions import AccuracyWarning
+
+# Shielded-kernel periodic tests exercise the approximation on purpose.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore::arrayff.utils.exceptions.AccuracyWarning"
+)
 
 PARAMS = dict(
     chi={8: 8.5, 1: 4.5},
@@ -82,14 +90,19 @@ def _salt(rattle=0.0):
 
 def _point_charge_energy(calc, atoms, charges):
     arrays, static = calc._setup(atoms)
-    positions, cell, _, hardness, images, kvectors, self_mask = arrays
-    geometry = calc._real_geometry(
-        positions, cell, images, self_mask, static
-    )
-    matrix = calc._hamiltonian(
-        positions, cell, hardness, kvectors, geometry, static
-    )
+    matrix, _ = calc._matrix(arrays.positions, arrays.cell, arrays, static)
     return 0.5 * charges @ np.asarray(matrix) @ charges
+
+
+def test_shielded_periodic_warns_once():
+    calc = QEq(**SALT)
+    with pytest.warns(AccuracyWarning, match="gaussian"):
+        calc.energy(_salt())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        calc.energy(_salt())
+        QEq(**SALT, kernel="gaussian").energy(_salt())
+        QEq(**PARAMS).energy(_water())
 
 
 @pytest.mark.parametrize("kernel,lam", [("gaussian", 0.05), ("shielded", 1e-4)])
@@ -152,6 +165,7 @@ def test_periodic_forces_match_finite_differences(kernel):
 @pytest.mark.parametrize("kernel", ["gaussian", "shielded"])
 @pytest.mark.parametrize("response", ["frozen", "relaxed"])
 def test_periodic_analytic_autodiff_and_fd_agree(kernel, response):
+    pytest.importorskip("autograd")
     atoms = _salt(rattle=0.1)
     atoms.set_cell(atoms.cell.array @ [[1, 0.05, 0], [0, 1, 0], [0, 0.1, 1]],
                    scale_atoms=True)
@@ -210,6 +224,7 @@ def test_periodic_backends_agree(backend):
 
 
 def test_gaussian_kernel_cluster():
+    pytest.importorskip("autograd")
     atoms = _water()
     calc = QEq(**PARAMS, kernel="gaussian")
     charges = calc.charges(atoms)

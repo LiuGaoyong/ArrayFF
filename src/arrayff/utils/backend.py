@@ -1,17 +1,34 @@
 """Array backend detection and policy helpers.
 
 Arrayff never branches on the backend inside numerical kernels: the backend
-is inferred from the arrays themselves and ``autoray`` dispatches accordingly.
+is inferred from the arrays themselves and :func:`arrayff.utils.dispatch.do`
+dispatches accordingly (through ``autoray`` when it is installed).
 This module only collects the few places where a policy decision is needed
 (e.g. which engine provides autodiff for ``numpy`` arrays).
 """
 
 from __future__ import annotations
 
-import importlib.util
 from typing import Any
 
-import autoray as ar
+from arrayff.utils.optional import is_available
+
+try:
+    import autoray as ar
+except ImportError:  # optional: NumPy/autograd work without it
+    ar = None
+
+__all__ = [
+    "AD_BACKENDS",
+    "ARRAY_BACKENDS",
+    "NUMPY_AD_BACKEND",
+    "available_backends",
+    "backend_name",
+    "default_dtype",
+    "infer_backend",
+    "is_available",
+    "resolve_ad_backend",
+]
 
 #: Backends whose arrays can flow through the kernels.
 ARRAY_BACKENDS = ("numpy", "torch", "jax", "autograd")
@@ -21,6 +38,17 @@ AD_BACKENDS = ("torch", "jax", "autograd")
 
 #: Backend used to differentiate plain ``numpy`` inputs.
 NUMPY_AD_BACKEND = "autograd"
+
+_MODULE_BACKENDS = {"jaxlib": "jax"}
+
+
+def backend_name(array: Any) -> str:
+    """Return the backend name of a single object (``"builtins"`` for
+    Python scalars), using autoray when available."""
+    if ar is not None:
+        return ar.infer_backend(array)
+    module = type(array).__module__.split(".")[0]
+    return _MODULE_BACKENDS.get(module, module)
 
 
 def infer_backend(*arrays: Any) -> str:
@@ -34,7 +62,7 @@ def infer_backend(*arrays: Any) -> str:
     for array in arrays:
         if array is None:
             continue
-        name = ar.infer_backend(array)
+        name = backend_name(array)
         if name in ("builtins", "dask"):  # pragma: no cover - defensive
             continue
         names.add(name)
@@ -82,11 +110,6 @@ def default_dtype(backend: str) -> Any:
 
         return np.dtype("float64")
     raise ValueError(f"Unknown backend: {backend!r}")
-
-
-def is_available(name: str) -> bool:
-    """Return whether the optional dependency ``name`` is importable."""
-    return importlib.util.find_spec(name) is not None
 
 
 def available_backends() -> tuple[str, ...]:

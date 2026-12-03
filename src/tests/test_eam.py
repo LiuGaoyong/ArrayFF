@@ -12,8 +12,10 @@ from ase.calculators.eam import EAM as AseEAM
 from arrayff.potentials import EAM
 
 
-def _write_table(path: pathlib.Path) -> pathlib.Path:
-    nrho, drho, nr, dr, cutoff = 2000, 0.01, 6000, 0.001, 6.0
+def _write_table(
+    path: pathlib.Path, dr: float = 0.001, nr: int = 6000
+) -> pathlib.Path:
+    nrho, drho, cutoff = 2000, 0.01, 6.0
     rho = np.arange(nrho) * drho
     r = np.arange(nr) * dr
     embedded = -np.sqrt(rho) + 0.1 * rho
@@ -42,9 +44,24 @@ def test_energy_and_forces_match_ase(table_file):
     atoms = _atoms()
     energy, forces = EAM(table_file).energy_and_forces(atoms)
     atoms.calc = AseEAM(potential=str(table_file))
-    # Linear interpolation against ASE's cubic spline: 1e-4 relative energy.
-    assert energy == pytest.approx(atoms.get_potential_energy(), rel=1e-4)
+    # Same not-a-knot cubic spline as ASE: agreement to round-off.
+    assert energy == pytest.approx(atoms.get_potential_energy(), rel=1e-9)
     np.testing.assert_allclose(forces, atoms.get_forces(), atol=1e-8)
+
+
+def test_forces_are_continuous_across_grid_points(tmp_path):
+    """The spline slope is continuous, so forces do not jump at knots."""
+    path = _write_table(tmp_path / "coarse.eam.alloy", dr=0.01, nr=600)
+    calc = EAM(path, skin=0.0)
+    atoms = bulk("Cu", "fcc", a=3.615, cubic=True)
+    forces = []
+    for x in np.linspace(0.0, 0.02, 201):
+        moved = atoms.copy()
+        moved.positions[0, 0] += x
+        forces.append(calc.energy_and_forces(moved)[1][0, 0])
+    steps = np.abs(np.diff(forces))
+    # A kink would make some steps much larger than the typical one.
+    assert steps.max() < 1.01 * np.median(steps)
 
 
 @pytest.mark.parametrize("backend", ["torch", "jax", "autograd"])
@@ -85,6 +102,7 @@ def test_unknown_element(table_file):
 
 
 def test_analytic_matches_autodiff_and_stress(table_file):
+    pytest.importorskip("autograd")
     atoms = _atoms()
     calc = EAM(table_file)
     analytic = calc.energy_and_forces(atoms, method="analytic")

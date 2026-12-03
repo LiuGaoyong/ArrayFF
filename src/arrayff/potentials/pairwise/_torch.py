@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from arrayff.potentials._torch import TorchPotential
+from arrayff.potentials._torch import TorchPotential, sync_placement
 from arrayff.potentials.pairwise.lj import (
     KIM_LJ_PARAMETERS,
     SIGMA_TO_R0,
@@ -44,6 +44,7 @@ class PairwiseTorch(nn.Module):
         *,
         cutoff: float = 10.0,
         dtype: torch.dtype = torch.float64,
+        device: Any = None,
     ) -> None:
         nn.Module.__init__(self)
         self.elements = sorted(int(z) for z in species)
@@ -75,6 +76,16 @@ class PairwiseTorch(nn.Module):
                 for name in names
             }
         )
+        self.register_buffer(
+            "_placement", torch.zeros(0, dtype=dtype), persistent=False
+        )
+        if device is not None:
+            self.to(device)
+
+    def _apply(self, fn, *args, **kwargs):
+        module = super()._apply(fn, *args, **kwargs)
+        sync_placement(self.potential, self._placement)
+        return module
 
     def parameters_for_pairs(self) -> PairParameters:
         return PairParameters(
@@ -139,6 +150,7 @@ class LJTorch(LennardJones, TorchPotential):
         *,
         max_neighbors: int | None = None,
         dtype: torch.dtype = torch.float64,
+        device: Any = None,
     ) -> None:
         nn.Module.__init__(self)
         LennardJones.__init__(
@@ -160,6 +172,7 @@ class LJTorch(LennardJones, TorchPotential):
         self.register_buffer(
             "cutoff_table", torch.as_tensor(cutoff, dtype=dtype)
         )
+        self._init_placement(dtype, device)
 
     def element_parameters(self, elements: np.ndarray) -> PairParameters:
         found = [int(z) for z in elements]

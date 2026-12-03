@@ -479,10 +479,9 @@ def neighbor_list(
     self_interaction: bool = False,
     bothways: bool = True,
     sorted: bool = True,
-    *args,
+    *,
     max_nbins: int = int(1e6),
     indices: ArrayLike | None = None,
-    **kwargs,
 ) -> tuple[np.ndarray, ...]:
     """Compute a neighbor list for an atomic configuration.
 

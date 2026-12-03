@@ -17,3 +17,7 @@ class ShapeError(ArrayFFError, ValueError):
 
 class ScopeError(ArrayFFError, NotImplementedError):
     """A feature is declared in the API but not implemented yet."""
+
+
+class AccuracyWarning(UserWarning):
+    """A requested model is evaluated with a known approximation."""
