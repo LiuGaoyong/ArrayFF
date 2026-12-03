@@ -1,0 +1,179 @@
+"""Embedded atom method (EAM) potential.
+
+Follows ``ase.calculators.eam``::
+
+    E = sum_i F_i(rho_i) + 1/2 sum_{i,j} phi_{a_i,a_j}(r_ij)
+    rho_i = sum_{j != i} rho_{a_j}(r_ij)
+
+All three functions are tabulated on uniform grids and evaluated with the
+not-a-knot cubic spline of :mod:`arrayff.core.interp` (the interpolant used
+by ASE), so forces are continuous and the kernel stays vectorised and
+differentiable on every backend.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+from arrayff.core.dispatch import do
+from arrayff.core.interp import spline_coefficients, spline_rows
+from arrayff.core.system import System, graph_sum, graph_volume
+from arrayff.io.eam_setfl import EAMTable, read_setfl
+from arrayff.models.base import Potential
+from arrayff.neighbors.container import Neighbors
+from arrayff.neighbors.pairs import pair_view
+
+__all__ = ["EAM"]
+
+
+class EAM(Potential):
+    """Tabulated EAM potential read from an ``setfl`` file."""
+
+    name = "eam"
+
+    def __init__(
+        self,
+        potential: str,
+        cutoff: float | None = None,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        max_neighbors: int | None = None,
+        builder: str = "scipy",
+        skin: float = 0.5,
+        jit: bool = False,
+        method: str = "auto",
+        layout: str | None = None,
+    ) -> None:
+        self.table: EAMTable = read_setfl(potential)
+        self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
+        super().__init__(
+            cutoff or self.table.cutoff,
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            max_neighbors=max_neighbors,
+            builder=builder,
+            skin=skin,
+            jit=jit,
+            method=method,
+            layout=layout,
+        )
+
+    def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
+        key = tuple(int(z) for z in elements)
+        cached = self._param_cache.get(key)
+        if cached is not None:
+            return cached
+        index = np.array([self.table.index_of(int(z)) for z in elements])
+        size = len(elements)
+        rphi = self.table.rphi[np.ix_(index, index)].reshape(size * size, -1)
+        dr, drho = self.table.dr, self.table.drho
+        result = {
+            "size": size,
+            "embedded": self._to_backend(
+                spline_coefficients(self.table.embedded[index], drho)
+            ),
+            "density": self._to_backend(
+                spline_coefficients(self.table.density[index], dr)
+            ),
+            "rphi": self._to_backend(spline_coefficients(rphi, dr)),
+            "nr": self.table.nr,
+            "dr": dr,
+            "nrho": self.table.nrho,
+            "drho": drho,
+        }
+        self._param_cache[key] = result
+        return result
+
+    def _eam_terms(
+        self,
+        system: System,
+        nbrs: Neighbors,
+        params: dict[str, Any],
+        *,
+        with_derivatives: bool,
+    ) -> tuple[Any, Any, Any]:
+        """Return ``(energies, view, dE/dr / r)``; the last is ``None``
+        unless ``with_derivatives``."""
+        species = system.species
+        view = pair_view(system, nbrs.pairs)
+        species_i = view.gather_i(species)
+        species_j = view.gather_j(species)
+        inside = view.valid(
+            do("logical_and", view.r < self.cutoff, view.r > 0.0)
+        )
+        r_safe = do("where", inside, view.r, self.cutoff)
+        pair_rows = species_i * params["size"] + species_j
+        spline = dict(with_slope=with_derivatives)
+        dr = params["dr"]
+
+        # phi_ab(r) = (r * phi)(r) / r
+        rphi = spline_rows(params["rphi"], pair_rows, r_safe, 0.0, dr, **spline)
+        density_j = spline_rows(
+            params["density"], species_j, r_safe, 0.0, dr, **spline
+        )
+        if with_derivatives:
+            rphi, drphi = rphi
+            density_j, density_slope_j = density_j
+        pair = do("where", inside, rphi / r_safe, 0.0)
+
+        # rho_i = sum_j rho_{a_j}(r_ij)
+        density = view.to_atoms(do("where", inside, density_j, 0.0))
+        embedding = spline_rows(
+            params["embedded"], species, density, 0.0, params["drho"], **spline
+        )
+        if with_derivatives:
+            embedding, d_embedded = embedding
+        energies = embedding + 0.5 * view.to_atoms(pair)
+        if not with_derivatives:
+            return energies, view, None
+
+        # rho_{a_i}(r_ij) enters rho_j: F'_j pairs with the centre's density.
+        _, density_slope_i = spline_rows(
+            params["density"], species_i, r_safe, 0.0, dr, with_slope=True
+        )
+        dphi = drphi / r_safe - rphi / (r_safe * r_safe)  # type: ignore
+        dE_dr = (
+            dphi
+            + view.gather_i(d_embedded) * density_slope_j  # type: ignore
+            + view.gather_j(d_embedded) * density_slope_i  # type: ignore
+        )
+        coefficient = do("where", inside, dE_dr / r_safe, 0.0)
+        return energies, view, coefficient
+
+    def per_atom_energy(  # type: ignore[override]
+        self, system: System, nbrs: Neighbors, params: dict[str, Any]
+    ) -> Any:
+        energies, _, _ = self._eam_terms(
+            system, nbrs, params, with_derivatives=False
+        )
+        return energies
+
+    def analytic(  # type: ignore[override]
+        self,
+        system: System,
+        nbrs: Neighbors,
+        params: dict[str, Any],
+        want: tuple[str, ...],
+    ) -> dict[str, Any]:
+        with_derivatives = "forces" in want or "stress" in want
+        energies, view, coefficient = self._eam_terms(
+            system, nbrs, params, with_derivatives=with_derivatives
+        )
+        out: dict[str, Any] = {}
+        if "energy" in want:
+            out["energy"] = graph_sum(energies, system)
+        if "energies" in want:
+            out["energies"] = energies
+        if "forces" in want:
+            out["forces"] = view.forces(coefficient)
+        if "stress" in want:
+            out["stress"] = (
+                view.virial(coefficient, system)
+                / graph_volume(system)[:, None, None]
+            )
+        return out

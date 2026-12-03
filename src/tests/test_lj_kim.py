@@ -14,9 +14,9 @@ from ase.collections import dcdft, g2, s22
 from ase.collections.collection import Collection
 from numpy.typing import ArrayLike
 
-from arrayff.potentials import LennardJones
-from arrayff.potentials.pairwise.calculator import LJCalculator
-from arrayff.potentials.pairwise.lj_kim import KIM_LJ_PARAMETERS
+from arrayff.models import LennardJones
+from arrayff.models.pairwise.calculator import LJCalculator
+from arrayff.models.pairwise.lj_kim import KIM_LJ_PARAMETERS
 
 dct_collection: dict[str, Collection] = {
     "g2": g2,

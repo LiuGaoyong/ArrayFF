@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from arrayff.utils.ad import (
+from arrayff.core.ad import (
     grad,
     jacrev,
     jvp,
@@ -14,7 +14,7 @@ from arrayff.utils.ad import (
     value_and_grad,
     vjp,
 )
-from arrayff.utils.dispatch import do
+from arrayff.core.dispatch import do
 
 F = lambda x: do("sum", x**2)  # noqa: E731
 
@@ -30,13 +30,42 @@ def test_numpy_routes_to_autograd():
 
 
 def test_missing_autograd_has_install_hint(monkeypatch):
-    from arrayff.utils import ad
-    from arrayff.utils.exceptions import MissingBackendError
+    from arrayff.core import ad
+    from arrayff.core.exceptions import MissingBackendError
 
     monkeypatch.setattr(ad, "_REGISTERED", set())
     monkeypatch.setattr(ad, "is_available", lambda name: False)
     with pytest.raises(MissingBackendError, match=r"arrayff\[autograd\]"):
         grad(F)(np.array([1.0, 2.0]))
+
+
+def test_autodiff_only_model_names_the_extra(monkeypatch):
+    """A model without analytic forces cannot run on NumPy without autograd."""
+    from ase import Atoms
+
+    from arrayff.core.exceptions import MissingBackendError
+    from arrayff.engine.evaluator import Capabilities
+    from arrayff.models.base import Potential
+
+    class Toy(Potential):
+        capabilities = Capabilities()
+        name = "toy"
+
+        def __init__(self) -> None:
+            super().__init__(cutoff=2.0)
+
+        def element_parameters(self, elements):
+            return {}
+
+        def per_atom_energy(self, system, nbrs, params):
+            return system.positions[:, 0] * 0.0
+
+    monkeypatch.setattr(
+        "arrayff.engine.evaluator.is_available", lambda name: False
+    )
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
+    with pytest.raises(MissingBackendError, match=r"arrayff\[autograd\]"):
+        Toy().energy_and_forces(atoms)
 
 
 def test_numpy_jacrev():
@@ -99,7 +128,7 @@ def test_stop_gradient_torch():
 
 def test_mixed_backends_raise():
     torch = pytest.importorskip("torch")
-    from arrayff.utils import require_same_backend
+    from arrayff.core import require_same_backend
 
     with pytest.raises(TypeError, match="backend"):
         require_same_backend(np.ones(2), torch.ones(2))

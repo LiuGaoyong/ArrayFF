@@ -1,0 +1,82 @@
+"""Short ranged potentials and their optional adapters.
+
+The core potential classes are imported eagerly.  ASE calculators and torch
+wrappers are exposed lazily: importing ``arrayff.models`` must not import
+``torch`` or ``ase.calculators`` on their behalf.
+"""
+
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+from arrayff.models.base import Potential, PotentialBase
+from arrayff.models.composite import CompositePotential
+from arrayff.models.eam.eam import EAM
+from arrayff.models.emt.emt import EMT
+from arrayff.models.pairwise.lj import LennardJones
+from arrayff.models.pairwise.lj93 import LennardJones93 as LJ93
+from arrayff.models.pairwise.morse import Morse
+from arrayff.models.placeholders import MEAM, UF3
+from arrayff.models.registry import (
+    available_potentials,
+    build_potential,
+    get_potential,
+    parse_spec,
+    register_potential,
+)
+
+__all__ = [
+    "EAM",
+    "EMT",
+    "LJ93",
+    "MEAM",
+    "UF3",
+    "ArrayFFCalculator",  # type: ignore
+    "CompositePotential",  # type: ignore
+    "EAMCalculator",  # type: ignore
+    "EAMTorch",  # type: ignore
+    "EMTCalculator",  # type: ignore
+    "EMTTorch",  # type: ignore
+    "LJ93Calculator",  # type: ignore
+    "LJ93Torch",  # type: ignore
+    "LJCalculator",  # type: ignore
+    "LJTorch",  # type: ignore
+    "LennardJones",
+    "Morse",
+    "MorseCalculator",  # type: ignore
+    "MorseTorch",  # type: ignore
+    "PairwiseTorch",  # type: ignore
+    "Potential",
+    "PotentialBase",
+    "available_potentials",
+    "build_potential",
+    "get_potential",
+    "parse_spec",
+    "register_potential",
+]  # type: ignore
+
+_LAZY: dict[str, str] = {
+    "ArrayFFCalculator": "arrayff.interfaces.ase",
+    "LJCalculator": "arrayff.interfaces.ase",
+    "MorseCalculator": "arrayff.interfaces.ase",
+    "LJ93Calculator": "arrayff.interfaces.ase",
+    "EMTCalculator": "arrayff.interfaces.ase",
+    "EAMCalculator": "arrayff.interfaces.ase",
+    "LJTorch": "arrayff.models.pairwise._torch",
+    "MorseTorch": "arrayff.models.pairwise._torch",
+    "LJ93Torch": "arrayff.models.pairwise._torch",
+    "PairwiseTorch": "arrayff.models.pairwise._torch",
+    "EMTTorch": "arrayff.models.emt._torch",
+    "EAMTorch": "arrayff.models.eam._torch",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value

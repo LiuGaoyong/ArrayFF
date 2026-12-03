@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from ase.build import bulk
 
-from arrayff.potentials import EMT
+from arrayff.models import EMT
 from arrayff.neighbors._table import NeighborPaddedTable
 
 
@@ -113,7 +113,7 @@ def test_skin_rebuilds_after_large_move():
 def test_skin_with_kim_lj_per_pair_cutoff():
     pytest.importorskip("ase")
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat((2, 2, 2))
-    from arrayff.potentials import LennardJones
+    from arrayff.models import LennardJones
 
     reference = LennardJones().energy(atoms)
     assert LennardJones(skin=0.7).energy(atoms) == pytest.approx(

@@ -10365,20 +10365,24 @@ packages:
 - pypi: ./
   name: arrayff
   requires_dist:
-  - ase>=3.23
   - numpy
+  - ase>=3.23
   - scipy>=1.6
   - autograd>=1.6 ; extra == 'autograd'
   - autoray>=0.6 ; extra == 'autoray'
+  - torch>=2.3 ; extra == 'torch'
+  - autoray>=0.6 ; extra == 'torch'
+  - jax>=0.5 ; extra == 'jax'
+  - autoray>=0.6 ; extra == 'jax'
+  - scikit-learn>=1.5 ; extra == 'sklearn'
+  - vesin ; extra == 'builders'
   - matscipy ; extra == 'builders'
   - pymatgen ; extra == 'builders'
   - scikit-learn>=1.5 ; extra == 'builders'
-  - vesin ; extra == 'builders'
-  - autoray>=0.6 ; extra == 'jax'
-  - jax>=0.5 ; extra == 'jax'
-  - scikit-learn>=1.5 ; extra == 'sklearn'
-  - autoray>=0.6 ; extra == 'torch'
-  - torch>=2.3 ; extra == 'torch'
+  - autograd>=1.6 ; extra == 'uf3'
+  - autoray>=0.6 ; extra == 'uf3'
+  - autograd>=1.6 ; extra == 'reaxff'
+  - autoray>=0.6 ; extra == 'reaxff'
   requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/1f/03/936e0d615d3ffc1606177370c333aed776a2c89a80601a2b32b777735950/matscipy-1.3.1-cp314-cp314-win_amd64.whl
   name: matscipy

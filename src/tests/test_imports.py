@@ -7,12 +7,12 @@ import sys
 
 import pytest
 
-from arrayff.utils.optional import is_available
+from arrayff.core.optional import is_available
 
 
 def test_core_import_does_not_load_optional_backends():
     code = (
-        "import sys, arrayff, arrayff.potentials, arrayff.neighbors; "
+        "import sys, arrayff, arrayff.models, arrayff.neighbors; "
         "bad = [m for m in ('torch', 'jax', 'advect') if m in sys.modules]; "
         "assert not bad, bad"
     )
@@ -22,9 +22,9 @@ def test_core_import_does_not_load_optional_backends():
 def test_optional_modules_are_importable():
     # Importing the modules themselves must not fail at package import time.
     import arrayff
-    import arrayff.potentials
+    import arrayff.models
     import arrayff.neighbors
-    import arrayff.utils
+    import arrayff.core
 
     assert arrayff.__version__
 
@@ -36,8 +36,8 @@ def test_numpy_dispatch_without_autoray():
         "import sys; sys.modules['autoray'] = None\n"
         "import importlib.util, numpy as np\n"
         "from ase.build import bulk\n"
-        "from arrayff.potentials import EMT, LennardJones\n"
-        "from arrayff.utils import dispatch\n"
+        "from arrayff.models import EMT, LennardJones\n"
+        "from arrayff.core import dispatch\n"
         "assert dispatch.ar is None\n"
         "atoms = bulk('Cu', 'fcc', a=3.6, cubic=True).repeat((2, 2, 2))\n"
         "atoms.rattle(0.02, seed=1)\n"
@@ -69,8 +69,8 @@ def test_numpy_dispatch_without_autoray():
 
 
 def test_torch_without_autoray_has_install_hint(monkeypatch):
-    from arrayff.utils import dispatch
-    from arrayff.utils.exceptions import MissingBackendError
+    from arrayff.core import dispatch
+    from arrayff.core.exceptions import MissingBackendError
 
     monkeypatch.setattr(dispatch, "ar", None)
     with pytest.raises(MissingBackendError, match=r"arrayff\[torch\]"):
@@ -85,7 +85,7 @@ def test_torch_modules_are_opt_in():
     code = (
         "import sys, arrayff; "
         "assert 'torch' not in sys.modules; "
-        "from arrayff.potentials import LJTorch; "
+        "from arrayff.models import LJTorch; "
         "assert 'torch' in sys.modules"
     )
     subprocess.run([sys.executable, "-c", code], check=True)

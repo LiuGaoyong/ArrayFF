@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 from ase.build import bulk
 
-from arrayff.electrostatics import QEq
-from arrayff.potentials import EMT, LennardJones, Morse
-from arrayff.utils.dispatch import to_backend
+from arrayff.models.electrostatics import QEq
+from arrayff.models import EMT, LennardJones, Morse
+from arrayff.core.dispatch import to_backend
 
 torch = pytest.importorskip("torch")
 
@@ -85,7 +85,7 @@ def test_numpy_backend_rejects_devices():
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_torch_modules_follow_module_to(device):
-    from arrayff.potentials import EMTTorch, LJTorch, MorseTorch
+    from arrayff.models import EMTTorch, LJTorch, MorseTorch
 
     ar = bulk("Ar", "fcc", a=5.26, cubic=True)
     cu = _cu()

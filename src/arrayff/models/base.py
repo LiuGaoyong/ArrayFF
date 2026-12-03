@@ -1,0 +1,446 @@
+"""Base classes shared by all potentials.
+
+:class:`PotentialBase` is the user facing protocol (``ase.Atoms`` in, numpy
+out) shared by table driven potentials, QEq and composites.
+
+:class:`Potential` is the base of the table driven models.  Subclasses only
+write array level kernels on a :class:`~arrayff.core.system.System` and a
+:class:`~arrayff.neighbors.container.Neighbors` bundle::
+
+    element_parameters(elements) -> params
+    per_atom_energy(system, nbrs, params) -> (N,)
+    analytic(system, nbrs, params, want) -> dict      # optional
+
+Neighbour caching lives in :class:`~arrayff.neighbors.cache.NeighborCache`
+and derivatives, compilation and stress in
+:class:`~arrayff.engine.evaluator.Evaluator`.
+"""
+
+from __future__ import annotations
+
+import abc
+from collections.abc import Sequence
+from typing import Any, ClassVar
+
+import numpy as np
+from ase import Atoms
+
+from arrayff.core.dispatch import to_backend, to_numpy
+from arrayff.core.exceptions import ScopeError
+from arrayff.core.stress import stress_finite_difference
+from arrayff.core.system import System, graph_sum
+from arrayff.engine.evaluator import Capabilities, Evaluator
+from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
+from arrayff.neighbors.cache import NeighborCache
+from arrayff.neighbors.container import Neighbors, concatenate_tables
+
+__all__ = ["Capabilities", "Potential", "PotentialBase"]
+
+_METHODS = ("auto", "analytic", "autodiff", "finite-difference")
+
+
+class PotentialBase(abc.ABC):
+    """Minimal protocol for anything that can be added to a potential."""
+
+    backend: str
+    dtype: Any
+    supports_charges: bool = False
+    capabilities: ClassVar[Capabilities] = Capabilities()
+
+    def __init__(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        jit: bool = False,
+        method: str = "auto",
+    ) -> None:
+        if backend == "numpy" and device not in (None, "cpu"):
+            raise ValueError(
+                f"the numpy backend runs on the CPU only, got device={device!r}"
+            )
+        self.backend = backend
+        self.dtype = dtype
+        self.device = device
+        self.jit = bool(jit)
+        if method not in _METHODS:
+            raise ValueError(
+                f"method must be one of {_METHODS}, got {method!r}"
+            )
+        self.method = method
+
+    @property
+    def _compiles(self) -> bool:
+        """Whether ``jit`` takes effect: only torch and JAX compile kernels.
+
+        autoray's NumPy "compiler" cannot trace these kernels, so
+        ``jit=True`` on the NumPy backend runs eagerly, without a warning.
+        """
+        return self.jit and self.backend in ("torch", "jax")
+
+    def _to_backend(self, value: Any) -> Any:
+        """Place ``value`` on this potential's backend, dtype and device."""
+        return to_backend(
+            value, self.backend, dtype=self.dtype, device=self.device
+        )
+
+    def supports(self, prop: str) -> bool:
+        """Whether :meth:`evaluate` can return ``prop``."""
+        if prop in ("energy", "forces", "stress"):
+            return True
+        if prop == "charges":
+            return bool(self.supports_charges)
+        if prop == "energies":
+            return bool(self.capabilities.per_atom_energy)
+        return False
+
+    # -- evaluation ----------------------------------------------------------
+    @abc.abstractmethod
+    def evaluate(
+        self,
+        atoms: Atoms,
+        *,
+        properties: tuple[str, ...] = ("energy",),
+        method: str | None = None,
+    ) -> dict[str, Any]:
+        """Return the requested properties as a dictionary."""
+
+    def _resolve_method(self, method: str | None) -> str:
+        """Return ``"analytic"``, ``"autodiff"`` or ``"finite-difference"``.
+
+        ``"auto"`` picks analytic derivatives when the model has them.
+        """
+        resolved = self.method if method is None else method
+        if resolved not in _METHODS:
+            raise ValueError(
+                f"method must be one of {_METHODS}, got {resolved!r}"
+            )
+        if resolved == "auto":
+            return (
+                "analytic" if self.capabilities.analytic_forces else "autodiff"
+            )
+        return resolved
+
+    def energy(self, atoms: Atoms, *, method: str | None = None) -> float:
+        result = self.evaluate(atoms, properties=("energy",), method=method)
+        return float(result["energy"])
+
+    def energy_and_forces(
+        self, atoms: Atoms, *, method: str | None = None
+    ) -> tuple[float, np.ndarray]:
+        result = self.evaluate(
+            atoms, properties=("energy", "forces"), method=method
+        )
+        return float(result["energy"]), np.asarray(result["forces"])
+
+    def stress(self, atoms: Atoms, *, method: str | None = None) -> np.ndarray:
+        result = self.evaluate(atoms, properties=("stress",), method=method)
+        return np.asarray(result["stress"])
+
+    def energies(
+        self, atoms: Atoms, *, method: str | None = None
+    ) -> np.ndarray:
+        """Per-atom energies (they sum to the total energy)."""
+        result = self.evaluate(atoms, properties=("energies",), method=method)
+        return np.asarray(result["energies"])
+
+    def charges(self, atoms: Atoms) -> np.ndarray:
+        raise ScopeError(
+            f"{type(self).__name__} does not provide atomic charges"
+        )
+
+    def clear_cache(self) -> None:
+        """Drop cached neighbour tables / compiled kernels."""
+
+    # -- composition ---------------------------------------------------------
+    def __add__(self, other: Any) -> Any:
+        if not isinstance(other, PotentialBase):
+            return NotImplemented
+        from arrayff.models.composite import CompositePotential
+
+        return CompositePotential((self, other))
+
+    def __radd__(self, other: Any) -> Any:
+        if isinstance(other, (int, float)) and other == 0:
+            return self
+        return NotImplemented
+
+
+class Potential(PotentialBase):
+    """Energy/force evaluator bound to one array backend.
+
+    Parameters
+    ----------
+    cutoff:
+        Global cutoff radius in Angstrom used to build the neighbour table.
+    backend:
+        ``"numpy"`` (default), ``"torch"``, ``"jax"`` or ``"autograd"``.
+    dtype:
+        Floating point dtype of positions, cell and parameters.
+    device:
+        Device for torch/JAX arrays (e.g. ``"cuda"``); ``None`` keeps the
+        backend default.
+    max_neighbors:
+        Fixed neighbour-table width; required to keep shapes static for JAX.
+    builder:
+        Neighbour list implementation: ``"scipy"`` (default), ``"sklearn"``,
+        ``"vesin"``, ``"matscipy"``, ``"pymatgen"`` or ``"ase_kdtree"``.
+    skin:
+        Verlet skin in Angstrom. The table is built with ``cutoff + skin`` and
+        reused until some atom moved more than ``skin / 2``. ``0`` rebuilds
+        whenever the positions change.
+    jit:
+        Compile the array level kernels with :func:`arrayff.core.jit`.
+    method:
+        Default derivative method: ``"auto"`` (analytic when available),
+        ``"analytic"``, ``"autodiff"`` or ``"finite-difference"`` (diagnostic,
+        stress only).
+    layout:
+        Neighbour layout, ``"edges"`` (memory proportional to the number of
+        pairs) or ``"padded"`` (static shapes for JAX); defaults to the
+        model's :attr:`default_layout`.
+    """
+
+    name: str = "potential"
+    default_layout: ClassVar[str] = "padded"
+    capabilities: ClassVar[Capabilities] = Capabilities(
+        analytic_forces=True, analytic_stress=True, per_atom_energy=True
+    )
+
+    def __init__(
+        self,
+        cutoff: float,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        max_neighbors: int | None = None,
+        builder: str = "scipy",
+        skin: float = 0.5,
+        jit: bool = False,
+        method: str = "auto",
+        layout: str | None = None,
+    ) -> None:
+        super().__init__(
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            jit=jit,
+            method=method,
+        )
+        self.cutoff = float(cutoff)
+        self.max_neighbors = max_neighbors
+        self.builder = builder
+        layout = self.default_layout if layout is None else layout
+        if layout not in ("edges", "padded"):
+            raise ValueError("layout must be 'edges' or 'padded'")
+        self.layout = layout
+        self.skin = float(skin)
+        self._neighbors = NeighborCache(self.skin)
+        self._evaluator = Evaluator(
+            self, backend=backend, jit=jit, to_backend=self._to_backend
+        )
+
+    # -- kernels (implemented by subclasses) ----------------------------------
+    @abc.abstractmethod
+    def element_parameters(self, elements: np.ndarray) -> Any:
+        """Return backend arrays of the parameters for ``elements``."""
+
+    @abc.abstractmethod
+    def per_atom_energy(
+        self, system: System, nbrs: Neighbors, params: Any
+    ) -> Any:
+        """Return the ``(N,)`` per-atom energies."""
+
+    def total_energy(self, system: System, nbrs: Neighbors, params: Any) -> Any:
+        """Return the ``(B,)`` energy of every structure."""
+        return graph_sum(self.per_atom_energy(system, nbrs, params), system)
+
+    def analytic(
+        self,
+        system: System,
+        nbrs: Neighbors,
+        params: Any,
+        want: tuple[str, ...],
+    ) -> dict[str, Any]:
+        """Analytic ``energy``/``forces``/``stress``/``energies``."""
+        raise ScopeError(
+            f"{type(self).__name__} does not implement analytic derivatives"
+        )
+
+    # -- neighbour tables ----------------------------------------------------
+    def _cutoff_for(self, atoms: Atoms) -> float:
+        """Return the neighbour table cutoff for ``atoms``."""
+        return self.cutoff
+
+    def _build_table(
+        self, atoms: Atoms, cutoff: float
+    ) -> NeighborPaddedTable | NeighborEdgeList:
+        options = dict(
+            backend=self.backend, builder=self.builder, device=self.device
+        )
+        if self.layout == "padded":
+            return NeighborPaddedTable.from_ase(
+                atoms,
+                cutoff,
+                max_neighbors=self.max_neighbors,
+                **options,  # type: ignore
+            )
+        return NeighborEdgeList.from_ase(atoms, cutoff, **options)  # type: ignore
+
+    def _table_options(self) -> tuple[Any, ...]:
+        return (
+            self.layout,
+            self.max_neighbors,
+            self.builder,
+            self.backend,
+            str(self.device),
+        )
+
+    def _table(self, atoms: Atoms) -> Neighbors:
+        """Return the neighbour tables, cached according to ``skin``."""
+        return self._neighbors.get(
+            atoms,
+            self._cutoff_for(atoms),
+            lambda cutoff: Neighbors(pairs=self._build_table(atoms, cutoff)),
+            self._table_options(),
+        )
+
+    def clear_cache(self) -> None:
+        """Drop the cached neighbour table and compiled kernels."""
+        self._neighbors.clear()
+        self._evaluator.clear()
+
+    # -- pipeline -----------------------------------------------------------
+    def _context(self, atoms: Atoms) -> tuple[System, Neighbors, Any]:
+        system = System.from_atoms(
+            atoms, self.backend, dtype=self.dtype, device=self.device
+        )
+        return (
+            system,
+            self._table(atoms),
+            self.element_parameters(system.elements),
+        )
+
+    def _batch_context(
+        self, atoms_list: Sequence[Atoms]
+    ) -> tuple[System, Neighbors, Any]:
+        system = System.collate(
+            atoms_list, self.backend, dtype=self.dtype, device=self.device
+        )
+        tables = [
+            self._build_table(atoms, self._cutoff_for(atoms) + self.skin)
+            for atoms in atoms_list
+        ]
+        pairs = concatenate_tables(
+            tables,
+            system.atom_offsets().tolist(),
+            n_atoms=[len(atoms) for atoms in atoms_list],
+        )
+        return (
+            system,
+            Neighbors(pairs=pairs),
+            self.element_parameters(system.elements),
+        )
+
+    @staticmethod
+    def _check_properties(
+        atoms_list: Sequence[Atoms], props: tuple[str, ...]
+    ) -> None:
+        if "stress" in props and any(a.cell.rank != 3 for a in atoms_list):
+            raise ValueError("stress requires a fully periodic cell")
+
+    def compute(
+        self,
+        system: System,
+        nbrs: Neighbors,
+        params: Any,
+        properties: tuple[str, ...] = ("energy",),
+        method: str | None = None,
+    ) -> dict[str, Any]:
+        """Array level evaluation: backend arrays, graph attached."""
+        resolved = self.method if method is None else method
+        if resolved == "finite-difference":
+            raise ScopeError("finite differences need ase.Atoms input")
+        return self._evaluator.compute(
+            system, nbrs, params, tuple(properties), resolved
+        )
+
+    def evaluate(
+        self,
+        atoms: Atoms,
+        *,
+        properties: tuple[str, ...] = ("energy",),
+        method: str | None = None,
+    ) -> dict[str, Any]:
+        props = tuple(properties)
+        self._check_properties([atoms], props)
+        resolved = self.method if method is None else method
+        if resolved not in _METHODS:
+            raise ValueError(
+                f"method must be one of {_METHODS}, got {resolved!r}"
+            )
+        if resolved == "finite-difference":
+            return self._evaluate_finite_difference(atoms, props)
+        system, nbrs, params = self._context(atoms)
+        result = self._evaluator.compute(system, nbrs, params, props, resolved)
+        return _to_numpy_result(result, single=True)
+
+    def evaluate_batch(
+        self,
+        atoms_list: Sequence[Atoms],
+        *,
+        properties: tuple[str, ...] = ("energy",),
+        method: str | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Evaluate several structures in one batched kernel call.
+
+        Returns ``energy (B,)``, ``forces (N_total, 3)``, ``stress
+        (B, 3, 3)`` and ``energies (N_total,)`` as requested.
+        """
+        props = tuple(properties)
+        self._check_properties(atoms_list, props)
+        resolved = self.method if method is None else method
+        if resolved == "finite-difference":
+            raise ScopeError("finite differences are not batched")
+        system, nbrs, params = self._batch_context(atoms_list)
+        result = self._evaluator.compute(system, nbrs, params, props, resolved)
+        return _to_numpy_result(result, single=False)
+
+    def _evaluate_finite_difference(
+        self, atoms: Atoms, properties: tuple[str, ...]
+    ) -> dict[str, Any]:
+        """Diagnostic finite-difference stress, analytic other properties."""
+        out: dict[str, Any] = {}
+        other = tuple(p for p in properties if p != "stress")
+        if other:
+            out.update(self.evaluate(atoms, properties=other, method="auto"))
+        if "stress" in properties:
+            out["stress"] = self._stress_finite_difference(atoms)
+        return out
+
+    def _stress_finite_difference(
+        self, atoms: Atoms, step: float = 1e-5
+    ) -> np.ndarray:
+        def energy(moved: Atoms) -> float:
+            self.clear_cache()
+            return self.energy(moved, method="auto")
+
+        try:
+            return stress_finite_difference(energy, atoms, step)
+        finally:
+            self.clear_cache()
+
+
+def _to_numpy_result(result: dict[str, Any], *, single: bool) -> dict[str, Any]:
+    converted: dict[str, Any] = {}
+    for name, value in result.items():
+        array = np.asarray(to_numpy(value))
+        if single and name == "energy":
+            converted[name] = float(array.reshape(-1)[0])
+        elif single and name == "stress":
+            converted[name] = array.reshape(3, 3)
+        else:
+            converted[name] = array
+    return converted

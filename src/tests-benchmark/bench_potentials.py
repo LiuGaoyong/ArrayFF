@@ -26,9 +26,9 @@ from ase.build import bulk
 from ase.calculators.emt import EMT as AseEMT
 from ase.calculators.lj import LennardJones as AseLJ
 
-from arrayff.electrostatics import QEq
-from arrayff.potentials import EAM, EMT, LennardJones
-from arrayff.utils import enable_x64
+from arrayff.models.electrostatics import QEq
+from arrayff.models import EAM, EMT, LennardJones
+from arrayff.core import enable_x64
 
 enable_x64()
 warnings.simplefilter("ignore")

@@ -12,7 +12,7 @@ from ase.neighborlist import neighbor_list as _ase_neighbor_list_3loop
 from numpy.typing import ArrayLike
 from scipy.spatial import KDTree
 
-from arrayff.utils.exceptions import MissingBackendError
+from arrayff.core.exceptions import MissingBackendError
 
 __all__ = [
     "neighbor_list",

@@ -9,7 +9,7 @@ import pytest
 from ase.build import bulk
 from ase.calculators.eam import EAM as AseEAM
 
-from arrayff.potentials import EAM
+from arrayff.models import EAM
 
 
 def _write_table(
@@ -68,7 +68,7 @@ def test_forces_are_continuous_across_grid_points(tmp_path):
 def test_backends_agree(table_file, backend):
     pytest.importorskip(backend)
     if backend == "jax":
-        from arrayff.utils import enable_x64
+        from arrayff.core import enable_x64
 
         enable_x64()
     atoms = _atoms()

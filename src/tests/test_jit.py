@@ -6,8 +6,32 @@ import numpy as np
 import pytest
 from ase.build import bulk
 
-from arrayff.potentials import EMT, LennardJones
-from arrayff.utils import enable_x64
+from arrayff.core import enable_x64
+from arrayff.models import EMT, LennardJones
+
+
+def _allow_trace_warnings(backend: str) -> None:
+    """pytest treats warnings as errors; tracing emits expected ones."""
+    import warnings
+
+    if backend != "torch":
+        return
+    torch = pytest.importorskip("torch")
+    warnings.filterwarnings("ignore", category=torch.jit.TracerWarning)
+    warnings.filterwarnings(
+        "ignore",
+        message=r"`torch.jit.trace` is deprecated",
+        category=FutureWarning,
+    )
+
+
+def _compiled(calc, backend: str) -> None:
+    """torch/JAX ``jit=True`` must compile, not fall back to eager."""
+    if backend not in ("torch", "jax"):
+        return
+    cache = calc._evaluator._cache
+    assert len(cache) >= 1, "kernel was not compiled"
+    assert not cache.failed(), "compilation fell back to eager"
 
 
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")
@@ -19,6 +43,7 @@ def test_lj_jit_matches_eager(backend, method):
         pytest.importorskip("autograd")
     if backend == "jax":
         enable_x64()
+    _allow_trace_warnings(backend)
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat((2, 2, 2))
     kwargs = dict(cutoff=8.0, sigma=3.405, epsilon=0.01032, shift=True)
     eager = LennardJones(backend=backend, method=method, **kwargs)
@@ -32,6 +57,7 @@ def test_lj_jit_matches_eager(backend, method):
         eager.stress(atoms),
         atol=1e-8,
     )
+    _compiled(jitted, backend)
 
 
 def test_numpy_jit_runs_eagerly_without_warning():
@@ -52,6 +78,7 @@ def test_emt_jit_matches_eager(backend):
     pytest.importorskip(backend)
     if backend == "jax":
         enable_x64()
+    _allow_trace_warnings(backend)
     atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
     eager = EMT(backend=backend)
     jitted = EMT(backend=backend, jit=True)
@@ -64,3 +91,4 @@ def test_emt_jit_matches_eager(backend):
         eager.stress(atoms),
         atol=1e-8,
     )
+    _compiled(jitted, backend)

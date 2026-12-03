@@ -8,7 +8,7 @@ from ase import Atoms
 from ase.build import bulk
 from ase.calculators.lj import LennardJones as AseLennardJones
 
-from arrayff.potentials import LennardJones, available_potentials, get_potential
+from arrayff.models import LennardJones, available_potentials, get_potential
 
 SIGMA = 3.405
 EPSILON = 0.01032
@@ -77,7 +77,7 @@ def test_forces_match_finite_differences():
 def test_backends_agree(backend):
     pytest.importorskip(backend)
     if backend == "jax":
-        from arrayff.utils import enable_x64
+        from arrayff.core import enable_x64
 
         enable_x64()
     atoms = _bulk()

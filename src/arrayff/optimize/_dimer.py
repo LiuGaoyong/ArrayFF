@@ -3,13 +3,18 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.calculators.calculator import Calculator
 from ase.calculators.singlepoint import SinglePointCalculator as SPC
 from ase.constraints import FixAtoms
 from ase.mep import DimerControl, MinModeAtoms
 from ase.mep.dimer import MinModeTranslate
 
-from ._helper import _ERR_MSG, OptimizationResult, _trajectory_record
+from ._helper import (
+    _ERR_MSG,
+    CalculatorLike,
+    OptimizationResult,
+    _trajectory_record,
+    make_calculator,
+)
 
 
 @dc.dataclass(frozen=True)
@@ -19,7 +24,7 @@ class DimerResult(OptimizationResult):
 
 def call_dimer_displace(
     atoms: Atoms,
-    calc: Calculator,
+    calc: CalculatorLike | None,
     *,
     parse_mask_from_atoms: bool = True,
     mask: list[bool] | np.ndarray | None = None,
@@ -39,7 +44,7 @@ def call_dimer_displace(
 
 def call_dimer(
     atoms: Atoms,
-    calc: Calculator,
+    calc: CalculatorLike | None,
     *,
     displacement: np.ndarray | None = None,
     mask: list[bool] | np.ndarray | None = None,
@@ -54,8 +59,8 @@ def call_dimer(
     ----------
     atoms : Atoms
         The atoms to optimize.
-    calc : Calculator
-        The calculator to use.
+    calc : CalculatorLike | None
+        The calculator, potential spec or calculator factory to use.
     displacement : np.ndarray | None, optional
         The displacement vector. Defaults to None.
     mask : list[bool] | np.ndarray | None, optional
@@ -88,7 +93,7 @@ def call_dimer(
     else:
         mask = np.asarray(mask, dtype=bool).tolist()
     if calc is not None:
-        atoms.calc = calc
+        atoms.calc = make_calculator(calc)
     assert atoms.calc is not None, "Please set calculator."
 
     param: dict[str, Any] = kwargs.copy()

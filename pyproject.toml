@@ -33,6 +33,11 @@ torch = ["torch>=2.3", "autoray>=0.6"]
 jax = ["jax>=0.5", "autoray>=0.6"]
 sklearn = ["scikit-learn>=1.5"]
 builders = ["vesin", "matscipy", "pymatgen", "scikit-learn>=1.5"]
+# Models that have no analytic forces (UF3 fitting extras, ReaxFF). The
+# models themselves land in later milestones; the extra already pulls in the
+# autodiff stack they need on the NumPy backend.
+uf3 = ["autograd>=1.6", "autoray>=0.6"]
+reaxff = ["autograd>=1.6", "autoray>=0.6"]
 
 [dependency-groups]
 dev = [

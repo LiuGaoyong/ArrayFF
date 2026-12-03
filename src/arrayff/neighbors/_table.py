@@ -18,8 +18,8 @@ from ase import Atoms
 from numpy.typing import DTypeLike
 
 from arrayff.neighbors._list import NeighborListBackendType, neighbor_list
-from arrayff.utils.backend import infer_backend
-from arrayff.utils.dispatch import device_of, do, to_backend, to_numpy
+from arrayff.core.backend import infer_backend
+from arrayff.core.dispatch import device_of, do, to_backend, to_numpy
 
 __all__ = ["NeighborPaddedTable", "NeighborEdgeList"]
 

@@ -5,7 +5,14 @@ from copy import deepcopy
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 
-from ._helper import OptimizationResult, call_optimization, NEB, DyNEB
+from ._helper import (
+    NEB,
+    CalculatorLike,
+    DyNEB,
+    OptimizationResult,
+    call_optimization,
+    make_calculator,
+)
 
 
 @dc.dataclass(frozen=True)
@@ -20,7 +27,7 @@ class NEBResult(OptimizationResult):
 
 def call_neb_raw(
     images: list[Atoms],
-    calc: Calculator,
+    calc: CalculatorLike,
     *,
     climb: bool = True,
     k4spring: float = 0.1,
@@ -38,8 +45,9 @@ def call_neb_raw(
     ----------
     images : list[Atoms]
         The images to optimize.
-    calc : Calculator
-        The calculator to use.
+    calc : CalculatorLike
+        A potential spec or calculator factory (one fresh calculator per
+        image), or a calculator instance (deep-copied per image).
     climb : bool, optional
         Whether to climb. Defaults to True.
     k4spring : float, optional
@@ -96,7 +104,7 @@ def call_neb_raw(
         options = dict(fmax=fmax, method=method4spring, climb=climb, k=k4spring)
         if "dynamic_relaxation" in inspect.signature(DyNEB).parameters:
             options["dynamic_relaxation"] = True  # ASE < 3.30
-        neb = DyNEB(images=images, **options)
+        neb = DyNEB(images=images, **options)  # type: ignore
     else:
         neb = NEB(
             images=images,
@@ -108,8 +116,11 @@ def call_neb_raw(
     if method4interpolate is not None:
         neb.interpolate(method=method4interpolate)
     for at in images:
-        at.calc = deepcopy(calc)
-        at.calc.reset()
+        if isinstance(calc, Calculator):
+            at.calc = deepcopy(calc)
+        else:
+            at.calc = make_calculator(calc)
+        at.calc.reset()  # type: ignore
     result = call_optimization(
         neb,  # type: ignore[arg-type]
         None,
@@ -127,7 +138,7 @@ def call_neb_raw(
 
 def call_neb(
     atoms: Atoms,
-    calc: Calculator,
+    calc: CalculatorLike,
     final_atoms: Atoms,
     *,
     nimages: int = 5,
@@ -147,8 +158,9 @@ def call_neb(
     ----------
     atoms : Atoms
         The atoms to optimize.
-    calc : Calculator
-        The calculator to use.
+    calc : CalculatorLike
+        A potential spec or calculator factory (one fresh calculator per
+        image), or a calculator instance (deep-copied per image).
     final_atoms : Atoms
         The final atoms to optimize.
     nimages : int, optional

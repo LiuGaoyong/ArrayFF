@@ -1,5 +1,6 @@
 test.*
 **tmp**/
+**/plan.md
 kim.log
 
 # Byte-compiled / optimized / DLL files

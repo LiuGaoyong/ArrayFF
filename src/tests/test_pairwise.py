@@ -7,8 +7,8 @@ import pytest
 from ase import Atoms
 from ase.build import bulk
 
-from arrayff.potentials import LJ93, LennardJones, Morse, get_potential
-from arrayff.potentials.pairwise.forms import GeneralizedLJ, Morse as MorseForm
+from arrayff.models import LJ93, LennardJones, Morse, get_potential
+from arrayff.models.pairwise.forms import GeneralizedLJ, Morse as MorseForm
 
 R = np.linspace(2.0, 6.0, 400)
 
@@ -104,7 +104,7 @@ def test_edges_and_padded_layouts_agree():
 def test_morse_backends_agree(backend):
     pytest.importorskip(backend)
     if backend == "jax":
-        from arrayff.utils import enable_x64
+        from arrayff.core import enable_x64
 
         enable_x64()
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat((2, 2, 2))
@@ -123,7 +123,7 @@ def test_potentials_are_registered():
 
 def test_morse_torch_matches_morse():
     torch = pytest.importorskip("torch")
-    from arrayff.potentials import MorseTorch
+    from arrayff.models import MorseTorch
 
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat((2, 2, 2))
     model = MorseTorch(

@@ -5,9 +5,9 @@ from __future__ import annotations
 import pytest
 
 from arrayff import available_potentials, get_potential
-from arrayff.electrostatics import EEM, PQEq
-from arrayff.potentials import MEAM, UF3
-from arrayff.utils.exceptions import ScopeError
+from arrayff.models.electrostatics import EEM, PQEq
+from arrayff.models import MEAM, UF3
+from arrayff.core.exceptions import ScopeError
 
 
 def test_registry_marks_placeholders():
