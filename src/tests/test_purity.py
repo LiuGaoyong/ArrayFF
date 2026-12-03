@@ -1,6 +1,6 @@
 """Kernels must not import a concrete array library.
 
-``energy_arrays`` is the piece handed to ``autojit``: if it called ``np`` or
+The kernels are the pieces handed to ``autojit``: if they called ``np`` or
 ``torch`` directly, autoray could not dispatch and compiled paths would
 silently skip those operations. This AST check keeps the rule honest.
 """
@@ -13,16 +13,30 @@ import pathlib
 import pytest
 
 BACKEND_NAMES = {"np", "numpy", "torch", "jax", "jnp"}
+#: Kernel entry points and the private helpers they are built from.
 KERNEL_FUNCTIONS = {
-    "energy_arrays",
-    "evaluate_arrays",
-    "forces_arrays",
-    "stress_arrays",
+    "total_energy",
+    "per_atom_energy",
+    "analytic",
+    "_pairs",
+    "_eam_terms",
+    "_emt_terms",
+    "pair_view",
+    "lattice_shift",
+    "graph_sum",
 }
+#: Kernels must exist in each of these modules (guards against renames).
+EXPECTED = {
+    "models/base.py": {"total_energy"},
+    "models/pairwise/base.py": {"per_atom_energy", "analytic"},
+    "models/eam/eam.py": {"per_atom_energy", "analytic"},
+    "models/emt/emt.py": {"per_atom_energy", "analytic"},
+}
+ROOT = pathlib.Path(__file__).parents[1] / "arrayff"
 
 
 def _kernel_sources() -> list[tuple[pathlib.Path, ast.FunctionDef]]:
-    root = pathlib.Path(__file__).parents[1] / "arrayff"
+    root = ROOT
     found: list[tuple[pathlib.Path, ast.FunctionDef]] = []
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text())
@@ -50,5 +64,9 @@ def test_kernel_does_not_touch_backends(path, node):
     assert not offenders, "\n".join(offenders)
 
 
-def test_some_kernels_are_found():
-    assert _kernel_sources(), "no energy_arrays kernel was discovered"
+def test_expected_kernels_are_scanned():
+    found: dict[str, set[str]] = {}
+    for path, node in _kernel_sources():
+        found.setdefault(str(path.relative_to(ROOT)), set()).add(node.name)
+    for module, names in EXPECTED.items():
+        assert names <= found.get(module, set()), (module, found.get(module))

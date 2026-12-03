@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 
 from arrayff.core.dispatch import to_backend
+from arrayff.core.tree import static_field
 
 __all__ = ["PairParameters"]
 
@@ -29,9 +30,9 @@ class PairParameters:
         the other parameters (this is what the OpenKIM universal model wants).
     """
 
-    elements: np.ndarray
-    values: dict[str, Any]
-    mixing: dict[str, str]
+    elements: np.ndarray = static_field()
+    values: dict[str, Any] = dc.field(default_factory=dict)
+    mixing: dict[str, str] = static_field(default_factory=dict)
     cutoff: Any | None = None
 
     def to_backend(self, backend: str) -> PairParameters:

@@ -44,7 +44,7 @@ from ase import Atoms
 
 from arrayff.models.electrostatics.ewald import ewald_setup
 from arrayff.neighbors._list import neighbor_list
-from arrayff.models.base import PotentialBase
+from arrayff.models.base import Capabilities, PotentialBase
 from arrayff.core import ad
 from arrayff.core.atoms import atoms_to_arrays, species_of
 from arrayff.core.dispatch import do, dtype_of, segment_sum, to_numpy
@@ -125,6 +125,9 @@ class QEq(PotentialBase):
 
     supports_charges = True
     name = "qeq"
+    capabilities = Capabilities(
+        analytic_forces=True, analytic_stress=True, produces_charges=True
+    )
 
     def __init__(
         self,
@@ -142,7 +145,7 @@ class QEq(PotentialBase):
         dtype: Any = None,
         device: Any = None,
         jit: bool = False,
-        method: str = "analytic",
+        method: str = "auto",
     ) -> None:
         super().__init__(
             backend=backend,

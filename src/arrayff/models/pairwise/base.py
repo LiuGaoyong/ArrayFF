@@ -2,7 +2,7 @@
 
 Only the functional form and the per element parameters are specific to a
 pairwise potential; everything else (neighbour layout, cutoffs, shifting,
-smoothing, forces, virial stress) lives here.
+smoothing, forces, virial stress, per-atom energies) lives here.
 """
 
 from __future__ import annotations
@@ -11,14 +11,14 @@ import abc
 from typing import Any
 
 import numpy as np
-from ase import Atoms
 
-from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
+from arrayff.core.dispatch import do
+from arrayff.core.system import System, graph_sum, graph_volume
 from arrayff.models.base import Potential
-from arrayff.models.pairwise._pairs import pair_distances, pair_geometry
 from arrayff.models.pairwise.forms import MIXERS, PairForm
 from arrayff.models.pairwise.params import PairParameters
-from arrayff.core.dispatch import do
+from arrayff.neighbors.container import Neighbors
+from arrayff.neighbors.pairs import PairView, pair_view
 
 __all__ = ["PairwisePotential"]
 
@@ -67,6 +67,7 @@ class PairwisePotential(Potential):
     """
 
     form: PairForm
+    default_layout = "edges"
 
     def __init__(
         self,
@@ -77,14 +78,9 @@ class PairwisePotential(Potential):
         layout: str = "edges",
         **kwargs: Any,
     ) -> None:
-        super().__init__(cutoff, **kwargs)
-        if layout not in ("edges", "padded"):
-            raise ValueError("layout must be 'edges' or 'padded'")
+        super().__init__(cutoff, layout=layout, **kwargs)
         self.shift = bool(shift)
         self.smooth = bool(smooth)
-        self.layout = layout
-        self._analytic_padded: NeighborPaddedTable | None = None
-        self._analytic_source: NeighborEdgeList | None = None
 
     # -- hooks ---------------------------------------------------------------
     @abc.abstractmethod
@@ -94,72 +90,6 @@ class PairwisePotential(Potential):
     ) -> PairParameters:
         """Return the per element parameters of this potential."""
 
-    def _build_table(  # type: ignore[override]
-        self,
-        atoms: Atoms,
-        cutoff: float,
-    ) -> NeighborPaddedTable | NeighborEdgeList:
-        if self.layout == "padded":
-            return NeighborPaddedTable.from_ase(
-                atoms,
-                cutoff,
-                max_neighbors=self.max_neighbors,
-                backend=self.backend,
-                builder=self.builder,
-                device=self.device,
-            )
-        return NeighborEdgeList.from_ase(
-            atoms,
-            cutoff,
-            backend=self.backend,
-            builder=self.builder,
-            device=self.device,
-        )
-
-    # -- distance helpers ----------------------------------------------------
-    def _edge_distances(
-        self, positions: Any, table: NeighborEdgeList, cell: Any
-    ):
-        source = table.source
-        target = table.target
-        vectors = positions[target] - positions[source]
-        if cell is not None:
-            from arrayff.core.dispatch import dtype_of
-
-            shift = do("astype", table.shift, dtype_of(positions))
-            vectors = vectors + do("einsum", "ek,kl->el", shift, cell)
-        r = do("sqrt", do("sum", vectors * vectors, axis=-1))
-        return r, vectors
-
-    # -- energy (AD path) ----------------------------------------------------
-    def _pair_terms(
-        self,
-        r: Any,
-        first: Any,
-        second: Any,
-        mask: Any,
-        params: PairParameters,
-    ) -> Any:
-        form = self.form
-        mixed = form.mix(
-            {name: params.values[name][first] for name in form.param_names},
-            {name: params.values[name][second] for name in form.param_names},
-            params.mixing,
-        )
-        cutoff = self._pair_cutoff(first, second, params)
-
-        inside = r < cutoff
-        if mask is not None:
-            inside = do("logical_and", mask, inside)
-        r_safe = do("where", inside, r, cutoff)
-        energy = form.energy(r_safe, mixed)
-        if self.shift:
-            energy = energy - form.cutoff_energy(cutoff, mixed)
-        if self.smooth:
-            energy = energy * _switch(r_safe, cutoff)
-        energy = do("where", inside, energy, 0.0)
-        return 0.5 * do("sum", energy)
-
     def _pair_cutoff(
         self, first: Any, second: Any, params: PairParameters
     ) -> Any:
@@ -168,155 +98,79 @@ class PairwisePotential(Potential):
         rule = params.mixing.get("cutoff", "geometric")
         return MIXERS[rule](params.cutoff[first], params.cutoff[second])
 
-    def energy_arrays(  # type: ignore[override]
+    # -- shared kernel ---------------------------------------------------------
+    def _pairs(
         self,
-        positions: Any,
-        species: Any,
-        table: Any,
-        cell: Any,
-        pbc: Any,
-        params: PairParameters,
-    ) -> Any:
-        if isinstance(table, NeighborEdgeList):
-            r, _ = self._edge_distances(positions, table, cell)
-            first = species[table.source]
-            second = species[table.target]
-            mask = None
-        else:
-            r = pair_distances(positions, table, cell)
-            first = species[:, None]
-            second = species[table.index]
-            mask = table.mask
-        return self._pair_terms(r, first, second, mask, params)
-
-    # -- analytic path -------------------------------------------------------
-    def _flatten_params(
-        self, params: PairParameters
-    ) -> tuple[tuple[Any, ...], Any]:
-        names = self.form.param_names
-        values = tuple(params.values[name] for name in names)
-        has_cutoff = params.cutoff is not None
-        if has_cutoff:
-            values = values + (params.cutoff,)
-
-        def rebuild(vals: tuple[Any, ...]) -> PairParameters:
-            names_vals = dict(zip(names, vals[: len(names)]))
-            cutoff = vals[-1] if has_cutoff else None
-            return PairParameters(
-                elements=params.elements,
-                values=names_vals,
-                mixing=params.mixing,
-                cutoff=cutoff,
-            )
-
-        return values, rebuild
-
-    def _analytic_table(
-        self,
-        table: NeighborPaddedTable | NeighborEdgeList,
-        n_atoms: int,
-    ) -> NeighborPaddedTable:
-        if isinstance(table, NeighborPaddedTable):
-            return table
-        if self._analytic_source is not table:
-            self._analytic_padded = table.to_padded(
-                n_atoms, max_neighbors=self.max_neighbors
-            )
-            self._analytic_source = table
-        assert self._analytic_padded is not None
-        return self._analytic_padded
-
-    def _pair_derivative_terms(
-        self,
-        positions: Any,
-        species: Any,
-        table: NeighborPaddedTable,
-        cell: Any,
+        system: System,
+        nbrs: Neighbors,
         params: PairParameters,
         *,
-        want_forces: bool,
-        want_stress: bool,
-    ) -> tuple[Any, Any, Any, Any]:
+        with_derivative: bool,
+    ) -> tuple[PairView, Any, Any]:
+        """Return the view, pair energies and ``dV/dr`` (or ``None``)."""
         form = self.form
-        vectors, r = pair_geometry(positions, table, cell)
-        first = species[:, None]
-        second = species[table.index]
+        view = pair_view(system, nbrs.pairs)
+        first = view.gather_i(system.species)
+        second = view.gather_j(system.species)
         mixed = form.mix(
             {name: params.values[name][first] for name in form.param_names},
             {name: params.values[name][second] for name in form.param_names},
             params.mixing,
         )
         cutoff = self._pair_cutoff(first, second, params)
-        inside = do(
-            "logical_and",
-            table.mask,
-            do("logical_and", r < cutoff, r > 0.0),
-        )
-        r_safe = do("where", inside, r, cutoff)
+        inside = view.valid(do("logical_and", view.r < cutoff, view.r > 0.0))
+        r_safe = do("where", inside, view.r, cutoff)
 
         value = form.energy(r_safe, mixed)
-        derivative = form.d_energy_dr(r_safe, mixed)
-        cutoff_energy = form.cutoff_energy(cutoff, mixed)
         if self.shift:
-            value = value - cutoff_energy
+            value = value - form.cutoff_energy(cutoff, mixed)
+        derivative = None
+        if with_derivative:
+            derivative = form.d_energy_dr(r_safe, mixed)
         if self.smooth:
             switch = _switch(r_safe, cutoff)
-            switch_derivative = _switch_derivative(r_safe, cutoff)
-            # ``value`` already contains the shift subtraction (if any).
-            derivative = derivative * switch + value * switch_derivative
+            if with_derivative:
+                # ``value`` already contains the shift subtraction (if any).
+                derivative = derivative * switch + value * _switch_derivative(
+                    r_safe, cutoff
+                )
             value = value * switch
         value = do("where", inside, value, 0.0)
-        derivative = do("where", inside, derivative, 0.0)
-        energy = 0.5 * do("sum", value)
-        coefficient = do("where", inside, derivative / r_safe, 0.0)
+        if with_derivative:
+            derivative = do("where", inside, derivative / r_safe, 0.0)
+        return view, value, derivative
 
-        forces = None
-        if want_forces:
-            # F_i = -dV/dr * d r / d r_i = +dV/dr * (r_j - r_i) / r
-            forces = do(
-                "sum", coefficient[:, :, None] * vectors, axis=1
-            )
-
-        stress = None
-        if want_stress:
-            virial = 0.5 * do(
-                "einsum", "nm,nmi,nmj->ij", coefficient, vectors, vectors
-            )
-            volume = do("abs", do("linalg.det", cell))
-            stress = virial / volume
-        return energy, forces, stress, inside
-
-    def evaluate_arrays(  # type: ignore[override]
-        self,
-        positions: Any,
-        species: Any,
-        table: Any,
-        cell: Any,
-        pbc: Any,
-        params: PairParameters,
-        *,
-        want: tuple[str, ...] = ("energy", "forces", "stress"),
-    ) -> dict[str, Any]:
-        table = self._analytic_table(table, int(positions.shape[0]))
-        energy, forces, stress, _ = self._pair_derivative_terms(
-            positions,
-            species,
-            table,
-            cell,
-            params,
-            want_forces="forces" in want,
-            want_stress="stress" in want,
+    def per_atom_energy(  # type: ignore[override]
+        self, system: System, nbrs: Neighbors, params: PairParameters
+    ) -> Any:
+        view, value, _ = self._pairs(
+            system, nbrs, params, with_derivative=False
         )
+        return 0.5 * view.to_atoms(value)
+
+    def analytic(  # type: ignore[override]
+        self,
+        system: System,
+        nbrs: Neighbors,
+        params: PairParameters,
+        want: tuple[str, ...],
+    ) -> dict[str, Any]:
+        with_derivative = "forces" in want or "stress" in want
+        view, value, coefficient = self._pairs(
+            system, nbrs, params, with_derivative=with_derivative
+        )
+        energies = 0.5 * view.to_atoms(value)
         out: dict[str, Any] = {}
         if "energy" in want:
-            out["energy"] = energy
-        if forces is not None:
-            out["forces"] = forces
-        if stress is not None:
-            out["stress"] = stress
+            out["energy"] = graph_sum(energies, system)
+        if "energies" in want:
+            out["energies"] = energies
+        if "forces" in want:
+            # F_i = -dV/dr * d r / d r_i = +dV/dr * (r_j - r_i) / r
+            out["forces"] = view.forces(coefficient)
+        if "stress" in want:
+            out["stress"] = (
+                view.virial(coefficient, system)
+                / graph_volume(system)[:, None, None]
+            )
         return out
-
-    def clear_cache(self) -> None:
-        super().clear_cache()
-        self._analytic_padded = None
-        self._analytic_source = None

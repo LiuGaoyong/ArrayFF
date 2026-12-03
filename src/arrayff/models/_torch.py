@@ -47,24 +47,30 @@ class TorchPotential(nn.Module):
             sync_placement(self, anchor)
         return module
 
-    def energy_tensor(self, atoms: Any) -> torch.Tensor:
-        """Return the energy as a scalar tensor (graph attached)."""
-        positions, species, table, cell, pbc, params = self._context(atoms)
-        return self.energy_arrays(positions, species, table, cell, pbc, params)
+    def energy_tensor(
+        self, atoms: Any, positions: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Return the energy as a scalar tensor (graph attached).
+
+        ``positions`` replaces the positions of ``atoms`` (e.g. a leaf shared
+        by several components that is differentiated afterwards).
+        """
+        system, nbrs, params = self._context(atoms)
+        if positions is not None:
+            system = system.replace(positions=positions)
+        return self.total_energy(system, nbrs, params).sum()
 
     def forces_tensor(
         self, atoms: Any, *, method: str = "autodiff"
     ) -> torch.Tensor:
         """Return forces (eV/Angstrom) as a tensor."""
-        positions, species, table, cell, pbc, params = self._context(atoms)
+        system, nbrs, params = self._context(atoms)
         if method == "analytic":
-            return self.forces_arrays(
-                positions, species, table, cell, pbc, params
-            )
-        positions = positions.detach().clone().requires_grad_(True)
-        energy = self.energy_arrays(
-            positions, species, table, cell, pbc, params
-        )
+            return self.analytic(system, nbrs, params, ("forces",))["forces"]
+        positions = system.positions.detach().clone().requires_grad_(True)
+        energy = self.total_energy(
+            system.replace(positions=positions), nbrs, params
+        ).sum()
         (gradient,) = torch.autograd.grad(
             energy, positions, create_graph=self.training
         )

@@ -17,12 +17,13 @@ from typing import Any
 
 import numpy as np
 
-from arrayff.io.eam_setfl import EAMTable, read_setfl
-from arrayff.core.interp import spline_coefficients, spline_rows
-from arrayff.models.pairwise._pairs import pair_geometry
-from arrayff.models.base import Potential
 from arrayff.core.dispatch import do
-from arrayff.neighbors._table import NeighborPaddedTable
+from arrayff.core.interp import spline_coefficients, spline_rows
+from arrayff.core.system import System, graph_sum, graph_volume
+from arrayff.io.eam_setfl import EAMTable, read_setfl
+from arrayff.models.base import Potential
+from arrayff.neighbors.container import Neighbors
+from arrayff.neighbors.pairs import pair_view
 
 __all__ = ["EAM"]
 
@@ -44,7 +45,8 @@ class EAM(Potential):
         builder: str = "scipy",
         skin: float = 0.5,
         jit: bool = False,
-        method: str = "analytic",
+        method: str = "auto",
+        layout: str | None = None,
     ) -> None:
         self.table: EAMTable = read_setfl(potential)
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
@@ -58,6 +60,7 @@ class EAM(Potential):
             skin=skin,
             jit=jit,
             method=method,
+            layout=layout,
         )
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
@@ -88,117 +91,89 @@ class EAM(Potential):
 
     def _eam_terms(
         self,
-        positions: Any,
-        species: Any,
-        table: NeighborPaddedTable,
-        cell: Any,
+        system: System,
+        nbrs: Neighbors,
         params: dict[str, Any],
         *,
-        want_forces: bool = False,
-        want_stress: bool = False,
+        with_derivatives: bool,
     ) -> tuple[Any, Any, Any]:
-        """Return ``(energy, forces, stress)``; unrequested terms are None."""
-        if table.index.shape[1] == 0:
-            energy = do("sum", positions * 0.0)
-            forces = do("zeros_like", positions) if want_forces else None
-            stress = (
-                do("zeros", (3, 3), like=positions) if want_stress else None
-            )
-            return energy, forces, stress
-
-        index = table.index
-        mask = table.mask
-        size = params["size"]
-        species_j = species[index]
-        centre = species[:, None]
-        vectors, distance = pair_geometry(positions, table, cell)
-        inside = do(
-            "logical_and",
-            mask,
-            do("logical_and", distance < self.cutoff, distance > 0.0),
+        """Return ``(energies, view, dE/dr / r)``; the last is ``None``
+        unless ``with_derivatives``."""
+        species = system.species
+        view = pair_view(system, nbrs.pairs)
+        species_i = view.gather_i(species)
+        species_j = view.gather_j(species)
+        inside = view.valid(
+            do("logical_and", view.r < self.cutoff, view.r > 0.0)
         )
-        r_safe = do("where", inside, distance, self.cutoff)
-        pair_rows = centre * size + species_j
-        with_derivatives = want_forces or want_stress
-
-        # phi_a,b(r) = (r * phi)(r) / r
+        r_safe = do("where", inside, view.r, self.cutoff)
+        pair_rows = species_i * params["size"] + species_j
         spline = dict(with_slope=with_derivatives)
         dr = params["dr"]
+
+        # phi_ab(r) = (r * phi)(r) / r
         rphi = spline_rows(params["rphi"], pair_rows, r_safe, 0.0, dr, **spline)
-        density_value = spline_rows(
+        density_j = spline_rows(
             params["density"], species_j, r_safe, 0.0, dr, **spline
         )
         if with_derivatives:
             rphi, drphi = rphi
-            density_value, density_slope = density_value
-        pair_energy = 0.5 * do("sum", do("where", inside, rphi / r_safe, 0.0))
+            density_j, density_slope_j = density_j
+        pair = do("where", inside, rphi / r_safe, 0.0)
 
         # rho_i = sum_j rho_{a_j}(r_ij)
-        density = do("sum", do("where", inside, density_value, 0.0), axis=-1)
+        density = view.to_atoms(do("where", inside, density_j, 0.0))
         embedding = spline_rows(
             params["embedded"], species, density, 0.0, params["drho"], **spline
         )
         if with_derivatives:
             embedding, d_embedded = embedding
-        energy = pair_energy + do("sum", embedding)
+        energies = embedding + 0.5 * view.to_atoms(pair)
         if not with_derivatives:
-            return energy, None, None
+            return energies, view, None
 
+        # rho_{a_i}(r_ij) enters rho_j: F'_j pairs with the centre's density.
+        _, density_slope_i = spline_rows(
+            params["density"], species_i, r_safe, 0.0, dr, with_slope=True
+        )
         dphi = drphi / r_safe - rphi / (r_safe * r_safe)
-        dE_dr = dphi + (d_embedded[:, None] + d_embedded[index]) * (
-            density_slope
+        dE_dr = (
+            dphi
+            + view.gather_i(d_embedded) * density_slope_j
+            + view.gather_j(d_embedded) * density_slope_i
         )
         coefficient = do("where", inside, dE_dr / r_safe, 0.0)
-        forces = None
-        stress = None
-        if want_forces:
-            forces = do("sum", coefficient[:, :, None] * vectors, axis=1)
-        if want_stress:
-            virial = 0.5 * do(
-                "einsum", "nm,nmi,nmj->ij", coefficient, vectors, vectors
-            )
-            stress = virial / do("abs", do("linalg.det", cell))
-        return energy, forces, stress
+        return energies, view, coefficient
 
-    def energy_arrays(
-        self,
-        positions: Any,
-        species: Any,
-        table: NeighborPaddedTable,
-        cell: Any,
-        pbc: Any,
-        params: dict[str, Any],
+    def per_atom_energy(  # type: ignore[override]
+        self, system: System, nbrs: Neighbors, params: dict[str, Any]
     ) -> Any:
-        energy, _, _ = self._eam_terms(
-            positions, species, table, cell, params
+        energies, _, _ = self._eam_terms(
+            system, nbrs, params, with_derivatives=False
         )
-        return energy
+        return energies
 
-    def evaluate_arrays(  # type: ignore[override]
+    def analytic(  # type: ignore[override]
         self,
-        positions: Any,
-        species: Any,
-        table: NeighborPaddedTable,
-        cell: Any,
-        pbc: Any,
+        system: System,
+        nbrs: Neighbors,
         params: dict[str, Any],
-        *,
-        want: tuple[str, ...] = ("energy", "forces", "stress"),
+        want: tuple[str, ...],
     ) -> dict[str, Any]:
-        energy, forces, stress = self._eam_terms(
-            positions,
-            species,
-            table,
-            cell,
-            params,
-            want_forces="forces" in want,
-            want_stress="stress" in want,
+        with_derivatives = "forces" in want or "stress" in want
+        energies, view, coefficient = self._eam_terms(
+            system, nbrs, params, with_derivatives=with_derivatives
         )
         out: dict[str, Any] = {}
         if "energy" in want:
-            out["energy"] = energy
-        if forces is not None:
-            out["forces"] = forces
-        if stress is not None:
-            out["stress"] = stress
+            out["energy"] = graph_sum(energies, system)
+        if "energies" in want:
+            out["energies"] = energies
+        if "forces" in want:
+            out["forces"] = view.forces(coefficient)
+        if "stress" in want:
+            out["stress"] = (
+                view.virial(coefficient, system)
+                / graph_volume(system)[:, None, None]
+            )
         return out

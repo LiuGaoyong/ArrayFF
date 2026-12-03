@@ -46,7 +46,7 @@ class LennardJones93(PairwisePotential):
         builder: str = "scipy",
         skin: float = 0.5,
         jit: bool = False,
-        method: str = "analytic",
+        method: str = "auto",
     ) -> None:
         super().__init__(
             cutoff,

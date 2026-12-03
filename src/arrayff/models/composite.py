@@ -85,7 +85,7 @@ class CompositePotential(PotentialBase):
                 (c.device for c in flattened if c.device is not None), None
             ),
             jit=False,
-            method="analytic",
+            method="auto",
         )
         self.components = tuple(flattened)
         self.supports_charges = bool(charge_components)
@@ -106,6 +106,11 @@ class CompositePotential(PotentialBase):
     def __repr__(self) -> str:
         return f"CompositePotential({self.name})"
 
+    def supports(self, prop: str) -> bool:
+        if prop == "charges":
+            return self.supports_charges
+        return all(component.supports(prop) for component in self.components)
+
     def evaluate(
         self,
         atoms: Atoms,
@@ -114,10 +119,10 @@ class CompositePotential(PotentialBase):
         method: str | None = None,
     ) -> dict[str, Any]:
         props = tuple(properties)
-        unknown = set(props) - {"energy", "forces", "stress", "charges"}
-        if unknown:
+        unsupported = [p for p in props if not self.supports(p)]
+        if unsupported:
             raise ScopeError(
-                f"Unsupported properties for composite: {sorted(unknown)}"
+                f"Unsupported properties for composite: {sorted(unsupported)}"
             )
         component_props = tuple(
             dict.fromkeys(("energy", *(p for p in props if p != "charges")))
@@ -135,10 +140,11 @@ class CompositePotential(PotentialBase):
             out["forces"] = np.sum(
                 [result["forces"] for result in results], axis=0
             )
-        if "stress" in props:
-            out["stress"] = np.sum(
-                [result["stress"] for result in results], axis=0
-            )
+        for name in ("stress", "energies"):
+            if name in props:
+                out[name] = np.sum(
+                    [result[name] for result in results], axis=0
+                )
         if "charges" in props:
             if self._charge_component is None:
                 raise ScopeError("This composite has no charge model")

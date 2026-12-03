@@ -95,25 +95,29 @@ class PairwiseTorch(nn.Module):
             cutoff=None,
         )
 
-    def energy_tensor(self, atoms: Any) -> torch.Tensor:
-        positions, species, table, cell, pbc, _ = self.potential._context(atoms)
-        return self.potential.energy_arrays(
-            positions, species, table, cell, pbc, self.parameters_for_pairs()
-        )
+    def energy_tensor(
+        self, atoms: Any, positions: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        system, nbrs, _ = self.potential._context(atoms)
+        if positions is not None:
+            system = system.replace(positions=positions)
+        return self.potential.total_energy(
+            system, nbrs, self.parameters_for_pairs()
+        ).sum()
 
     def forces_tensor(
         self, atoms: Any, *, method: str = "autodiff"
     ) -> torch.Tensor:
-        positions, species, table, cell, pbc, _ = self.potential._context(atoms)
+        system, nbrs, _ = self.potential._context(atoms)
+        params = self.parameters_for_pairs()
         if method == "analytic":
-            return self.potential.forces_arrays(
-                positions, species, table, cell, pbc,
-                self.parameters_for_pairs(),
-            )
-        positions = positions.detach().clone().requires_grad_(True)
-        energy = self.potential.energy_arrays(
-            positions, species, table, cell, pbc, self.parameters_for_pairs()
-        )
+            return self.potential.analytic(
+                system, nbrs, params, ("forces",)
+            )["forces"]
+        positions = system.positions.detach().clone().requires_grad_(True)
+        energy = self.potential.total_energy(
+            system.replace(positions=positions), nbrs, params
+        ).sum()
         (gradient,) = torch.autograd.grad(
             energy, positions, create_graph=self.training
         )

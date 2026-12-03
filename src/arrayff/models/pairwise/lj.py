@@ -57,7 +57,7 @@ class LennardJones(PairwisePotential):
         builder: str = "scipy",
         skin: float = 0.5,
         jit: bool = False,
-        method: str = "analytic",
+        method: str = "auto",
     ) -> None:
         self.kim = sigma is None and epsilon is None
         if self.kim:

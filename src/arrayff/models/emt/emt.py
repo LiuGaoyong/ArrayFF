@@ -15,10 +15,11 @@ import numpy as np
 from ase.data import chemical_symbols
 from ase.units import Bohr
 
-from arrayff.models.pairwise._pairs import pair_geometry
 from arrayff.models.base import Potential
 from arrayff.core.dispatch import do
-from arrayff.neighbors._table import NeighborPaddedTable
+from arrayff.core.system import System, graph_sum, graph_volume
+from arrayff.neighbors.container import Neighbors
+from arrayff.neighbors.pairs import pair_view
 
 __all__ = ["EMT", "EMT_PARAMETERS", "beta"]
 
@@ -94,7 +95,8 @@ class EMT(Potential):
         builder: str = "scipy",
         skin: float = 0.5,
         jit: bool = False,
-        method: str = "analytic",
+        method: str = "auto",
+        layout: str | None = None,
     ) -> None:
         self.asap_cutoff = bool(asap_cutoff)
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
@@ -109,6 +111,7 @@ class EMT(Potential):
             skin=skin,
             jit=jit,
             method=method,
+            layout=layout,
         )
 
     def _cutoff_for(self, atoms) -> float:
@@ -162,106 +165,75 @@ class EMT(Potential):
 
     def _emt_terms(
         self,
-        positions: Any,
-        species: Any,
-        table: NeighborPaddedTable,
-        cell: Any,
+        system: System,
+        nbrs: Neighbors,
         params: dict[str, Any],
         *,
-        want_forces: bool = False,
-        want_stress: bool = False,
+        with_derivatives: bool,
     ) -> tuple[Any, Any, Any]:
-        with_derivatives = want_forces or want_stress
-        index = table.index
-        mask = table.mask
-        if index.shape[1] == 0:
-            energy = -do("sum", params["E0"][species])
-            forces = do("zeros_like", positions) if want_forces else None
-            stress = (
-                do("zeros", (3, 3), like=positions) if want_stress else None
-            )
-            return energy, forces, stress
+        """Return ``(energies, view, dE/dr / r)``; the last is ``None``
+        unless ``with_derivatives``."""
+        species = system.species
+        view = pair_view(system, nbrs.pairs)
+        e0 = params["E0"][species]
+        if view.size == 0:
+            return -e0, view, (view.r if with_derivatives else None)
 
-        cutoff = params["cutoff"]
-        rc = params["rc"]
-        acut = params["acut"]
-        species_j = species[index]
-
-        s0_i = params["s0"][species][:, None]
-        eta2_i = params["eta2"][species][:, None]
-        kappa_i = params["kappa"][species][:, None]
-        lam_i = params["lambda"][species][:, None]
-        e0_i = params["E0"][species][:, None]
-        v0_i = params["V0"][species][:, None]
-
+        species_i = view.gather_i(species)
+        species_j = view.gather_j(species)
+        s0_i = params["s0"][species_i]
         s0_j = params["s0"][species_j]
+        eta2_i = params["eta2"][species_i]
         eta2_j = params["eta2"][species_j]
+        kappa_i = params["kappa"][species_i]
         kappa_j = params["kappa"][species_j]
-        n0_i = params["n0"][species][:, None]
-        n0_j = params["n0"][species_j]
-        chi = n0_j / n0_i
+        chi = params["n0"][species_j] / params["n0"][species_i]
 
-        vectors, distance = pair_geometry(positions, table, cell)
-        inside = do("logical_and", mask, distance < cutoff)
-        weight = 1.0 / (1.0 + do("exp", acut * (distance - rc)))
+        r = view.r
+        inside = view.valid(r < params["cutoff"])
+        weight = 1.0 / (1.0 + do("exp", params["acut"] * (r - params["rc"])))
         weight = do("where", inside, weight, 0.0)
 
-        exp_eta_j = do("exp", -eta2_j * (distance - beta * s0_j))
-        sigma1 = do("sum", exp_eta_j * chi * weight, axis=-1)
-        has_neighbor = do("any", inside, axis=-1)
-        inv12gamma1 = params["inv12gamma1"][species]
+        exp_eta_j = do("exp", -eta2_j * (r - beta * s0_j))
+        sigma1 = view.to_atoms(exp_eta_j * chi * weight)
+        has_neighbor = view.to_atoms(do("where", inside, r * 0.0 + 1.0, 0.0)) > 0
         sigma1_safe = do("where", has_neighbor, sigma1, 1.0)
-        ds = -do("log", sigma1_safe * inv12gamma1) / (
-            beta * eta2_i[:, 0]
-        )
-        ds = ds[:, None]
-
-        exp_lam = do("exp", -lam_i * ds)
-        exp_kappa = do("exp", -kappa_i * ds)
-        e_embedding = e0_i * (1.0 + lam_i * ds) * exp_lam + (
-            6.0 * v0_i * exp_kappa
+        eta2 = params["eta2"][species]
+        ds = -do("log", sigma1_safe * params["inv12gamma1"][species]) / (
+            beta * eta2
         )
 
-        nhalf_i = params["neghalfv0overgamma2"][species][:, None]
-        nhalf_j = params["neghalfv0overgamma2"][species_j]
-        es = nhalf_i * do(
-            "exp", -kappa_j * (distance / beta - s0_j)
+        lam = params["lambda"][species]
+        kappa = params["kappa"][species]
+        v0 = params["V0"][species]
+        exp_lam = do("exp", -lam * ds)
+        exp_kappa = do("exp", -kappa * ds)
+        e_embedding = e0 * (1.0 + lam * ds) * exp_lam + 6.0 * v0 * exp_kappa
+
+        nhalf = params["neghalfv0overgamma2"][species]
+        es = view.gather_i(nhalf) * do(
+            "exp", -kappa_j * (r / beta - s0_j)
         ) * chi * weight
-        eo = nhalf_j * do(
-            "exp", -kappa_i * (distance / beta - s0_i)
+        eo = view.gather_j(nhalf) * do(
+            "exp", -kappa_i * (r / beta - s0_i)
         ) / chi * weight
-        e_pair = 0.5 * do("sum", es + eo, axis=-1)
+        e_pair = 0.5 * view.to_atoms(es + eo)
 
-        energy = do(
-            "where",
-            has_neighbor,
-            e_embedding[:, 0] + e_pair - e0_i[:, 0],
-            -e0_i[:, 0],
+        energies = do(
+            "where", has_neighbor, e_embedding + e_pair - e0, -e0
         )
-        energy = do("sum", energy)
         if not with_derivatives:
-            return energy, None, None
+            return energies, view, None
 
-        dw_dr_over_w = acut * (weight - 1.0)
-        dw_dr_over_w = do("where", inside, dw_dr_over_w, 0.0)
-        exp_eta_i = do("exp", -eta2_i * (distance - beta * s0_i))
-        dsigma1s = exp_eta_j * chi * weight * (
-            dw_dr_over_w - eta2_j
-        )
-        dsigma1o = exp_eta_i / chi * weight * (
-            dw_dr_over_w - eta2_i
-        )
-        dE_dds = -e0_i * lam_i * lam_i * ds * exp_lam - (
-            6.0 * v0_i * kappa_i * exp_kappa
-        )
-        dE_dsigma1 = dE_dds / (
-            -beta * eta2_i * sigma1_safe[:, None]
-        )
-        dE_dsigma1_i = dE_dsigma1[:, 0]
-        dE_dsigma1_j = dE_dsigma1_i[index]
+        dw_dr_over_w = do("where", inside, params["acut"] * (weight - 1.0), 0.0)
+        exp_eta_i = do("exp", -eta2_i * (r - beta * s0_i))
+        dsigma1s = exp_eta_j * chi * weight * (dw_dr_over_w - eta2_j)
+        dsigma1o = exp_eta_i / chi * weight * (dw_dr_over_w - eta2_i)
+        dE_dds = -e0 * lam * lam * ds * exp_lam - 6.0 * v0 * kappa * exp_kappa
+        dE_dsigma1 = dE_dds / (-beta * eta2 * sigma1_safe)
         embedding_derivative = (
-            dE_dsigma1_i[:, None] * dsigma1s
-            + dE_dsigma1_j * dsigma1o
+            view.gather_i(dE_dsigma1) * dsigma1s
+            + view.gather_j(dE_dsigma1) * dsigma1o
         )
         pair_derivative = es * (dw_dr_over_w - kappa_j / beta) + eo * (
             dw_dr_over_w - kappa_i / beta
@@ -269,59 +241,38 @@ class EMT(Potential):
         derivative = do(
             "where", inside, embedding_derivative + pair_derivative, 0.0
         )
-        coefficient = do("where", inside, derivative / distance, 0.0)
-        forces = None
-        stress = None
-        if want_forces:
-            forces = do("sum", coefficient[:, :, None] * vectors, axis=1)
-        if want_stress:
-            virial = 0.5 * do(
-                "einsum", "nm,nmi,nmj->ij", coefficient, vectors, vectors
-            )
-            # ``cell`` is only used for periodic stress; the caller
-            # validates it.
-            stress = virial / do("abs", do("linalg.det", cell))
-        return energy, forces, stress
+        coefficient = do("where", inside, derivative / r, 0.0)
+        return energies, view, coefficient
 
-    def energy_arrays(
-        self,
-        positions: Any,
-        species: Any,
-        table: NeighborPaddedTable,
-        cell: Any,
-        pbc: Any,
-        params: dict[str, Any],
+    def per_atom_energy(  # type: ignore[override]
+        self, system: System, nbrs: Neighbors, params: dict[str, Any]
     ) -> Any:
-        energy, _, _ = self._emt_terms(
-            positions, species, table, cell, params
+        energies, _, _ = self._emt_terms(
+            system, nbrs, params, with_derivatives=False
         )
-        return energy
+        return energies
 
-    def evaluate_arrays(  # type: ignore[override]
+    def analytic(  # type: ignore[override]
         self,
-        positions: Any,
-        species: Any,
-        table: NeighborPaddedTable,
-        cell: Any,
-        pbc: Any,
+        system: System,
+        nbrs: Neighbors,
         params: dict[str, Any],
-        *,
-        want: tuple[str, ...] = ("energy", "forces", "stress"),
+        want: tuple[str, ...],
     ) -> dict[str, Any]:
-        energy, forces, stress = self._emt_terms(
-            positions,
-            species,
-            table,
-            cell,
-            params,
-            want_forces="forces" in want,
-            want_stress="stress" in want,
+        with_derivatives = "forces" in want or "stress" in want
+        energies, view, coefficient = self._emt_terms(
+            system, nbrs, params, with_derivatives=with_derivatives
         )
         out: dict[str, Any] = {}
         if "energy" in want:
-            out["energy"] = energy
-        if forces is not None:
-            out["forces"] = forces
-        if stress is not None:
-            out["stress"] = stress
+            out["energy"] = graph_sum(energies, system)
+        if "energies" in want:
+            out["energies"] = energies
+        if "forces" in want:
+            out["forces"] = view.forces(coefficient)
+        if "stress" in want:
+            out["stress"] = (
+                view.virial(coefficient, system)
+                / graph_volume(system)[:, None, None]
+            )
         return out
