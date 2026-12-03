@@ -1,14 +1,20 @@
-"""Generic ASE calculator adapter.
+"""ASE calculator adapter.
 
 Every potential can be driven through :class:`ase.Calculator`, so
 ``Atoms.get_potential_energy()`` / ``get_forces()`` (and MD, optimizers,
-NEB, ...) work unchanged.  Charge models additionally expose
-``results["charges"]``.
+NEB, ...) work unchanged::
+
+    ArrayFFCalculator("lj")
+    ArrayFFCalculator("emt+qeq", qeq={"chi": {...}, "J": {...}})
+    ArrayFFCalculator(EMT(backend="torch"))
+
+Charge models additionally expose ``results["charges"]`` and potentials with
+per-atom energies expose ``results["energies"]``.
 """
 
 from __future__ import annotations
 
-import inspect
+import warnings
 from collections.abc import Iterable
 from typing import Any
 
@@ -16,13 +22,25 @@ import numpy as np
 from ase.calculators.calculator import Calculator, all_changes
 from ase.stress import full_3x3_to_voigt_6_stress
 
-__all__ = ["ArrayFFCalculator", "split_kwargs"]
+from arrayff.models.registry import build_potential
+
+__all__ = [
+    "ArrayFFCalculator",
+    "EAMCalculator",
+    "EMTCalculator",
+    "LJ93Calculator",
+    "LJCalculator",
+    "MorseCalculator",
+    "QEqCalculator",
+]
 
 #: Keywords consumed by :class:`ase.calculators.calculator.Calculator`.
 _CALCULATOR_PARAMETERS = {
     "label",
     "directory",
     "restart",
+    "ignore_bad_restart_file",
+    "atoms",
     "discard",
     "logfile",
     "use_cache",
@@ -31,45 +49,55 @@ _CALCULATOR_PARAMETERS = {
 }
 
 
-def split_kwargs(
-    kwargs: dict[str, Any],
-    potential_cls: type,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Split ``kwargs`` into potential arguments and ASE calculator options.
-
-    Potential classes have explicit signatures; anything else that ASE's
-    ``Calculator`` recognises (or unknown keys) is forwarded to it, so new
-    potential options such as ``jit``/``method`` are not silently dropped.
-    """
-    parameters = inspect.signature(potential_cls.__init__).parameters
-    potential_kwargs: dict[str, Any] = {}
-    calculator_kwargs: dict[str, Any] = {}
-    for key, value in kwargs.items():
-        if key in parameters and key not in _CALCULATOR_PARAMETERS:
-            potential_kwargs[key] = value
-        else:
-            calculator_kwargs[key] = value
-    return potential_kwargs, calculator_kwargs
+def _supports(potential: Any, prop: str) -> bool:
+    supports = getattr(potential, "supports", None)
+    return bool(supports(prop)) if callable(supports) else False
 
 
 class ArrayFFCalculator(Calculator):
-    """Wrap any arrayff potential as an ASE calculator."""
+    """Wrap a potential (or a potential spec string) as an ASE calculator.
+
+    Parameters
+    ----------
+    potential:
+        A potential object or a spec such as ``"lj"`` / ``"emt+qeq"``; see
+        :func:`arrayff.models.registry.build_potential`.
+    method:
+        Derivative method override (``"analytic"``, ``"autodiff"``, ...).
+        With a spec string it is passed to every component instead.
+    **kwargs:
+        ASE calculator options (``label``, ``directory``, ...) and, for a
+        spec string, the potential options.
+    """
 
     implemented_properties = ["energy", "forces", "stress"]
 
     def __init__(
         self,
         potential: Any,
+        /,
         *,
         method: str | None = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)
-        self.potential = potential
+        ase_kwargs = {
+            key: kwargs.pop(key)
+            for key in list(kwargs)
+            if key in _CALCULATOR_PARAMETERS
+        }
+        super().__init__(**ase_kwargs)
+        if isinstance(potential, str):
+            if method is not None:
+                kwargs["method"] = method
+                method = None
+            self.parameters.update({"potential": potential, **kwargs})
+        self.potential = build_potential(potential, **kwargs)
         self.method = method
         supported = ["energy", "forces", "stress"]
-        if getattr(potential, "supports_charges", False):
+        if getattr(self.potential, "supports_charges", False):
             supported.append("charges")
+        if _supports(self.potential, "energies"):
+            supported.append("energies")
         # ASE reads this attribute per instance.
         self.implemented_properties = supported
 
@@ -83,9 +111,6 @@ class ArrayFFCalculator(Calculator):
         if atoms is None:
             atoms = self.atoms
         if atoms is None or atoms.cell.rank != 3:
-            # Non-periodic stress is undefined; return a zero Voigt vector
-            # without adding a ``stress`` entry to ``results`` (reference
-            # data stores no periodic stress for these systems).
             return np.zeros(6)
         return super().get_stress(atoms)
 
@@ -100,47 +125,85 @@ class ArrayFFCalculator(Calculator):
         if (
             "stress" in requested
             and self.atoms is not None
-            and self.atoms.cell is not None
             and self.atoms.cell.rank != 3
         ):
             requested.discard("stress")
         wanted = ["energy"]
-        if "forces" in requested:
-            wanted.append("forces")
-        if "stress" in requested:
-            wanted.append("stress")
+        for prop in ("forces", "stress", "energies"):
+            if prop in requested:
+                wanted.append(prop)
         if getattr(self.potential, "supports_charges", False):
-            # Preserve the historical behaviour: a charge model always
-            # exposes its charges after a calculation, even for an
-            # energy-only request.
+            # A charge model always exposes its charges after a calculation,
+            # even for an energy-only request.
             wanted.append("charges")
 
-        if hasattr(self.potential, "evaluate"):
-            result = self.potential.evaluate(
-                self.atoms, properties=tuple(wanted), method=self.method
+        result = self.potential.evaluate(
+            self.atoms, properties=tuple(wanted), method=self.method
+        )
+        self.results["energy"] = result["energy"]
+        self.results["free_energy"] = result["energy"]
+        if "forces" in result:
+            self.results["forces"] = result["forces"]
+        if "stress" in result:
+            self.results["stress"] = full_3x3_to_voigt_6_stress(
+                result["stress"]
             )
-            energy = result["energy"]
-            forces = result.get("forces")
-            stress = result.get("stress")
-            charges = result.get("charges")
-        else:  # backward compatibility for non-PotentialBase objects
-            energy, forces = self.potential.energy_and_forces(self.atoms)
-            stress = (
-                self.potential.stress(self.atoms)
-                if "stress" in requested
-                else None
-            )
-            charges = (
-                self.potential.charges(self.atoms)
-                if "charges" in requested
-                else None
-            )
+        for prop in ("charges", "energies"):
+            if prop in result:
+                self.results[prop] = result[prop]
 
-        self.results["energy"] = energy
-        self.results["free_energy"] = energy
-        if forces is not None:
-            self.results["forces"] = forces
-        if stress is not None:
-            self.results["stress"] = full_3x3_to_voigt_6_stress(stress)
-        if charges is not None:
-            self.results["charges"] = charges
+
+def _deprecated(name: str, spec: str) -> None:
+    warnings.warn(
+        f"{name} is deprecated; use ArrayFFCalculator({spec!r}, ...)",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+
+
+class LJCalculator(ArrayFFCalculator):
+    """Deprecated alias of ``ArrayFFCalculator("lj", ...)``."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        _deprecated(type(self).__name__, "lj")
+        super().__init__("lj", **kwargs)
+
+
+class LJ93Calculator(ArrayFFCalculator):
+    """Deprecated alias of ``ArrayFFCalculator("lj93", ...)``."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        _deprecated(type(self).__name__, "lj93")
+        super().__init__("lj93", **kwargs)
+
+
+class MorseCalculator(ArrayFFCalculator):
+    """Deprecated alias of ``ArrayFFCalculator("morse", ...)``."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        _deprecated(type(self).__name__, "morse")
+        super().__init__("morse", **kwargs)
+
+
+class EMTCalculator(ArrayFFCalculator):
+    """Deprecated alias of ``ArrayFFCalculator("emt", ...)``."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        _deprecated(type(self).__name__, "emt")
+        super().__init__("emt", **kwargs)
+
+
+class EAMCalculator(ArrayFFCalculator):
+    """Deprecated alias of ``ArrayFFCalculator("eam", potential=...)``."""
+
+    def __init__(self, potential: str, **kwargs: Any) -> None:
+        _deprecated(type(self).__name__, "eam")
+        super().__init__("eam", potential=potential, **kwargs)
+
+
+class QEqCalculator(ArrayFFCalculator):
+    """Deprecated alias of ``ArrayFFCalculator("qeq", ...)``."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        _deprecated(type(self).__name__, "qeq")
+        super().__init__("qeq", **kwargs)

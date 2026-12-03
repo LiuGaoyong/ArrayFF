@@ -21,8 +21,8 @@ from typing import Any
 import numpy as np
 from scipy.interpolate import CubicSpline
 
-from arrayff.utils.backend import infer_backend
-from arrayff.utils.dispatch import device_of, do, dtype_of, to_backend
+from arrayff.core.backend import infer_backend
+from arrayff.core.dispatch import device_of, do, dtype_of, to_backend
 
 __all__ = [
     "interp_rows",

@@ -13,8 +13,8 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from arrayff.potentials.base import PotentialBase
-from arrayff.utils.exceptions import ScopeError
+from arrayff.models.base import PotentialBase
+from arrayff.core.exceptions import ScopeError
 
 __all__ = ["CompositePotential"]
 

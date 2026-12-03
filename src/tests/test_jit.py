@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 from ase.build import bulk
 
-from arrayff.potentials import EMT, LennardJones
-from arrayff.utils import enable_x64
+from arrayff.models import EMT, LennardJones
+from arrayff.core import enable_x64
 
 
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")

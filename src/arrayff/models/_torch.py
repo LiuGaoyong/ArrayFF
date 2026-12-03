@@ -1,6 +1,6 @@
 """Shared tensor level API for the optional torch wrappers.
 
-Importing this module is the opt-in point for PyTorch: ``arrayff.potentials``
+Importing this module is the opt-in point for PyTorch: ``arrayff.models``
 itself never imports it.
 """
 

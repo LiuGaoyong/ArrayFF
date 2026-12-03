@@ -14,11 +14,11 @@ import numpy as np
 from ase import Atoms
 
 from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
-from arrayff.potentials.base import Potential
-from arrayff.potentials.pairwise._pairs import pair_distances, pair_geometry
-from arrayff.potentials.pairwise.forms import MIXERS, PairForm
-from arrayff.potentials.pairwise.params import PairParameters
-from arrayff.utils.dispatch import do
+from arrayff.models.base import Potential
+from arrayff.models.pairwise._pairs import pair_distances, pair_geometry
+from arrayff.models.pairwise.forms import MIXERS, PairForm
+from arrayff.models.pairwise.params import PairParameters
+from arrayff.core.dispatch import do
 
 __all__ = ["PairwisePotential"]
 
@@ -124,7 +124,7 @@ class PairwisePotential(Potential):
         target = table.target
         vectors = positions[target] - positions[source]
         if cell is not None:
-            from arrayff.utils.dispatch import dtype_of
+            from arrayff.core.dispatch import dtype_of
 
             shift = do("astype", table.shift, dtype_of(positions))
             vectors = vectors + do("einsum", "ek,kl->el", shift, cell)

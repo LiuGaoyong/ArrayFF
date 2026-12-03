@@ -1,0 +1,93 @@
+"""Bundle of the neighbour tables a model needs.
+
+:class:`Neighbors` is a dataclass of tables, so the generic pytree flattening
+in :mod:`arrayff.core.tree` hands every table array to compiled kernels; new
+many-body tables (triplets, quadruplets) are added as further fields.
+"""
+
+from __future__ import annotations
+
+import dataclasses as dc
+from collections.abc import Sequence
+
+import numpy as np
+
+from arrayff.core.backend import infer_backend
+from arrayff.core.dispatch import device_of
+from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
+
+__all__ = ["Neighbors", "concatenate_tables"]
+
+PairTable = NeighborEdgeList | NeighborPaddedTable
+
+
+@dc.dataclass(frozen=True)
+class Neighbors:
+    """Neighbour tables of one system (or one batch of systems)."""
+
+    pairs: PairTable
+
+    @property
+    def layout(self) -> str:
+        if isinstance(self.pairs, NeighborPaddedTable):
+            return "padded"
+        return "edges"
+
+
+def _numpy_table(table: PairTable) -> PairTable:
+    if infer_backend(table._first_array()) == "numpy":
+        return table
+    return table.to_backend("numpy")
+
+
+def concatenate_tables(
+    tables: Sequence[PairTable],
+    offsets: Sequence[int],
+    *,
+    n_atoms: Sequence[int],
+) -> PairTable:
+    """Join per-structure tables into one table over the batched atoms.
+
+    ``offsets[k]`` is the index of the first atom of structure ``k`` in the
+    batch; the result lives on the backend/device of ``tables[0]``.
+    """
+    if not tables:
+        raise ValueError("need at least one table")
+    backend = infer_backend(tables[0]._first_array())
+    device = device_of(tables[0]._first_array())
+    numpy_tables = [_numpy_table(t) for t in tables]
+    if isinstance(numpy_tables[0], NeighborEdgeList):
+        joined = NeighborEdgeList(
+            source=np.concatenate(
+                [np.asarray(t.source) + o for t, o in zip(numpy_tables, offsets)]
+            ),
+            target=np.concatenate(
+                [np.asarray(t.target) + o for t, o in zip(numpy_tables, offsets)]
+            ),
+            shift_x=np.concatenate([np.asarray(t.shift_x) for t in numpy_tables]),
+            shift_y=np.concatenate([np.asarray(t.shift_y) for t in numpy_tables]),
+            shift_z=np.concatenate([np.asarray(t.shift_z) for t in numpy_tables]),
+        )
+    else:
+        width = max(int(t.index.shape[1]) for t in numpy_tables)
+        index, shift, mask = [], [], []
+        for table, offset, count in zip(numpy_tables, offsets, n_atoms):
+            pad = width - int(table.index.shape[1])
+            idx = np.asarray(table.index) + offset
+            sft = np.asarray(table.shift)
+            msk = np.asarray(table.mask, dtype=bool)
+            if pad:
+                idx = np.pad(idx, ((0, 0), (0, pad)), constant_values=offset)
+                sft = np.pad(sft, ((0, 0), (0, pad), (0, 0)))
+                msk = np.pad(msk, ((0, 0), (0, pad)))
+            index.append(idx.reshape(count, width))
+            shift.append(sft.reshape(count, width, 3))
+            mask.append(msk.reshape(count, width))
+        joined = NeighborPaddedTable(
+            index=np.concatenate(index),
+            shift=np.concatenate(shift),
+            mask=np.concatenate(mask),
+        )
+    if backend == "numpy":
+        return joined
+    return joined.to_backend(backend, device=device)

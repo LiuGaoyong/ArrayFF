@@ -7,8 +7,7 @@ constructing the class directly raises a ``ScopeError``.
 
 from __future__ import annotations
 
-from arrayff.potentials.registry import register_potential
-from arrayff.utils.exceptions import ScopeError
+from arrayff.core.exceptions import ScopeError
 
 __all__ = ["MEAM", "UF3"]
 
@@ -23,14 +22,12 @@ class _Placeholder:
         )
 
 
-@register_potential("meam", implemented=False)
 class MEAM(_Placeholder):
     """Second nearest neighbour MEAM (planned)."""
 
     name = "meam"
 
 
-@register_potential("uf3", implemented=False)
 class UF3(_Placeholder):
     """UF3 spline force field (planned)."""
 

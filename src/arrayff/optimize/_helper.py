@@ -1,4 +1,5 @@
 import dataclasses as dc
+from collections.abc import Callable
 from tempfile import TemporaryDirectory
 
 import ase.optimize
@@ -26,6 +27,38 @@ for k in ase.optimize.__all__:
         OPTIMIZE_METHODS[k] = v
 
 
+#: A calculator, an arrayff potential spec (``"emt"``, ``"lj+qeq"``) or a
+#: zero-argument factory returning a calculator.
+CalculatorLike = Calculator | str | Callable[[], Calculator]
+
+
+def make_calculator(calc: CalculatorLike | None) -> Calculator | None:
+    """Return a calculator instance for ``calc``.
+
+    Strings are built with :class:`arrayff.interfaces.ase.ArrayFFCalculator`;
+    factories (e.g. ``functools.partial(ArrayFFCalculator, "lj", ...)``) are
+    called. Calculator instances and ``None`` pass through.
+    """
+    if calc is None or isinstance(calc, Calculator):
+        return calc
+    if isinstance(calc, str):
+        from arrayff.interfaces.ase import ArrayFFCalculator
+
+        return ArrayFFCalculator(calc)
+    if callable(calc):
+        result = calc()
+        if not isinstance(result, Calculator):
+            raise TypeError(
+                "calculator factory must return an ase Calculator, got "
+                f"{type(result).__name__}"
+            )
+        return result
+    raise TypeError(
+        "calc must be a Calculator, a potential spec or a factory, got "
+        f"{type(calc).__name__}"
+    )
+
+
 @dc.dataclass(frozen=True)
 class OptimizationResult:
     lst: list[Atoms]
@@ -38,7 +71,7 @@ class OptimizationResult:
 
 def call_vib(
     atoms: Atoms,
-    calc: Calculator,
+    calc: CalculatorLike | None,
     *,
     ignore_fqmin: float = 10.0,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -48,8 +81,8 @@ def call_vib(
     ----------
     atoms : Atoms
         The atoms to analyze.
-    calc : Calculator
-        The calculator to use.
+    calc : CalculatorLike | None
+        The calculator, potential spec or calculator factory to use.
     ignore_fqmin : float, optional
         The minimum frequency to ignore. Defaults to 10.0.
         Effect: the element frequency will be set to 1e-5 if the
@@ -61,7 +94,7 @@ def call_vib(
         The frequencies in cm^-1 and the harmonic modes.
     """
     if calc is not None:
-        atoms.calc = calc
+        atoms.calc = make_calculator(calc)
     assert atoms.calc is not None, "Please set calculator."
     atoms.calc.reset()
 
@@ -78,7 +111,7 @@ def call_vib(
 
 def call_optimization(
     atoms: Atoms | NEB,
-    calc: Calculator | None,
+    calc: CalculatorLike | None,
     *,
     method: str = "LBFGS",
     max_steps: int = 100,
@@ -92,8 +125,9 @@ def call_optimization(
     atoms : Atoms | NEB
         The atoms to optimize. A NEB object must already carry one
         calculator per image.
-    calc : Calculator | None
-        The calculator to use for ``Atoms``; ignored for a NEB band.
+    calc : CalculatorLike | None
+        The calculator, potential spec or calculator factory to use for
+        ``Atoms``; ignored for a NEB band.
     method : str, optional
         The method to use. Defaults to "LBFGS".
     max_steps : int, optional
@@ -121,7 +155,7 @@ def call_optimization(
     is_band = isinstance(atoms, (NEB, DyNEB, BaseNEB))
     if not is_band:
         if calc is not None:
-            atoms.calc = calc
+            atoms.calc = make_calculator(calc)
         assert atoms.calc is not None, "Please set calculator."
         atoms.calc.reset()
     optimizer: Optimizer = OPT_CLS(atoms)

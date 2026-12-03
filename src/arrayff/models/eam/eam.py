@@ -6,7 +6,7 @@ Follows ``ase.calculators.eam``::
     rho_i = sum_{j != i} rho_{a_j}(r_ij)
 
 All three functions are tabulated on uniform grids and evaluated with the
-not-a-knot cubic spline of :mod:`arrayff.utils.interp` (the interpolant used
+not-a-knot cubic spline of :mod:`arrayff.core.interp` (the interpolant used
 by ASE), so forces are continuous and the kernel stays vectorised and
 differentiable on every backend.
 """
@@ -17,18 +17,16 @@ from typing import Any
 
 import numpy as np
 
-from arrayff.potentials.eam.io.eam import EAMTable, read_setfl
-from arrayff.utils.interp import spline_coefficients, spline_rows
-from arrayff.potentials.pairwise._pairs import pair_geometry
-from arrayff.potentials.base import Potential
-from arrayff.potentials.registry import register_potential
-from arrayff.utils.dispatch import do
+from arrayff.io.eam_setfl import EAMTable, read_setfl
+from arrayff.core.interp import spline_coefficients, spline_rows
+from arrayff.models.pairwise._pairs import pair_geometry
+from arrayff.models.base import Potential
+from arrayff.core.dispatch import do
 from arrayff.neighbors._table import NeighborPaddedTable
 
 __all__ = ["EAM"]
 
 
-@register_potential("eam")
 class EAM(Potential):
     """Tabulated EAM potential read from an ``setfl`` file."""
 

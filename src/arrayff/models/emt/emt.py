@@ -15,10 +15,9 @@ import numpy as np
 from ase.data import chemical_symbols
 from ase.units import Bohr
 
-from arrayff.potentials.pairwise._pairs import pair_geometry
-from arrayff.potentials.base import Potential
-from arrayff.potentials.registry import register_potential
-from arrayff.utils.dispatch import do
+from arrayff.models.pairwise._pairs import pair_geometry
+from arrayff.models.base import Potential
+from arrayff.core.dispatch import do
 from arrayff.neighbors._table import NeighborPaddedTable
 
 __all__ = ["EMT", "EMT_PARAMETERS", "beta"]
@@ -78,7 +77,6 @@ def _cutoff(
     return rc, rc_list, acut
 
 
-@register_potential("emt")
 class EMT(Potential):
     """Effective medium theory for Al, Cu, Ag, Au, Ni, Pd, Pt (plus H/C/N/O)."""
 

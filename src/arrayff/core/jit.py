@@ -57,11 +57,11 @@ def jit(
     """Compile ``fn`` with the backend compiler.
 
     ``backend="jax"`` uses ``jax.jit``; torch uses ``torch.jit.trace`` via
-    autoray.  Functions written with :func:`arrayff.utils.dispatch.do` can be
+    autoray.  Functions written with :func:`arrayff.core.dispatch.do` can be
     traced; functions that also call backend AD transforms cannot (except
     JAX).
 
-    Only functions written with :func:`arrayff.utils.dispatch.do` are traced,
+    Only functions written with :func:`arrayff.core.dispatch.do` are traced,
     so kernels must not call backend specific functions directly.
     """
     return _autoray().autojit(
@@ -70,12 +70,12 @@ def jit(
 
 
 def autojit(fn: Callable[..., Any], backend: str) -> Callable[..., Any]:
-    """Alias used by :class:`arrayff.potentials.base.Potential`."""
+    """Alias used by :class:`arrayff.models.base.Potential`."""
     return _autoray().autojit(fn, backend=backend)
 
 
 def _autoray() -> Any:
-    from arrayff.utils.optional import require
+    from arrayff.core.optional import require
 
     return require("autoray", extra="torch")
 

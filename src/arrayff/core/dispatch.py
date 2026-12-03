@@ -14,8 +14,8 @@ from typing import Any
 
 import numpy as np
 
-from arrayff.utils.backend import backend_name, infer_backend
-from arrayff.utils.exceptions import MissingBackendError
+from arrayff.core.backend import backend_name, infer_backend
+from arrayff.core.exceptions import MissingBackendError
 
 try:
     import autoray as ar
@@ -236,9 +236,22 @@ def device_of(array: Any) -> Any:
 def _numpy_segment_sum(
     data: np.ndarray, segment_ids: np.ndarray, num_segments: int
 ) -> np.ndarray:
-    out = np.zeros((num_segments,) + data.shape[1:], dtype=data.dtype)
-    np.add.at(out, segment_ids, data)
-    return out
+    data = np.asarray(data)
+    segment_ids = np.asarray(segment_ids)
+    if data.dtype.kind != "f" or len(data) == 0:
+        out = np.zeros((num_segments,) + data.shape[1:], dtype=data.dtype)
+        np.add.at(out, segment_ids, data)
+        return out
+    # ``bincount`` is an order of magnitude faster than ``np.add.at``.
+    flat = data.reshape(len(data), -1)
+    columns = [
+        np.bincount(segment_ids, weights=flat[:, k], minlength=num_segments)
+        for k in range(flat.shape[1])
+    ]
+    out = np.stack(columns, axis=-1) if columns else np.zeros((num_segments, 0))
+    return out.reshape((num_segments,) + data.shape[1:]).astype(
+        data.dtype, copy=False
+    )
 
 
 _AUTOGRAD_SEGMENT_SUM: Any = None

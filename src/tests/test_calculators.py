@@ -7,9 +7,9 @@ import pytest
 from ase.build import bulk
 from ase.calculators.emt import EMT as AseEMT
 
-from arrayff.electrostatics import QEqCalculator
-from arrayff.potentials import EMTCalculator, LJCalculator
-from arrayff.potentials import EMT, LennardJones
+from arrayff.models.electrostatics import QEqCalculator
+from arrayff.models import EMTCalculator, LJCalculator
+from arrayff.models import EMT, LennardJones
 
 
 def test_lj_calculator_matches_potential():

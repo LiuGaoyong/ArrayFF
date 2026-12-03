@@ -14,8 +14,8 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from arrayff.utils import ad
-from arrayff.utils.dispatch import (
+from arrayff.core import ad
+from arrayff.core.dispatch import (
     device_of,
     do,
     dtype_of,

@@ -12,7 +12,7 @@ import importlib
 import importlib.util
 from types import ModuleType
 
-from arrayff.utils.exceptions import MissingBackendError
+from arrayff.core.exceptions import MissingBackendError
 
 __all__ = ["is_available", "require"]
 

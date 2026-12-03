@@ -9,13 +9,13 @@ import pytest
 from ase import Atoms
 from ase.build import bulk
 
-from arrayff.electrostatics import QEq
-from arrayff.electrostatics.qeq import KE
-from arrayff.utils.exceptions import AccuracyWarning
+from arrayff.models.electrostatics import QEq
+from arrayff.models.electrostatics.qeq import KE
+from arrayff.core.exceptions import AccuracyWarning
 
 # Shielded-kernel periodic tests exercise the approximation on purpose.
 pytestmark = pytest.mark.filterwarnings(
-    "ignore::arrayff.utils.exceptions.AccuracyWarning"
+    "ignore::arrayff.core.exceptions.AccuracyWarning"
 )
 
 PARAMS = dict(
@@ -67,7 +67,7 @@ def test_forces_match_finite_differences():
 def test_backends_agree(backend):
     pytest.importorskip(backend)
     if backend == "jax":
-        from arrayff.utils import enable_x64
+        from arrayff.core import enable_x64
 
         enable_x64()
     atoms = _water()
@@ -209,7 +209,7 @@ def test_shielded_periodic_converges_with_cutoff():
 def test_periodic_backends_agree(backend):
     pytest.importorskip(backend)
     if backend == "jax":
-        from arrayff.utils import enable_x64
+        from arrayff.core import enable_x64
 
         enable_x64()
     atoms = _salt(rattle=0.1)

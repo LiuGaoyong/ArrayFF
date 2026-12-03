@@ -16,9 +16,9 @@ from pathlib import Path
 import numpy as np
 from ase.build import bulk
 
-from arrayff.electrostatics import QEq
-from arrayff.potentials import EAM, EMT, LennardJones
-from arrayff.utils import enable_x64
+from arrayff.models.electrostatics import QEq
+from arrayff.models import EAM, EMT, LennardJones
+from arrayff.core import enable_x64
 
 enable_x64()
 warnings.simplefilter("ignore")

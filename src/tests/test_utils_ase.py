@@ -7,7 +7,7 @@ import pytest
 from ase.build import bulk
 from ase.neighborlist import neighbor_list as ase_neighbor_list
 
-from arrayff.utils.ase import atoms_to_arrays, species_of
+from arrayff.core.atoms import atoms_to_arrays, species_of
 from arrayff.neighbors._table import NeighborPaddedTable
 
 

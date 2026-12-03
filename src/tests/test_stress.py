@@ -8,8 +8,8 @@ from ase.build import bulk
 from ase.calculators.emt import EMT as AseEMT
 from ase.calculators.lj import LennardJones as AseLJ
 
-from arrayff.potentials import EMTCalculator
-from arrayff.potentials import EMT, LennardJones
+from arrayff.models import EMTCalculator
+from arrayff.models import EMT, LennardJones
 
 
 def _voigt(sigma):

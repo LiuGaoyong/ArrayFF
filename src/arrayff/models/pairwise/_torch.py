@@ -8,15 +8,15 @@ import numpy as np
 import torch
 from torch import nn
 
-from arrayff.potentials._torch import TorchPotential, sync_placement
-from arrayff.potentials.pairwise.lj import (
+from arrayff.models._torch import TorchPotential, sync_placement
+from arrayff.models.pairwise.lj import (
     KIM_LJ_PARAMETERS,
     SIGMA_TO_R0,
     LennardJones,
 )
-from arrayff.potentials.pairwise.lj93 import LennardJones93
-from arrayff.potentials.pairwise.morse import Morse
-from arrayff.potentials.pairwise.params import PairParameters
+from arrayff.models.pairwise.lj93 import LennardJones93
+from arrayff.models.pairwise.morse import Morse
+from arrayff.models.pairwise.params import PairParameters
 
 __all__ = [
     "LJ93Torch",

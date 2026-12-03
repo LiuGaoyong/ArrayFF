@@ -3,7 +3,7 @@
 A :class:`PairForm` only knows how to turn a distance (and already mixed
 per-element parameters) into an energy. Cutoffs, shifts, smoothing, table
 handling and forces are handled once by
-:class:`arrayff.potentials.pairwise.base.PairwisePotential`.
+:class:`arrayff.models.pairwise.base.PairwisePotential`.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import abc
 from collections.abc import Callable
 from typing import Any
 
-from arrayff.utils.dispatch import do
+from arrayff.core.dispatch import do
 
 __all__ = [
     "MIXERS",

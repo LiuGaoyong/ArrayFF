@@ -9,7 +9,7 @@ The layout follows LAMMPS / ``ase.calculators.eam``:
 * ``nr`` values of ``r * phi`` for every ``i >= j`` pair.
 
 Tabulated functions are stored as plain arrays so any backend can evaluate
-them; interpolation happens in :mod:`arrayff.utils.interp`.
+them; interpolation happens in :mod:`arrayff.core.interp`.
 """
 
 from __future__ import annotations

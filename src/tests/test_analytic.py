@@ -8,8 +8,8 @@ from ase import Atoms
 from ase.build import bulk
 from ase.calculators.emt import EMT as AseEMT
 
-from arrayff.electrostatics import QEq
-from arrayff.potentials import EMT, LennardJones
+from arrayff.models.electrostatics import QEq
+from arrayff.models import EMT, LennardJones
 
 
 def _ar():
@@ -65,7 +65,7 @@ def test_emt_analytic_matches_autodiff_and_ase(asap_cutoff):
     np.testing.assert_allclose(analytic[1], atoms.get_forces(), atol=1e-11)
 
 
-@pytest.mark.filterwarnings("ignore::arrayff.utils.exceptions.AccuracyWarning")
+@pytest.mark.filterwarnings("ignore::arrayff.core.exceptions.AccuracyWarning")
 def test_qeq_frozen_relaxed_and_stress():
     pytest.importorskip("autograd")
     atoms = Atoms(

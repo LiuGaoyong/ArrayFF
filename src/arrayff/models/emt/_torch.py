@@ -7,14 +7,14 @@ from typing import Any
 import torch
 from torch import nn
 
-from arrayff.potentials._torch import TorchPotential
-from arrayff.potentials.emt.emt import EMT
+from arrayff.models._torch import TorchPotential
+from arrayff.models.emt.emt import EMT
 
 __all__ = ["EMTTorch"]
 
 
 class EMTTorch(EMT, TorchPotential):
-    """Torch module version of :class:`arrayff.potentials.EMT`.
+    """Torch module version of :class:`arrayff.models.EMT`.
 
     The EMT parameters are tabulated per element and kept frozen; the module
     exists so EMT energies and forces can participate in torch graphs (e.g.

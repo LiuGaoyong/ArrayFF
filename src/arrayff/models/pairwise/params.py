@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from arrayff.utils.dispatch import to_backend
+from arrayff.core.dispatch import to_backend
 
 __all__ = ["PairParameters"]
 

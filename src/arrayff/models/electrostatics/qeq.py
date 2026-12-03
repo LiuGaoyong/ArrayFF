@@ -42,15 +42,15 @@ from typing import Any, NamedTuple
 import numpy as np
 from ase import Atoms
 
-from arrayff.electrostatics.ewald import ewald_setup
+from arrayff.models.electrostatics.ewald import ewald_setup
 from arrayff.neighbors._list import neighbor_list
-from arrayff.potentials.base import PotentialBase
-from arrayff.utils import ad
-from arrayff.utils.ase import atoms_to_arrays, species_of
-from arrayff.utils.dispatch import do, dtype_of, segment_sum, to_numpy
-from arrayff.utils.exceptions import AccuracyWarning, ScopeError
-from arrayff.utils.jit import FAILED, KernelCache, autojit
-from arrayff.utils.stress import stress_autodiff, stress_finite_difference
+from arrayff.models.base import PotentialBase
+from arrayff.core import ad
+from arrayff.core.atoms import atoms_to_arrays, species_of
+from arrayff.core.dispatch import do, dtype_of, segment_sum, to_numpy
+from arrayff.core.exceptions import AccuracyWarning, ScopeError
+from arrayff.core.jit import FAILED, KernelCache, autojit
+from arrayff.core.stress import stress_autodiff, stress_finite_difference
 
 __all__ = ["KE", "QEq"]
 

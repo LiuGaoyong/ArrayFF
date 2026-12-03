@@ -8,7 +8,7 @@ from ase import Atoms
 from ase.build import bulk
 from ase.calculators.emt import EMT as AseEMT
 
-from arrayff.potentials import EMT
+from arrayff.models import EMT
 
 METALS = [
     ("Cu", 3.6),
@@ -51,7 +51,7 @@ def test_surface_relaxation_force_is_nonzero():
 def test_backends_agree(backend):
     pytest.importorskip(backend)
     if backend == "jax":
-        from arrayff.utils import enable_x64
+        from arrayff.core import enable_x64
 
         enable_x64()
     atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))

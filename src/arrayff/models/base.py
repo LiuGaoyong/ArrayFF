@@ -1,7 +1,7 @@
 """Base classes shared by all potentials.
 
 A potential is defined by array level functions written with
-:func:`arrayff.utils.dispatch.do`.  :class:`PotentialBase` is the minimal
+:func:`arrayff.core.dispatch.do`.  :class:`PotentialBase` is the minimal
 protocol shared by table-driven potentials, QEq and composite potentials;
 :class:`Potential` adds the neighbour-table machinery and the analytic/AD
 evaluation pipeline.
@@ -18,12 +18,12 @@ import numpy as np
 from ase import Atoms
 
 from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
-from arrayff.utils import ad
-from arrayff.utils.ase import atoms_to_arrays, species_of
-from arrayff.utils.dispatch import to_backend, to_numpy
-from arrayff.utils.exceptions import ScopeError
-from arrayff.utils.jit import FAILED, KernelCache, autojit
-from arrayff.utils.stress import stress_autodiff, stress_finite_difference
+from arrayff.core import ad
+from arrayff.core.atoms import atoms_to_arrays, species_of
+from arrayff.core.dispatch import to_backend, to_numpy
+from arrayff.core.exceptions import ScopeError
+from arrayff.core.jit import FAILED, KernelCache, autojit
+from arrayff.core.stress import stress_autodiff, stress_finite_difference
 
 __all__ = ["Potential", "PotentialBase"]
 
@@ -132,7 +132,7 @@ class PotentialBase(abc.ABC):
     def __add__(self, other: Any) -> Any:
         if not isinstance(other, PotentialBase):
             return NotImplemented
-        from arrayff.potentials.composite import CompositePotential
+        from arrayff.models.composite import CompositePotential
 
         return CompositePotential((self, other))
 
@@ -166,7 +166,7 @@ class Potential(PotentialBase):
         reused until some atom moved more than ``skin / 2``. ``0`` rebuilds
         whenever the positions change.
     jit:
-        Compile the array level kernels with :func:`arrayff.utils.jit`.
+        Compile the array level kernels with :func:`arrayff.core.jit`.
     method:
         Default evaluation method: ``"analytic"``, ``"autodiff"`` or
         ``"finite-difference"`` (diagnostic only).

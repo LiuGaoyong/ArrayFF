@@ -1,22 +1,31 @@
 """ArrayFF: force fields on multiple array backends.
 
-The package is organised as a thin dispatch layer (:mod:`arrayff.utils`),
-backend agnostic autodiff (:mod:`arrayff.utils.ad`) and numerical kernels that
-never import a concrete array library.
+The package is organised as a thin dispatch layer (:mod:`arrayff.core`),
+neighbour tables (:mod:`arrayff.neighbors`), array level models
+(:mod:`arrayff.models`), file formats (:mod:`arrayff.io`) and adapters to
+other libraries (:mod:`arrayff.interfaces`).  Numerical kernels never import a
+concrete array library.
 """
 
 from __future__ import annotations
 
+import importlib
 from importlib.metadata import PackageNotFoundError, version
+from typing import Any
 
-from arrayff import utils
-from arrayff.electrostatics import QEq
-from arrayff.potentials import (
+from arrayff import _compat
+
+_compat.install()
+
+from arrayff import core  # noqa: E402
+from arrayff.models import (  # noqa: E402
     CompositePotential,
     LennardJones,
     available_potentials,
+    build_potential,
     get_potential,
 )
+from arrayff.models.electrostatics import QEq  # noqa: E402
 
 try:
     __version__ = version("arrayff")
@@ -24,11 +33,25 @@ except PackageNotFoundError:  # pragma: no cover - source tree without install
     __version__ = "0.0.0+unknown"
 
 __all__ = [
+    "ArrayFFCalculator",
     "CompositePotential",
     "LennardJones",
     "QEq",
     "__version__",
     "available_potentials",
+    "build_potential",
+    "core",
     "get_potential",
-    "utils",
 ]
+
+_LEGACY_PACKAGES = ("utils", "potentials", "electrostatics")
+
+
+def __getattr__(name: str) -> Any:
+    if name == "ArrayFFCalculator":
+        from arrayff.interfaces.ase import ArrayFFCalculator
+
+        return ArrayFFCalculator
+    if name in _LEGACY_PACKAGES:
+        return importlib.import_module(f"arrayff.{name}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

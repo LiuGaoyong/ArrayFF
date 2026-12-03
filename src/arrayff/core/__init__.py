@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from arrayff.utils.backend import (
+from arrayff.core.backend import (
     ARRAY_BACKENDS,
     available_backends,
     default_dtype,
     infer_backend,
     resolve_ad_backend,
 )
-from arrayff.utils.dispatch import (
+from arrayff.core.dispatch import (
     do,
     dtype_of,
     register_autograd_alias,
@@ -17,14 +17,14 @@ from arrayff.utils.dispatch import (
     to_backend,
     to_numpy,
 )
-from arrayff.utils.exceptions import (
+from arrayff.core.exceptions import (
     ArrayFFError,
     MissingBackendError,
     ScopeError,
     ShapeError,
 )
-from arrayff.utils.jit import enable_x64, jit, x64_enabled
-from arrayff.utils.optional import is_available, require
+from arrayff.core.jit import enable_x64, jit, x64_enabled
+from arrayff.core.optional import is_available, require
 
 __all__ = [
     "ARRAY_BACKENDS",

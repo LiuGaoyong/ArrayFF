@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from arrayff.utils.dispatch import to_backend
+from arrayff.core.dispatch import to_backend
 
 __all__ = ["atoms_to_arrays", "element_numbers", "species_of"]
 

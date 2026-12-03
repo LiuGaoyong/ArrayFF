@@ -7,14 +7,14 @@ from typing import Any
 import torch
 from torch import nn
 
-from arrayff.potentials._torch import TorchPotential
-from arrayff.potentials.eam.eam import EAM
+from arrayff.models._torch import TorchPotential
+from arrayff.models.eam.eam import EAM
 
 __all__ = ["EAMTorch"]
 
 
 class EAMTorch(EAM, TorchPotential):
-    """Torch module version of :class:`arrayff.potentials.EAM`."""
+    """Torch module version of :class:`arrayff.models.EAM`."""
 
     def __init__(
         self,

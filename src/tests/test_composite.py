@@ -6,13 +6,13 @@ import numpy as np
 import pytest
 from ase import Atoms
 
-from arrayff.electrostatics import QEq
-from arrayff.potentials import LennardJones
-from arrayff.potentials.composite import CompositePotential
+from arrayff.models.electrostatics import QEq
+from arrayff.models import LennardJones
+from arrayff.models.composite import CompositePotential
 
 # The periodic water box uses QEq's default (shielded) kernel.
 pytestmark = pytest.mark.filterwarnings(
-    "ignore::arrayff.utils.exceptions.AccuracyWarning"
+    "ignore::arrayff.core.exceptions.AccuracyWarning"
 )
 
 
@@ -77,7 +77,7 @@ def test_backend_mismatch_rejected():
 
 
 def test_calculator_drives_composite():
-    from arrayff.potentials import ArrayFFCalculator
+    from arrayff.models import ArrayFFCalculator
 
     atoms = _water()
     atoms.calc = ArrayFFCalculator(

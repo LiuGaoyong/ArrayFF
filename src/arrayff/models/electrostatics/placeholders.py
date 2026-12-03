@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from arrayff.utils.exceptions import ScopeError
+from arrayff.core.exceptions import ScopeError
 
 __all__ = ["EEM", "PQEq"]
 

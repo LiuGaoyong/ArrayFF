@@ -1,7 +1,7 @@
 """Short ranged potentials and their optional adapters.
 
 The core potential classes are imported eagerly.  ASE calculators and torch
-wrappers are exposed lazily: importing ``arrayff.potentials`` must not import
+wrappers are exposed lazily: importing ``arrayff.models`` must not import
 ``torch`` or ``ase.calculators`` on their behalf.
 """
 
@@ -10,17 +10,19 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-from arrayff.potentials.base import Potential, PotentialBase
-from arrayff.potentials.composite import CompositePotential
-from arrayff.potentials.eam.eam import EAM
-from arrayff.potentials.emt.emt import EMT
-from arrayff.potentials.pairwise.lj import LennardJones
-from arrayff.potentials.pairwise.lj93 import LennardJones93 as LJ93
-from arrayff.potentials.pairwise.morse import Morse
-from arrayff.potentials.placeholders import MEAM, UF3
-from arrayff.potentials.registry import (
+from arrayff.models.base import Potential, PotentialBase
+from arrayff.models.composite import CompositePotential
+from arrayff.models.eam.eam import EAM
+from arrayff.models.emt.emt import EMT
+from arrayff.models.pairwise.lj import LennardJones
+from arrayff.models.pairwise.lj93 import LennardJones93 as LJ93
+from arrayff.models.pairwise.morse import Morse
+from arrayff.models.placeholders import MEAM, UF3
+from arrayff.models.registry import (
     available_potentials,
+    build_potential,
     get_potential,
+    parse_spec,
     register_potential,
 )
 
@@ -48,23 +50,25 @@ __all__ = [
     "Potential",
     "PotentialBase",
     "available_potentials",
+    "build_potential",
     "get_potential",
+    "parse_spec",
     "register_potential",
 ]
 
 _LAZY: dict[str, str] = {
-    "ArrayFFCalculator": "arrayff.potentials.calculator",
-    "LJCalculator": "arrayff.potentials.pairwise.calculator",
-    "MorseCalculator": "arrayff.potentials.pairwise.calculator",
-    "LJ93Calculator": "arrayff.potentials.pairwise.calculator",
-    "EMTCalculator": "arrayff.potentials.emt.calculator",
-    "EAMCalculator": "arrayff.potentials.eam.calculator",
-    "LJTorch": "arrayff.potentials.pairwise._torch",
-    "MorseTorch": "arrayff.potentials.pairwise._torch",
-    "LJ93Torch": "arrayff.potentials.pairwise._torch",
-    "PairwiseTorch": "arrayff.potentials.pairwise._torch",
-    "EMTTorch": "arrayff.potentials.emt._torch",
-    "EAMTorch": "arrayff.potentials.eam._torch",
+    "ArrayFFCalculator": "arrayff.interfaces.ase",
+    "LJCalculator": "arrayff.interfaces.ase",
+    "MorseCalculator": "arrayff.interfaces.ase",
+    "LJ93Calculator": "arrayff.interfaces.ase",
+    "EMTCalculator": "arrayff.interfaces.ase",
+    "EAMCalculator": "arrayff.interfaces.ase",
+    "LJTorch": "arrayff.models.pairwise._torch",
+    "MorseTorch": "arrayff.models.pairwise._torch",
+    "LJ93Torch": "arrayff.models.pairwise._torch",
+    "PairwiseTorch": "arrayff.models.pairwise._torch",
+    "EMTTorch": "arrayff.models.emt._torch",
+    "EAMTorch": "arrayff.models.eam._torch",
 }
 
 

@@ -11,9 +11,9 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from arrayff.utils.backend import backend_name, is_available, resolve_ad_backend
-from arrayff.utils.dispatch import do, get_function, register_function
-from arrayff.utils.exceptions import MissingBackendError
+from arrayff.core.backend import backend_name, is_available, resolve_ad_backend
+from arrayff.core.dispatch import do, get_function, register_function
+from arrayff.core.exceptions import MissingBackendError
 
 __all__ = [
     "grad",

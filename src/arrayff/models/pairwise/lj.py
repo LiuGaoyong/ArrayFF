@@ -6,11 +6,10 @@ from typing import Any
 
 import numpy as np
 
-from arrayff.potentials.pairwise.base import PairwisePotential
-from arrayff.potentials.pairwise.forms import GeneralizedLJ
-from arrayff.potentials.pairwise.lj_kim import KIM_LJ_PARAMETERS
-from arrayff.potentials.pairwise.params import PairParameters
-from arrayff.potentials.registry import register_potential
+from arrayff.models.pairwise.base import PairwisePotential
+from arrayff.models.pairwise.forms import GeneralizedLJ
+from arrayff.models.pairwise.lj_kim import KIM_LJ_PARAMETERS
+from arrayff.models.pairwise.params import PairParameters
 
 __all__ = ["KIM_LJ_PARAMETERS", "LennardJones"]
 
@@ -30,7 +29,6 @@ def _per_element(
     return np.full(len(elements), float(value))
 
 
-@register_potential("lj")
 class LennardJones(PairwisePotential):
     """Lennard-Jones 6-12 potential.
 

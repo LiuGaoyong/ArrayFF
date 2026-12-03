@@ -1,7 +1,7 @@
 """Array backend detection and policy helpers.
 
 Arrayff never branches on the backend inside numerical kernels: the backend
-is inferred from the arrays themselves and :func:`arrayff.utils.dispatch.do`
+is inferred from the arrays themselves and :func:`arrayff.core.dispatch.do`
 dispatches accordingly (through ``autoray`` when it is installed).
 This module only collects the few places where a policy decision is needed
 (e.g. which engine provides autodiff for ``numpy`` arrays).
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from arrayff.utils.optional import is_available
+from arrayff.core.optional import is_available
 
 try:
     import autoray as ar
