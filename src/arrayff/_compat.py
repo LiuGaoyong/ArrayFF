@@ -61,7 +61,7 @@ class _AliasFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
                 DeprecationWarning,
                 stacklevel=2,
             )
-        return importlib.import_module(translate(spec.name))
+        return importlib.import_module(translate(spec.name))  # type: ignore
 
     def exec_module(self, module: ModuleType) -> None:
         """The aliased module is already executed."""
