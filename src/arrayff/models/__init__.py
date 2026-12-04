@@ -17,7 +17,9 @@ from arrayff.models.emt.emt import EMT
 from arrayff.models.pairwise.lj import LennardJones
 from arrayff.models.pairwise.lj93 import LennardJones93 as LJ93
 from arrayff.models.pairwise.morse import Morse
-from arrayff.models.placeholders import MEAM, UF3
+from arrayff.models.meam import MEAM
+from arrayff.models.reaxff import ReaxFF
+from arrayff.models.uf import UF2, UF3
 from arrayff.models.registry import (
     available_potentials,
     build_potential,
@@ -31,7 +33,12 @@ __all__ = [
     "EMT",
     "LJ93",
     "MEAM",
+    "ReaxFF",
+    "ReaxFFTorch",  # type: ignore
+    "UF2",
+    "UF2Torch",  # type: ignore
     "UF3",
+    "UF3Torch",  # type: ignore
     "ArrayFFCalculator",  # type: ignore
     "CompositePotential",  # type: ignore
     "EAMCalculator",  # type: ignore
@@ -68,6 +75,9 @@ _LAZY: dict[str, str] = {
     "LJ93Torch": "arrayff.models.pairwise._torch",
     "PairwiseTorch": "arrayff.models.pairwise._torch",
     "EMTTorch": "arrayff.models.emt._torch",
+    "UF3Torch": "arrayff.models.uf._torch",
+    "ReaxFFTorch": "arrayff.models.reaxff._torch",
+    "UF2Torch": "arrayff.models.uf._torch",
     "EAMTorch": "arrayff.models.eam._torch",
 }
 

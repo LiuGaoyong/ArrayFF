@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses as dc
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 
@@ -23,15 +24,64 @@ PairTable = NeighborEdgeList | NeighborPaddedTable
 
 @dc.dataclass(frozen=True)
 class Neighbors:
-    """Neighbour tables of one system (or one batch of systems)."""
+    """Neighbour tables of one system (or one batch of systems).
+
+    Attributes
+    ----------
+    pairs:
+        Directed pairs within the cutoff (both directions).
+    triplets:
+        Optional :class:`~arrayff.neighbors._manybody.TripletList`.
+    quadruplets:
+        Optional :class:`~arrayff.neighbors._manybody.QuadrupletList`.
+    reciprocal:
+        Optional reciprocal lattice data of an Ewald sum.
+    extras:
+        Optional model specific tables (a dataclass of arrays).
+    """
 
     pairs: PairTable
+    triplets: Any = None
+    quadruplets: Any = None
+    reciprocal: Any = None
+    extras: Any = None
 
     @property
     def layout(self) -> str:
         if isinstance(self.pairs, NeighborPaddedTable):
             return "padded"
         return "edges"
+
+    def within(self, cutoff: float, system: Any) -> Neighbors:
+        """Pairs shorter than ``cutoff`` (the skin shell is dropped).
+
+        Many-body tables are cleared; the caller rebuilds them from the
+        filtered pairs.  Electrostatics keeps its own table and does not
+        use this view.
+        """
+        from arrayff.core.dispatch import to_numpy
+        from arrayff.neighbors.pairs import pair_view
+
+        view = pair_view(system, self.pairs)
+        near = np.asarray(to_numpy(view.r)) < float(cutoff)
+        if isinstance(self.pairs, NeighborEdgeList):
+            pairs = NeighborEdgeList(
+                source=np.asarray(self.pairs.source)[near],
+                target=np.asarray(self.pairs.target)[near],
+                shift_x=np.asarray(self.pairs.shift_x)[near],
+                shift_y=np.asarray(self.pairs.shift_y)[near],
+                shift_z=np.asarray(self.pairs.shift_z)[near],
+            )
+        else:
+            mask = np.asarray(self.pairs.mask, dtype=bool) & near
+            pairs = NeighborPaddedTable(
+                index=np.asarray(self.pairs.index),
+                shift=np.asarray(self.pairs.shift),
+                mask=mask,
+            )
+        return dc.replace(
+            self, pairs=pairs, triplets=None, quadruplets=None
+        )
 
 
 def _numpy_table(table: PairTable) -> PairTable:

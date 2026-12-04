@@ -43,6 +43,7 @@ _FALLBACK_SPECIAL = {
 def register_function(backend: str, name: str, fn: Any) -> None:
     """Register ``fn`` as ``name`` for ``backend`` (also with autoray)."""
     _FUNCTIONS[backend, name] = fn
+    _DO_CACHE.pop((backend, name), None)
     if ar is not None:
         ar.register_function(backend, name, fn)
 
@@ -145,6 +146,11 @@ def _is_plain(value: Any) -> bool:
     return isinstance(value, (np.ndarray, int, float, bool, str, type(None)))
 
 
+#: ``(backend, name) -> implementation``.  Cleared when a function is
+#: registered, so a lookup happens once per operation instead of on every call.
+_DO_CACHE: dict[tuple[str, str], Any] = {}
+
+
 def do(fn: str, *args: Any, like: str | None = None, **kwargs: Any) -> Any:
     """Dispatch ``fn`` to the backend of the given arrays.
 
@@ -164,9 +170,12 @@ def do(fn: str, *args: Any, like: str | None = None, **kwargs: Any) -> Any:
         # Autograd table/index arrays are plain numpy arrays; force the
         # dispatch backend when the first argument is one of those tables.
         like = "autograd"
-    if ar is not None:
-        return ar.do(fn, *args, like=like, **kwargs)
-    return get_function(_dispatch_backend(args, like), fn)(*args, **kwargs)
+    backend = like if isinstance(like, str) else _dispatch_backend(args, like)
+    impl = _DO_CACHE.get((backend, fn))
+    if impl is None:
+        impl = get_function(backend, fn)
+        _DO_CACHE[backend, fn] = impl
+    return impl(*args, **kwargs)
 
 
 def require_same_backend(*arrays: Any) -> str:

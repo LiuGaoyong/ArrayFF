@@ -23,18 +23,26 @@ class EMTTorch(EMT, TorchPotential):
 
     def __init__(
         self,
+        cutoff: float | None = None,
         *,
+        asap_cutoff: bool = False,
         max_neighbors: int | None = None,
+        builder: str = "scipy",
+        skin: float = 0.5,
+        layout: str | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
-        **kwargs: Any,
     ) -> None:
         nn.Module.__init__(self)
         EMT.__init__(
             self,
+            cutoff,
+            asap_cutoff=asap_cutoff,
             backend="torch",
             dtype=dtype,
             max_neighbors=max_neighbors,
-            **kwargs,
+            builder=builder,
+            skin=skin,
+            layout=layout,
         )
         self._init_placement(dtype, device)

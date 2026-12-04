@@ -13,8 +13,14 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
+import dataclasses as dc
+
 from arrayff.core.exceptions import ScopeError
+from arrayff.core.system import System
 from arrayff.models.base import PotentialBase
+from arrayff.neighbors._table import NeighborEdgeList
+from arrayff.neighbors.cache import NeighborCache
+from arrayff.neighbors.container import Neighbors
 
 __all__ = ["CompositePotential"]
 
@@ -96,6 +102,7 @@ class CompositePotential(PotentialBase):
             getattr(component, "name", type(component).__name__)
             for component in self.components
         )
+        self._shared: NeighborCache | None = None
 
     def __len__(self) -> int:
         return len(self.components)
@@ -127,10 +134,26 @@ class CompositePotential(PotentialBase):
         component_props = tuple(
             dict.fromkeys(("energy", *(p for p in props if p != "charges")))
         )
-        results = [
-            component.evaluate(atoms, properties=component_props, method=method)
-            for component in self.components
-        ]
+        results = []
+        shared = [c for c in self.components if _shares_neighbor_table(c)]
+        use_shared = len(shared) >= 2
+        table = self._shared_table(atoms, shared) if use_shared else None
+        for component in self.components:
+            wanted = component_props
+            if "charges" in props and component is self._charge_component:
+                wanted = component_props + ("charges",)
+            if table is not None and component in shared:
+                results.append(
+                    _evaluate_with_table(
+                        component, atoms, table, wanted, method
+                    )
+                )
+            else:
+                results.append(
+                    component.evaluate(
+                        atoms, properties=wanted, method=method
+                    )
+                )
         out: dict[str, Any] = {
             "energy": float(sum(result["energy"] for result in results))
         }
@@ -144,7 +167,8 @@ class CompositePotential(PotentialBase):
         if "charges" in props:
             if self._charge_component is None:
                 raise ScopeError("This composite has no charge model")
-            out["charges"] = self._charge_component.charges(atoms)
+            index = self.components.index(self._charge_component)
+            out["charges"] = results[index]["charges"]
         return out
 
     def charges(self, atoms: Atoms) -> np.ndarray:
@@ -152,6 +176,61 @@ class CompositePotential(PotentialBase):
             raise ScopeError("This composite has no charge model")
         return self._charge_component.charges(atoms)
 
+    def _shared_table(self, atoms: Atoms, components: list) -> Neighbors:
+        cutoff = max(float(component.cutoff) for component in components)
+        skin = max(float(component.skin) for component in components)
+        builder = components[0].builder
+        if self._shared is None or self._shared.skin != skin:
+            self._shared = NeighborCache(skin)
+
+        def build(radius: float) -> Neighbors:
+            pairs = NeighborEdgeList.from_ase(
+                atoms, radius, backend="numpy", builder=builder
+            )
+            return Neighbors(pairs=pairs)
+
+        return self._shared.get(atoms, cutoff, build, (builder,))
+
     def clear_cache(self) -> None:
+        if self._shared is not None:
+            self._shared.clear()
         for component in self.components:
             component.clear_cache()
+
+
+def _shares_neighbor_table(component: PotentialBase) -> bool:
+    """Short-ranged models can share one Verlet list.
+
+    Charge models and ReaxFF keep the neighbour table they build themselves.
+    """
+    if getattr(component, "supports_charges", False):
+        return False
+    name = str(getattr(component, "name", ""))
+    if name in {"reaxff", "qeq", "eem", "pqeq", "electrostatics"}:
+        return False
+    return hasattr(component, "cutoff") and hasattr(component, "skin")
+
+
+def _evaluate_with_table(component, atoms, table, properties, method):
+    """Run ``component`` on the pairs of ``table`` inside its cutoff."""
+    system = System.from_atoms(
+        atoms,
+        component.backend,
+        dtype=component.dtype,
+        device=getattr(component, "device", None),
+    )
+    view = table.within(float(component.cutoff), system)
+    numpy_system = System.from_atoms(atoms)
+    view = component._extend_neighbors(numpy_system, view)
+    if getattr(component, "layout", "edges") == "padded":
+        view = dc.replace(
+            view, pairs=view.pairs.to_padded(len(atoms), max_neighbors=None)
+        )
+    resolved = component._resolve_method(method)
+    params = component.element_parameters(system.elements)
+    result = component._evaluator.compute(
+        system, view, params, tuple(properties), resolved
+    )
+    from arrayff.models.base import _to_numpy_result
+
+    return _to_numpy_result(result, single=True)

@@ -28,7 +28,7 @@ from arrayff.neighbors.pairs import pair_view
 __all__ = ["EAM"]
 
 
-class EAM(Potential):
+class EAM(Potential[dict[str, Any]]):
     """Tabulated EAM potential read from an ``setfl`` file."""
 
     name = "eam"
@@ -145,7 +145,7 @@ class EAM(Potential):
         coefficient = do("where", inside, dE_dr / r_safe, 0.0)
         return energies, view, coefficient
 
-    def per_atom_energy(  # type: ignore[override]
+    def per_atom_energy(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
     ) -> Any:
         energies, _, _ = self._eam_terms(
@@ -153,7 +153,7 @@ class EAM(Potential):
         )
         return energies
 
-    def analytic(  # type: ignore[override]
+    def analytic(
         self,
         system: System,
         nbrs: Neighbors,

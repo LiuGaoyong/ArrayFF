@@ -27,8 +27,8 @@ uv pip install -e ".[torch]"     # PyTorch backend + nn wrappers (with autoray)
 uv pip install -e ".[jax]"       # JAX backend (with autoray)
 uv pip install -e ".[sklearn]"   # scikit-learn neighbour builder
 uv pip install -e ".[builders]"  # sklearn / vesin / matscipy / pymatgen neighbours
-uv pip install -e ".[uf3]"       # autodiff stack for UF3 (model still planned)
-uv pip install -e ".[reaxff]"    # autodiff stack for ReaxFF (model still planned)
+uv pip install -e ".[uf3]"       # NumPy autodiff for UF3
+uv pip install -e ".[reaxff]"    # NumPy autodiff for ReaxFF (autodiff only)
 ```
 
 The hard dependencies are NumPy, SciPy (>= 1.6) and ASE. Without autograd
@@ -136,19 +136,41 @@ supported.
 
 ## Training (optional)
 
-```python
-from arrayff.potentials import LJTorch
+`TorchModel` turns any spec into one `nn.Module`. Components with a
+trainable torch module (`LJTorch`, `QEqTorch`, `UF3Torch`, `ReaxFFTorch`,
+...) are trained; the others (and those listed in `frozen=`) run as plain
+potentials on the torch backend.
 
-model = LJTorch(species=[18])  # epsilon/sigma trainable
-loss = (model(atoms) - target_energy) ** 2
+```python
+from arrayff import TorchModel
+
+model = TorchModel(
+    "lj+qeq",
+    species=[8, 1],
+    qeq={"chi": {8: 8.5, 1: 4.5}, "J": {8: 10.0, 1: 12.0}},
+)
+out = model([atoms_a, atoms_b])  # energy (B,), forces (N, 3)
+loss = ((out["energy"] - e_ref) ** 2).sum() + ((out["forces"] - f_ref) ** 2).sum()
 loss.backward()
 
-model.to(device="cuda", dtype=torch.float32)  # tables and inputs follow
+atoms.calc = model.to_calculator()  # trained parameters back into ASE
 ```
 
-The torch modules (`LJTorch`, `LJ93Torch`, `MorseTorch`, `EMTTorch`,
-`EAMTorch`) follow `module.to(...)`: positions, neighbour tables and cached
-parameters are rebuilt on the module's device and dtype.
+Forces are summed per component: components with closed-form forces add
+them directly (they stay differentiable in the parameters, so force matching
+trains them); components without them (ReaxFF) are differentiated with
+respect to one positions leaf shared by the batch. All modules follow
+`module.to(device, dtype)`.
+
+UF2/UF3 coefficients can also be fitted in closed form:
+
+```python
+from arrayff.models.uf import UF3
+from arrayff.models.uf.fit import ridge_fit, template
+
+start = UF3(template(["Nb"], 0.001, 8.0, 24, r_cut_3b=4.0, n_intervals_3b=8))
+model = ridge_fit(start, structures, energies, forces, stresses, alpha=1e-8)
+```
 
 ## Tests and benchmarks
 
@@ -169,8 +191,8 @@ The benchmark tables compare analytic vs autodiff forces/stress and
 | `arrayff.neighbors` | neighbour lists, Verlet cache |
 | `arrayff.models` | potentials and charge models |
 | `arrayff.engine` | derivative method, compilation, stress |
-| `arrayff.io` | file readers (EAM setfl) |
-| `arrayff.interfaces` | `ArrayFFCalculator` |
+| `arrayff.io` | file formats (EAM setfl, UF3 `.uf3`/JSON, ReaxFF `ffield`) |
+| `arrayff.interfaces` | `ArrayFFCalculator` (ASE), `TorchModel` (PyTorch) |
 | `arrayff.optimize` | ASE optimization, NEB and dimer helpers |
 
 `arrayff.potentials`, `arrayff.electrostatics` and `arrayff.utils` still
@@ -184,9 +206,11 @@ import, and warn that they moved.
 | Lennard-Jones 9-3, Morse, per-atom energies | implemented |
 | EMT (matches `ase.calculators.emt`, including `asap_cutoff`), per-atom energies | implemented |
 | EAM (setfl tables, cubic-spline interpolation as in `ase.calculators.eam`, continuous forces), per-atom energies | implemented |
-| QEq (shielded/Gaussian kernels, Ewald for periodic cells, frozen/relaxed response) | implemented |
-| Additive composites (`"lj+qeq"`, ...) | implemented |
-| MEAM, UF3, EEM, PQEq, ReaxFF | declared placeholders |
+| QEq / EEM (point, Gaussian, shielded or ReaxFF kernel; direct or Ewald solver; frozen/relaxed response) | implemented |
+| UF2 / UF3 (LAMMPS `.uf3` files, matches `pair_style uf3`; ridge fitting) | implemented |
+| ReaxFF (LAMMPS `ffield`, matches `pair_style reaxff` + `fix qeq/reaxff` term by term) | implemented |
+| Additive composites (`"lj+qeq"`, `"reaxff+qeq"`, ...) | implemented |
+| MEAM, PQEq | declared placeholders |
 
 ## Backend and derivative support
 
@@ -201,7 +225,9 @@ Each combination below was checked against the NumPy analytic result.
 | `Morse` | yes | yes | yes | yes | yes | `MorseTorch` |
 | `EMT` | yes | yes | yes | yes | yes | `EMTTorch` |
 | `EAM` | yes | yes | yes | yes | yes | `EAMTorch` |
-| `QEq` (shielded / Gaussian, cluster / periodic) | yes | yes | yes | yes, envelope theorem | yes, frozen or relaxed charges | - |
+| `QEq` / `EEM` (cluster / periodic) | yes | yes | yes | yes, envelope theorem | yes, frozen or relaxed charges | `QEqTorch` / `EEMTorch` |
+| `UF2` / `UF3` | yes | yes | yes | yes | yes | `UF2Torch` / `UF3Torch` |
+| `ReaxFF` | yes | yes | yes | - | yes | `ReaxFFTorch` |
 | `CompositePotential` | yes | yes | yes | sum of components | sum of components | - |
 
 - `method="auto"` (default) uses closed-form derivatives when the model

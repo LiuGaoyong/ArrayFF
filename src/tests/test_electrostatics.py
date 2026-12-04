@@ -1,0 +1,271 @@
+"""Electrostatics building blocks: kernels, solvers, charge models."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from ase import Atoms
+from ase.build import bulk
+
+from arrayff.core.exceptions import ScopeError
+from arrayff.core.switching import quintic_switch, reaxff_taper
+from arrayff.models.electrostatics import (
+    EEM,
+    DirectSolver,
+    EwaldSolver,
+    GaussianKernel,
+    QEq,
+    ReaxFFShieldedKernel,
+)
+from arrayff.models.registry import build_potential
+
+CHI = {8: 8.5, 1: 4.5}
+J = {8: 10.0, 1: 12.0}
+SALT = dict(chi={11: 2.8, 17: 8.3}, J={11: 6.0, 17: 9.4})
+GAMMA = {11: 0.65, 17: 0.80}
+
+
+def _water():
+    return Atoms("OH2", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
+
+
+def _salt():
+    atoms = bulk("NaCl", "rocksalt", a=5.64, cubic=True)
+    atoms.rattle(0.1, seed=3)
+    return atoms
+
+
+def _numeric_derivative(fn, r, step=1e-6):
+    return (fn(r + step)[0] - fn(r - step)[0]) / (2 * step)
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda r: quintic_switch(r, 2.0, 5.0),
+        lambda r: reaxff_taper(r, 5.0),
+    ],
+)
+def test_switch_derivatives(fn):
+    r = np.linspace(0.5, 6.0, 300)
+    np.testing.assert_allclose(
+        fn(r)[1], _numeric_derivative(fn, r), atol=1e-7
+    )
+
+
+def test_reaxff_taper_vanishes_at_cutoff():
+    value, derivative = reaxff_taper(np.array([0.0, 5.0, 6.0]), 5.0)
+    np.testing.assert_allclose(value, [1.0, 0.0, 0.0], atol=1e-14)
+    np.testing.assert_allclose(derivative, 0.0, atol=1e-14)
+
+
+def test_reaxff_kernel_derivative():
+    kernel = ReaxFFShieldedKernel({1: 0.8}, cutoff=8.0)
+    params = kernel.element_parameters(np.array([1]))
+    index = np.zeros(200, dtype=int)
+    r = np.linspace(0.3, 9.0, 200)
+
+    def fn(x):
+        return kernel.full(x, index, index, params)
+
+    np.testing.assert_allclose(fn(r)[1], _numeric_derivative(fn, r), atol=1e-7)
+    # The shielding keeps the kernel finite at short range.
+    assert np.all(np.isfinite(fn(np.array([1e-6]))[0]))
+
+
+def test_eem_equals_qeq_with_doubled_hardness():
+    atoms = _water()
+    eem = EEM(chi=CHI, eta={z: 0.5 * j for z, j in J.items()})
+    qeq = QEq(chi=CHI, J=J)
+    props = ("energy", "forces", "charges")
+    a = eem.evaluate(atoms, properties=props)
+    b = qeq.evaluate(atoms, properties=props)
+    for name in props:
+        np.testing.assert_allclose(a[name], b[name], atol=1e-12)
+
+
+def test_eem_is_registered():
+    built = build_potential("eem", chi=CHI, eta=J)
+    assert isinstance(built, EEM)
+    assert built.charges(_water()).sum() == pytest.approx(0.0, abs=1e-12)
+
+
+def test_reaxff_kernel_periodic_uses_direct_solver():
+    atoms = _salt()
+    calc = EEM(
+        chi=SALT["chi"],
+        eta=SALT["J"],
+        kernel=ReaxFFShieldedKernel(GAMMA, cutoff=10.0),
+    )
+    assert isinstance(calc._solver_for_atoms(atoms), DirectSolver)
+    result = calc.evaluate(
+        atoms, properties=("energy", "forces", "stress", "charges")
+    )
+    assert result["charges"].sum() == pytest.approx(0.0, abs=1e-10)
+    step = 1e-5
+    numeric = np.zeros(3)
+    for axis in range(3):
+        moved = atoms.copy()
+        moved.positions[0, axis] += step
+        plus = calc.energy(moved)
+        moved.positions[0, axis] -= 2 * step
+        minus = calc.energy(moved)
+        numeric[axis] = -(plus - minus) / (2 * step)
+    np.testing.assert_allclose(result["forces"][0], numeric, atol=1e-6)
+    fd = calc.stress(atoms, method="finite-difference")
+    np.testing.assert_allclose(result["stress"], fd, atol=1e-6)
+
+
+def test_reaxff_kernel_analytic_matches_autodiff():
+    pytest.importorskip("autograd")
+    atoms = _salt()
+    calc = EEM(
+        chi=SALT["chi"],
+        eta=SALT["J"],
+        kernel=ReaxFFShieldedKernel(GAMMA, cutoff=8.0),
+        charge_response="relaxed",
+    )
+    props = ("energy", "forces", "stress")
+    analytic = calc.evaluate(atoms, properties=props, method="analytic")
+    autodiff = calc.evaluate(atoms, properties=props, method="autodiff")
+    for name in props:
+        np.testing.assert_allclose(analytic[name], autodiff[name], atol=1e-8)
+
+
+def test_direct_solver_rejects_untapered_periodic_kernel():
+    calc = QEq(**SALT, kernel="gaussian")
+    calc.solver = "direct"
+    with pytest.raises(ScopeError, match="Ewald"):
+        calc.energy(_salt())
+
+
+def test_ewald_rejects_clusters():
+    calc = QEq(chi=CHI, J=J, kernel=GaussianKernel(1.0))
+    calc.solver = EwaldSolver()
+    with pytest.raises(ScopeError, match="periodic"):
+        calc.energy(_water())
+
+
+def test_hardness_matrix_is_symmetric():
+    matrix = QEq(**SALT, kernel="gaussian").hardness_matrix(_salt())
+    np.testing.assert_allclose(matrix, matrix.T, atol=1e-12)
+
+
+def test_composite_charges_match_charge_model():
+    atoms = _water()
+    qeq = QEq(chi=CHI, J=J)
+    composite = build_potential(
+        "lj+qeq",
+        lj={"sigma": 3.0, "epsilon": 0.01, "cutoff": 6.0},
+        qeq={"chi": CHI, "J": J},
+    )
+    np.testing.assert_allclose(
+        composite.evaluate(atoms, properties=("charges",))["charges"],
+        qeq.charges(atoms),
+        atol=1e-12,
+    )
+
+
+def test_charges_do_not_need_autodiff_method():
+    atoms = _water()
+    result = QEq(chi=CHI, J=J, method="autodiff").evaluate(
+        atoms, properties=("charges",)
+    )
+    assert result["charges"].shape == (3,)
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+@pytest.mark.parametrize("backend", ["torch", "jax"])
+def test_qeq_jit_matches_eager(backend):
+    import warnings
+
+    module = pytest.importorskip(backend)
+    if backend == "jax":
+        from arrayff.core import enable_x64
+
+        enable_x64()
+    else:
+        warnings.filterwarnings("ignore", category=module.jit.TracerWarning)
+        warnings.filterwarnings(
+            "ignore", message=r"`torch.jit.trace` is deprecated"
+        )
+    atoms = _salt()
+    props = ("energy", "forces", "stress", "charges")
+    eager = QEq(**SALT, kernel="gaussian", backend=backend)
+    jitted = QEq(**SALT, kernel="gaussian", backend=backend, jit=True)
+    a = eager.evaluate(atoms, properties=props)
+    b = jitted.evaluate(atoms, properties=props)
+    assert b["energy"] == pytest.approx(a["energy"], rel=1e-12)
+    for name in ("forces", "stress", "charges"):
+        np.testing.assert_allclose(b[name], a[name], atol=1e-10)
+    cache = jitted._evaluator._cache
+    assert len(cache) >= 1 and not cache.failed()
+
+
+def test_cg_matches_dense_and_warm_starts():
+    atoms = _water()
+    dense = QEq(chi=CHI, J=J, solver_method="dense").charges(atoms)
+    iterative = QEq(chi=CHI, J=J, solver_method="cg")
+    first = iterative.charges(atoms)
+    assert iterative._cg_warm is not None
+    moved = atoms.copy()
+    moved.positions[1, 0] += 0.02
+    second = iterative.charges(moved)
+    reference = QEq(chi=CHI, J=J).charges(moved)
+    np.testing.assert_allclose(first, dense, atol=1e-8)
+    np.testing.assert_allclose(second, reference, atol=1e-8)
+
+
+def test_eem_chemical_potentials_are_equal():
+    atoms = _water()
+    chi = {8: 8.5, 1: 4.5}
+    eem = EEM(chi=chi, eta={8: 5.0, 1: 6.0}, kernel="point")
+    charges = eem.charges(atoms)
+    hardness = eem.hardness_matrix(atoms)
+    electronegativity = np.array([chi[z] for z in atoms.numbers])
+    potential = electronegativity + hardness @ charges
+    assert charges.sum() == pytest.approx(0.0, abs=1e-10)
+    np.testing.assert_allclose(potential, potential[0], atol=1e-8)
+
+
+def test_eem_three_atom_matches_hand_solve():
+    """Explicit bordered system for three hydrogens and a point kernel."""
+    from arrayff.models.electrostatics.qeq import KE
+
+    atoms = Atoms(
+        "H3", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    )
+    chi = 2.0
+    eta = 3.0
+    charges = EEM(chi=chi, eta=eta, kernel="point").charges(atoms)
+    hardness = 2.0 * eta
+    distance = np.sqrt(2.0)
+    matrix = np.full((3, 3), KE)
+    np.fill_diagonal(matrix, hardness)
+    matrix[2, 1] = matrix[1, 2] = KE / distance
+    bordered = np.zeros((4, 4))
+    bordered[:3, :3] = matrix
+    bordered[:3, 3] = 1.0
+    bordered[3, :3] = 1.0
+    expected = np.linalg.solve(bordered, [-chi, -chi, -chi, 0.0])[:3]
+    np.testing.assert_allclose(charges, expected, atol=1e-9)
+
+
+def test_eem_periodic_gaussian_ewald():
+    chi = {11: 2.8, 17: 8.3}
+    eta = {11: 3.0, 17: 4.7}
+    atoms = _salt()
+    eem = EEM(chi=chi, eta=eta, kernel="gaussian", solver="ewald")
+    charges = eem.charges(atoms)
+    assert charges.sum() == pytest.approx(0.0, abs=1e-8)
+    potential = np.array([chi[z] for z in atoms.numbers])
+    potential = potential + eem.hardness_matrix(atoms) @ charges
+    np.testing.assert_allclose(potential, potential[0], atol=1e-6)
+    iterative = EEM(
+        chi=chi,
+        eta=eta,
+        kernel="gaussian",
+        solver="ewald",
+        solver_method="cg",
+    )
+    np.testing.assert_allclose(iterative.charges(atoms), charges, atol=1e-6)

@@ -1,0 +1,208 @@
+"""Ewald summation for fully periodic cells.
+
+Only the splitting parameter, the real-space cutoff and the *integer*
+reciprocal lattice indices are chosen here (in numpy, from the current cell).
+The real-space pairs come from a neighbour list; kernels rebuild the actual
+vectors from the (possibly traced) cell, so position and strain derivatives
+stay exact.
+"""
+
+from __future__ import annotations
+
+import dataclasses as dc
+from math import log, pi, sqrt
+from typing import Any
+
+import numpy as np
+from ase import Atoms
+
+from arrayff.core.dispatch import do
+from arrayff.core.exceptions import ScopeError
+from arrayff.core.system import System
+from arrayff.models.electrostatics.solvers.base import (
+    CoulombSolver,
+    ReciprocalLattice,
+)
+
+__all__ = ["EwaldSetup", "EwaldSolver", "ewald_setup", "reciprocal_indices"]
+
+_SQRT_PI = sqrt(pi)
+
+
+@dc.dataclass(frozen=True)
+class EwaldSetup:
+    """Splitting parameter, cutoffs and reciprocal indices of an Ewald sum.
+
+    Attributes
+    ----------
+    alpha:
+        Ewald splitting parameter in 1/Angstrom.
+    cutoff:
+        Real-space cutoff in Angstrom (the neighbour-list radius).
+    kcut:
+        Reciprocal-space cutoff in 1/Angstrom.
+    kvectors:
+        ``(K, 3)`` integer reciprocal lattice indices, origin excluded.
+    """
+
+    alpha: float
+    cutoff: float
+    kcut: float
+    kvectors: np.ndarray
+
+
+def reciprocal_indices(cell: np.ndarray, kcut: float) -> np.ndarray:
+    """Integer ``m`` with ``0 < |2 pi m @ inv(cell).T| <= kcut``."""
+    cell = np.asarray(cell, dtype=float)
+    extent = np.ceil(kcut * np.linalg.norm(cell, axis=1) / (2.0 * pi))
+    axes = [np.arange(-int(n), int(n) + 1) for n in extent]
+    grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+    k = 2.0 * pi * grid @ np.linalg.inv(cell).T
+    norm = np.linalg.norm(k, axis=1)
+    return grid[(norm > 0.0) & (norm <= kcut)]
+
+
+def ewald_setup(
+    cell: np.ndarray,
+    *,
+    accuracy: float = 1e-6,
+    real_cutoff: float = 10.0,
+    extra_cutoff: float = 0.0,
+) -> EwaldSetup:
+    """Choose ``alpha`` and the k-space indices for a target accuracy.
+
+    ``erfc(alpha * r_c)`` and ``exp(-k_c^2 / 4 alpha^2)`` are both about
+    ``accuracy``.  ``extra_cutoff`` widens the real-space radius for
+    additional short-range terms (e.g. the shielding correction).
+    """
+    if not 0.0 < accuracy < 1.0:
+        raise ValueError("accuracy must be in (0, 1)")
+    if real_cutoff <= 0.0:
+        raise ValueError("real_cutoff must be positive")
+    s = sqrt(-log(accuracy))
+    alpha = s / real_cutoff
+    kcut = 2.0 * alpha * s
+    return EwaldSetup(
+        alpha=alpha,
+        cutoff=max(real_cutoff, extra_cutoff),
+        kcut=kcut,
+        kvectors=reciprocal_indices(cell, kcut),
+    )
+
+
+class EwaldSolver(CoulombSolver):
+    """Ewald sum of the ``1/r`` tail plus the kernel remainder.
+
+    Parameters
+    ----------
+    accuracy:
+        Target relative accuracy of the real and reciprocal sums.
+    real_cutoff:
+        Real-space cutoff of the ``erfc`` term in Angstrom.
+    """
+
+    name = "ewald"
+
+    def __init__(self, accuracy: float = 1e-6, real_cutoff: float = 10.0):
+        if not 0.0 < accuracy < 1.0:
+            raise ValueError("accuracy must be in (0, 1)")
+        if real_cutoff <= 0.0:
+            raise ValueError("real_cutoff must be positive")
+        self.accuracy = float(accuracy)
+        self.real_cutoff = float(real_cutoff)
+
+    def _setup(self, atoms: Atoms, kernel: Any) -> EwaldSetup:
+        pbc = np.asarray(atoms.pbc, dtype=bool)
+        if not pbc.all():
+            raise ScopeError("an Ewald sum needs a fully periodic cell")
+        if atoms.cell.rank != 3:
+            raise ValueError("a periodic system needs a full 3D cell")
+        return ewald_setup(
+            np.asarray(atoms.cell.array, dtype=float),
+            accuracy=self.accuracy,
+            real_cutoff=self.real_cutoff,
+            extra_cutoff=kernel.remainder_cutoff(self.accuracy),
+        )
+
+    def pair_cutoff(self, atoms: Atoms, kernel: Any) -> float | None:
+        return self._setup(atoms, kernel).cutoff
+
+    def prepare(self, atoms: Atoms, kernel: Any) -> ReciprocalLattice:
+        setup = self._setup(atoms, kernel)
+        return ReciprocalLattice(
+            kvectors=setup.kvectors.astype(float), alpha=setup.alpha
+        )
+
+    # -- kernels ---------------------------------------------------------------
+    def pair_terms(self, r, si, sj, kernel, params, nbrs):
+        alpha = nbrs.reciprocal.alpha
+        erfc = do("scipy.special.erfc", alpha * r)
+        phi = erfc / r
+        dphi = -2.0 * alpha / _SQRT_PI * do(
+            "exp", -((alpha * r) ** 2)
+        ) / r - erfc / (r * r)
+        rest, d_rest = kernel.remainder(r, si, sj, params)
+        return phi + rest, dphi + d_rest
+
+    @staticmethod
+    def _reciprocal(
+        cell: Any, kvectors: Any, alpha: float
+    ) -> tuple[Any, Any, Any]:
+        """Return ``k (K, 3)``, ``|k|^2`` and the Ewald weight ``A(k)``."""
+        reciprocal = 2.0 * pi * do("transpose", do("linalg.inv", cell))
+        k = do("matmul", kvectors, reciprocal)
+        k2 = do("sum", k * k, axis=-1)
+        weight = 4.0 * pi * do("exp", -k2 / (4.0 * alpha * alpha)) / k2
+        return k, k2, weight
+
+    def _structure(self, system: System, nbrs: Any):
+        if system.n_graphs != 1:
+            raise ScopeError("Ewald sums are evaluated one structure at a time")
+        cell = system.cell[0]
+        alpha = nbrs.reciprocal.alpha
+        k, k2, weight = self._reciprocal(cell, nbrs.reciprocal.kvectors, alpha)
+        phase = do("matmul", system.positions, do("transpose", k))
+        volume = do("abs", do("linalg.det", cell))
+        return alpha, k, k2, weight, do("cos", phase), do("sin", phase), volume
+
+    def lattice_matrix(self, system: System, nbrs: Any) -> Any:
+        alpha, _, _, weight, cos, sin, volume = self._structure(system, nbrs)
+        reciprocal = do("matmul", cos * weight, do("transpose", cos)) + do(
+            "matmul", sin * weight, do("transpose", sin)
+        )
+        matrix = reciprocal / volume
+        # Neutralising background (a constant once sum(q) is fixed).
+        matrix = matrix - pi / (volume * alpha * alpha)
+        n = system.n_atoms
+        self_term = do("ones", (n,), like=system.positions) * (
+            2.0 * alpha / _SQRT_PI
+        )
+        return matrix - do("diag", self_term)
+
+    def lattice_derivatives(
+        self,
+        q: Any,
+        system: System,
+        nbrs: Any,
+        *,
+        want_forces: bool,
+        want_stress: bool,
+    ) -> tuple[Any, Any]:
+        alpha, k, k2, weight, cos, sin, volume = self._structure(system, nbrs)
+        cos_q = do("matmul", q, cos)
+        sin_q = do("matmul", q, sin)
+        forces = None
+        if want_forces:
+            term = q[:, None] * (sin * cos_q[None, :] - cos * sin_q[None, :])
+            forces = do("matmul", term * weight[None, :], k) / volume
+        virial = None
+        if want_stress:
+            e_k = 0.5 * weight * (cos_q**2 + sin_q**2) / volume
+            eye = do("eye", 3, like=system.positions)
+            factor = 2.0 * e_k * (1.0 / k2 + 1.0 / (4.0 * alpha**2))
+            virial = do("einsum", "k,ki,kj->ij", factor, k, k)
+            virial = virial - do("sum", e_k) * eye
+            total = do("sum", q)
+            background = -0.5 * pi * total**2 / (volume * alpha**2)
+            virial = virial - background * eye
+        return forces, virial

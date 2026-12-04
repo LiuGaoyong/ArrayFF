@@ -78,7 +78,7 @@ def _cutoff(
     return rc, rc_list, acut
 
 
-class EMT(Potential):
+class EMT(Potential[dict[str, Any]]):
     """Effective medium theory for Al, Cu, Ag, Au, Ni, Pd, Pt (plus H/C/N/O)."""
 
     name = "emt"
@@ -248,7 +248,7 @@ class EMT(Potential):
         coefficient = do("where", inside, derivative / r, 0.0)
         return energies, view, coefficient
 
-    def per_atom_energy(  # type: ignore[override]
+    def per_atom_energy(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
     ) -> Any:
         energies, _, _ = self._emt_terms(
@@ -256,7 +256,7 @@ class EMT(Potential):
         )
         return energies
 
-    def analytic(  # type: ignore[override]
+    def analytic(
         self,
         system: System,
         nbrs: Neighbors,

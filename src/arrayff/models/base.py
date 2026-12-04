@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Sequence
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeVar
 
 import numpy as np
 from ase import Atoms
@@ -34,7 +34,10 @@ from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
 from arrayff.neighbors.cache import NeighborCache
 from arrayff.neighbors.container import Neighbors, concatenate_tables
 
-__all__ = ["Capabilities", "Potential", "PotentialBase"]
+__all__ = ["Capabilities", "ParamsT", "Potential", "PotentialBase"]
+
+#: Kernel parameter bundle (tables, splines, charge coefficients).
+ParamsT = TypeVar("ParamsT")
 
 _METHODS = ("auto", "analytic", "autodiff", "finite-difference")
 
@@ -45,7 +48,7 @@ class PotentialBase(abc.ABC):
     backend: str
     dtype: Any
     supports_charges: bool = False
-    capabilities: ClassVar[Capabilities] = Capabilities()
+    capabilities: Capabilities = Capabilities()
 
     def __init__(
         self,
@@ -167,7 +170,7 @@ class PotentialBase(abc.ABC):
         return NotImplemented
 
 
-class Potential(PotentialBase):
+class Potential[ParamsT](PotentialBase):
     """Energy/force evaluator bound to one array backend.
 
     Parameters
@@ -204,7 +207,7 @@ class Potential(PotentialBase):
 
     name: str = "potential"
     default_layout: ClassVar[str] = "padded"
-    capabilities: ClassVar[Capabilities] = Capabilities(
+    capabilities: Capabilities = Capabilities(
         analytic_forces=True, analytic_stress=True, per_atom_energy=True
     )
 
@@ -249,11 +252,13 @@ class Potential(PotentialBase):
 
     @abc.abstractmethod
     def per_atom_energy(
-        self, system: System, nbrs: Neighbors, params: Any
+        self, system: System, nbrs: Neighbors, params: ParamsT
     ) -> Any:
         """Return the ``(N,)`` per-atom energies."""
 
-    def total_energy(self, system: System, nbrs: Neighbors, params: Any) -> Any:
+    def total_energy(
+        self, system: System, nbrs: Neighbors, params: ParamsT
+    ) -> Any:
         """Return the ``(B,)`` energy of every structure."""
         return graph_sum(self.per_atom_energy(system, nbrs, params), system)
 
@@ -261,7 +266,7 @@ class Potential(PotentialBase):
         self,
         system: System,
         nbrs: Neighbors,
-        params: Any,
+        params: ParamsT,
         want: tuple[str, ...],
     ) -> dict[str, Any]:
         """Analytic ``energy``/``forces``/``stress``/``energies``."""
@@ -298,13 +303,23 @@ class Potential(PotentialBase):
             str(self.device),
         )
 
+    def _extend_neighbors(self, system: System, nbrs: Neighbors) -> Neighbors:
+        """Add many-body tables to ``nbrs`` (hook; identity by default).
+
+        ``system`` is a numpy :class:`System` of the same structure(s);
+        ``nbrs.pairs`` lives on the potential's backend.
+        """
+        return nbrs
+
     def _table(self, atoms: Atoms) -> Neighbors:
         """Return the neighbour tables, cached according to ``skin``."""
+
+        def build(cutoff: float) -> Neighbors:
+            nbrs = Neighbors(pairs=self._build_table(atoms, cutoff))
+            return self._extend_neighbors(System.from_atoms(atoms), nbrs)
+
         return self._neighbors.get(
-            atoms,
-            self._cutoff_for(atoms),
-            lambda cutoff: Neighbors(pairs=self._build_table(atoms, cutoff)),
-            self._table_options(),
+            atoms, self._cutoff_for(atoms), build, self._table_options()
         )
 
     def clear_cache(self) -> None:
@@ -338,11 +353,10 @@ class Potential(PotentialBase):
             system.atom_offsets().tolist(),
             n_atoms=[len(atoms) for atoms in atoms_list],
         )
-        return (
-            system,
-            Neighbors(pairs=pairs),
-            self.element_parameters(system.elements),
+        nbrs = self._extend_neighbors(
+            System.collate(atoms_list), Neighbors(pairs=pairs)
         )
+        return system, nbrs, self.element_parameters(system.elements)
 
     @staticmethod
     def _check_properties(
@@ -383,6 +397,7 @@ class Potential(PotentialBase):
             )
         if resolved == "finite-difference":
             return self._evaluate_finite_difference(atoms, props)
+        self._evaluator.split(props, resolved)
         system, nbrs, params = self._context(atoms)
         result = self._evaluator.compute(system, nbrs, params, props, resolved)
         return _to_numpy_result(result, single=True)
@@ -404,6 +419,7 @@ class Potential(PotentialBase):
         resolved = self.method if method is None else method
         if resolved == "finite-difference":
             raise ScopeError("finite differences are not batched")
+        self._evaluator.split(props, resolved)
         system, nbrs, params = self._batch_context(atoms_list)
         result = self._evaluator.compute(system, nbrs, params, props, resolved)
         return _to_numpy_result(result, single=False)

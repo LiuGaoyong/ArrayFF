@@ -51,6 +51,28 @@ def test_energy_and_forces_add():
     )
 
 
+def test_shared_neighbor_table_matches_separate_evaluations():
+    from ase.build import bulk
+
+    from arrayff.models import EMT
+
+    atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.05, seed=1)
+    short = LennardJones(cutoff=5.0, sigma=2.4, epsilon=0.1)
+    long = LennardJones(cutoff=8.0, sigma=2.4, epsilon=0.05)
+    composite = short + long + EMT()
+    energy, forces = composite.energy_and_forces(atoms)
+    ref_e = short.energy(atoms) + long.energy(atoms) + EMT().energy(atoms)
+    ref_f = (
+        short.energy_and_forces(atoms)[1]
+        + long.energy_and_forces(atoms)[1]
+        + EMT().energy_and_forces(atoms)[1]
+    )
+    assert energy == pytest.approx(ref_e, rel=1e-12)
+    np.testing.assert_allclose(forces, ref_f, atol=1e-8)
+    assert composite._shared is not None
+
+
 def test_composite_flatten_and_sum():
     lj = _lj()
     qeq = QEq(chi=4.5, J=12.0)

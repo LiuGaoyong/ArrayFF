@@ -33,7 +33,7 @@ from arrayff.core.tree import flatten, signature
 __all__ = ["Capabilities", "Evaluator", "PROPERTIES"]
 
 #: Properties an :class:`Evaluator` can compute.
-PROPERTIES = ("energy", "forces", "stress", "energies")
+PROPERTIES = ("energy", "forces", "stress", "energies", "charges")
 
 #: Derivative methods; ``"auto"`` prefers analytic derivatives when present.
 METHODS = ("auto", "analytic", "autodiff")
@@ -49,6 +49,8 @@ class Capabilities:
     produces_charges: bool = False
     consumes_charges: bool = False
     static_shapes: bool = True
+    #: Whether several structures can be evaluated in one kernel call.
+    batched: bool = True
 
     def analytic_properties(self) -> set[str]:
         props = {"energy"}
@@ -102,7 +104,11 @@ class Evaluator:
     def split(
         self, properties: tuple[str, ...], method: str
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        """Return ``(analytic, autodiff)`` property tuples for ``method``."""
+        """Return ``(analytic, autodiff)`` property tuples for ``method``.
+
+        Charges are not a derivative: a charge model always returns them
+        from its analytic kernel, whatever the method.
+        """
         unknown = set(properties) - set(PROPERTIES)
         if unknown:
             raise ScopeError(f"Unsupported properties: {sorted(unknown)}")
@@ -112,6 +118,20 @@ class Evaluator:
                 f"{type(self.model).__name__} does not provide per-atom "
                 "energies"
             )
+        charges: tuple[str, ...] = ()
+        if "charges" in properties:
+            if not caps.produces_charges:
+                raise ScopeError(
+                    f"{type(self.model).__name__} does not provide charges"
+                )
+            charges = ("charges",)
+        properties = tuple(p for p in properties if p != "charges")
+        analytic, autodiff = self._split_derivatives(properties, method, caps)
+        return analytic + charges, autodiff
+
+    def _split_derivatives(
+        self, properties: tuple[str, ...], method: str, caps: Capabilities
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         available = caps.analytic_properties()
         if method == "analytic":
             missing = [p for p in properties if p not in available]

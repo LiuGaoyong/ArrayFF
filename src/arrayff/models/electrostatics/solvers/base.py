@@ -1,0 +1,115 @@
+"""Interface shared by the Coulomb solvers.
+
+A solver turns a :class:`~arrayff.models.electrostatics.kernels.CoulombKernel`
+into the ``(N, N)`` Coulomb matrix ``J`` (without the on-site hardness), so
+that the electrostatic energy of charges ``q`` is ``1/2 q^T J q`` and the
+electrostatic potential is ``J q``.  Everything is expressed in units of the
+Coulomb constant; the model multiplies by ``ke``.
+
+The real-space part runs over the directed pair list of the
+:class:`~arrayff.neighbors.container.Neighbors` bundle; lattice sums (Ewald)
+add their reciprocal, self and background terms through the hooks
+:meth:`CoulombSolver.lattice_matrix` and
+:meth:`CoulombSolver.lattice_derivatives`.
+"""
+
+from __future__ import annotations
+
+import abc
+import dataclasses as dc
+from typing import Any, ClassVar
+
+from ase import Atoms
+
+from arrayff.core.dispatch import do, segment_sum
+from arrayff.core.system import System
+from arrayff.core.tree import static_field
+from arrayff.neighbors.pairs import PairView, pair_view
+
+__all__ = ["CoulombSolver", "ReciprocalLattice"]
+
+
+@dc.dataclass(frozen=True)
+class ReciprocalLattice:
+    """Reciprocal lattice data of an Ewald sum (one structure).
+
+    ``kvectors`` holds the integer indices ``m`` (as floats); the actual
+    vectors ``2 pi m @ inv(cell).T`` are rebuilt from the (possibly strained
+    or traced) cell inside the kernel.
+    """
+
+    kvectors: Any
+    alpha: float = static_field()
+
+
+class CoulombSolver(abc.ABC):
+    """Evaluates the lattice sum of a Coulomb kernel."""
+
+    name: ClassVar[str] = "solver"
+
+    # -- setup (numpy, geometry dependent) -------------------------------------
+    @abc.abstractmethod
+    def pair_cutoff(self, atoms: Atoms, kernel: Any) -> float | None:
+        """Real-space pair radius; ``None`` means every pair (clusters)."""
+
+    def prepare(self, atoms: Atoms, kernel: Any) -> ReciprocalLattice | None:
+        """Reciprocal lattice data for ``atoms`` (``None`` if unused)."""
+        return None
+
+    # -- kernels ---------------------------------------------------------------
+    @abc.abstractmethod
+    def pair_terms(
+        self, r: Any, si: Any, sj: Any, kernel: Any, params: Any, nbrs: Any
+    ) -> tuple[Any, Any]:
+        """Real-space pair interaction and its radial derivative."""
+
+    def lattice_matrix(self, system: System, nbrs: Any) -> Any | None:
+        """Reciprocal/self/background contribution to ``J`` (or ``None``)."""
+        return None
+
+    def lattice_derivatives(
+        self,
+        q: Any,
+        system: System,
+        nbrs: Any,
+        *,
+        want_forces: bool,
+        want_stress: bool,
+    ) -> tuple[Any, Any]:
+        """``(forces, virial)`` of the lattice terms at fixed charges."""
+        return None, None
+
+    def real_space(
+        self, system: System, nbrs: Any, kernel: Any, params: Any
+    ) -> tuple[PairView, Any, Any]:
+        """Return the pair view and the per pair ``(phi, dphi/dr)``."""
+        view = pair_view(system, nbrs.pairs)
+        si = view.gather_i(system.species)
+        sj = view.gather_j(system.species)
+        phi, dphi = self.pair_terms(view.r, si, sj, kernel, params, nbrs)
+        return view, phi, dphi
+
+    def assemble(
+        self, view: PairView, phi: Any, system: System, nbrs: Any
+    ) -> Any:
+        """Dense ``J`` from the real-space pair terms ``phi``."""
+        n = system.n_atoms
+        flat = view.centre * n + view.neighbour
+        matrix = do("reshape", segment_sum(phi, flat, n * n), (n, n))
+        lattice = self.lattice_matrix(system, nbrs)
+        if lattice is not None:
+            matrix = matrix + lattice
+        return matrix
+
+    def matrix(
+        self, system: System, nbrs: Any, kernel: Any, params: Any
+    ) -> Any:
+        """Dense Coulomb matrix ``J`` in units of the Coulomb constant."""
+        view, phi, _ = self.real_space(system, nbrs, kernel, params)
+        return self.assemble(view, phi, system, nbrs)
+
+    def potential(
+        self, q: Any, system: System, nbrs: Any, kernel: Any, params: Any
+    ) -> Any:
+        """Electrostatic potential ``J q`` (units of the Coulomb constant)."""
+        return do("matmul", self.matrix(system, nbrs, kernel, params), q)

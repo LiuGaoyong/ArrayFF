@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from arrayff.models._torch import TorchPotential, sync_placement
+from arrayff.models._torch import TorchPotential
 from arrayff.models.pairwise.lj import (
     KIM_LJ_PARAMETERS,
     SIGMA_TO_R0,
@@ -26,12 +26,12 @@ __all__ = [
 ]
 
 
-class PairwiseTorch(nn.Module):
-    """Trainable pairwise potential.
+class PairwiseTorch(TorchPotential):
+    """Thin trainable base for a pairwise potential.
 
-    Composes a :class:`PairwisePotential` (built on the torch backend) with
-    log-space ``nn.Parameter`` per element parameters, so any form works
-    without duplicating the energy expression.
+    Subclasses inherit this mixin *before* the potential class so
+    :meth:`element_parameters` is the trainable one.  Parameters live in
+    ``raw`` (log space), one vector per form parameter.
     """
 
     potential_cls: type
@@ -47,14 +47,17 @@ class PairwiseTorch(nn.Module):
         device: Any = None,
     ) -> None:
         nn.Module.__init__(self)
-        self.elements = sorted(int(z) for z in species)
-        self.potential = self.potential_cls(
-            **self.potential_kwargs,
+        init: Any = self.potential_cls.__init__
+        init(
+            self,
             cutoff=cutoff,
             backend="torch",
             dtype=dtype,
+            device=device,
+            **self.potential_kwargs,
         )
-        names = self.potential.form.param_names
+        self.elements = sorted(int(z) for z in species)
+        names = self.form.param_names
         missing = [
             (z, name)
             for z in self.elements
@@ -76,68 +79,75 @@ class PairwiseTorch(nn.Module):
                 for name in names
             }
         )
-        self.register_buffer(
-            "_placement", torch.zeros(0, dtype=dtype), persistent=False
-        )
-        if device is not None:
-            self.to(device)
-
-    def _apply(self, fn, *args, **kwargs):
-        module = super()._apply(fn, *args, **kwargs)
-        sync_placement(self.potential, self._placement)  # type: ignore
-        return module
+        self._init_placement(dtype, device)
 
     def parameters_for_pairs(self) -> PairParameters:
         return PairParameters(
             elements=np.asarray(self.elements, dtype=np.int64),
             values={name: torch.exp(value) for name, value in self.raw.items()},
-            mixing=self.potential.mixing,
+            mixing=self.mixing,
             cutoff=None,
         )
 
-    def energy_tensor(
-        self, atoms: Any, positions: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        system, nbrs, _ = self.potential._context(atoms)
-        if positions is not None:
-            system = system.replace(positions=positions)
-        return self.potential.total_energy(
-            system, nbrs, self.parameters_for_pairs()
-        ).sum()
+    def element_parameters(self, elements: np.ndarray) -> PairParameters:
+        return self._params(elements)
 
-    def forces_tensor(
-        self, atoms: Any, *, method: str = "autodiff"
-    ) -> torch.Tensor:
-        system, nbrs, _ = self.potential._context(atoms)
-        params = self.parameters_for_pairs()
-        if method == "analytic":
-            return self.potential.analytic(system, nbrs, params, ("forces",))[
-                "forces"
-            ]
-        positions = system.positions.detach().clone().requires_grad_(True)
-        energy = self.potential.total_energy(
-            system.replace(positions=positions), nbrs, params
-        ).sum()
-        (gradient,) = torch.autograd.grad(
-            energy, positions, create_graph=self.training
+    def _check(self, elements: np.ndarray) -> None:
+        found = [int(z) for z in elements]
+        if not set(found) <= set(self.elements):
+            raise ValueError(
+                f"{type(self).__name__} was built for elements "
+                f"{self.elements}, got {found}"
+            )
+
+    def _params(self, elements: np.ndarray) -> PairParameters:
+        self._check(elements)
+        index = [self.elements.index(int(z)) for z in elements]
+        full = self.parameters_for_pairs()
+        return PairParameters(
+            elements=np.asarray(elements, dtype=np.int64),
+            values={k: v[index] for k, v in full.values.items()},
+            mixing=full.mixing,
+            cutoff=None,
         )
-        return -gradient
+
+    def as_potential(self, **kwargs: Any) -> Any:
+        """The trained model as a plain potential (NumPy by default).
+
+        ``kwargs`` (``backend``, ``dtype``, ...) go to the potential class.
+        """
+        values = {
+            name: {
+                z: float(v)
+                for z, v in zip(self.elements, torch.exp(raw).tolist())
+            }
+            for name, raw in self.raw.items()
+        }
+        options = dict(self.potential_kwargs)
+        options.update(values)
+        options.update(kwargs)
+        return self.potential_cls(
+            **options,
+            cutoff=self.cutoff,
+            shift=self.shift,
+            smooth=self.smooth,
+        )
 
     def forward(self, atoms: Any) -> torch.Tensor:
         return self.energy_tensor(atoms)
 
 
-class MorseTorch(PairwiseTorch):
+class MorseTorch(PairwiseTorch, Morse):
     """Trainable Morse potential."""
 
-    potential_cls = Morse  # type: ignore[override]
+    potential_cls = Morse
     potential_kwargs = {"r0": 1.0, "depth": 1.0, "a": 1.0}
 
 
-class LJ93Torch(PairwiseTorch):
+class LJ93Torch(PairwiseTorch, LennardJones93):
     """Trainable Lennard-Jones 9-3 potential."""
 
-    potential_cls = LennardJones93  # type: ignore[override]
+    potential_cls = LennardJones93
     potential_kwargs = {"r0": 1.0, "depth": 1.0}
 
 
@@ -180,18 +190,19 @@ class LJTorch(LennardJones, TorchPotential):
 
     def element_parameters(self, elements: np.ndarray) -> PairParameters:
         found = [int(z) for z in elements]
-        if found != self.elements:
+        if not set(found) <= set(self.elements):
             raise ValueError(
                 f"LJTorch was built for elements {self.elements}, got {found}"
             )
+        index = [self.elements.index(z) for z in found]
         return PairParameters(
             elements=np.asarray(elements, dtype=np.int64),
             values={
-                "r0": SIGMA_TO_R0 * torch.exp(self.raw_sigma),
-                "depth": torch.exp(self.raw_epsilon),
+                "r0": SIGMA_TO_R0 * torch.exp(self.raw_sigma)[index],
+                "depth": torch.exp(self.raw_epsilon)[index],
             },
             mixing=self.mixing,
-            cutoff=self.cutoff_table,
+            cutoff=self.cutoff_table[index],
         )
 
     def forward(self, atoms: Any) -> torch.Tensor:

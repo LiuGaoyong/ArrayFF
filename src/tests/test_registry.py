@@ -60,7 +60,8 @@ def test_shared_options_follow_signatures():
     built = build_potential("lj+qeq", lj=LJ, qeq=QEQ, skin=0.3)
     lj, qeq = built.components
     assert lj.skin == 0.3
-    assert not hasattr(qeq, "skin")
+    # QEq's constructor has no ``skin``: the shared option is not routed.
+    assert qeq.skin == 0.0
 
 
 def test_flat_options_are_ambiguous_for_composites():

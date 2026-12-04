@@ -17,6 +17,16 @@ jobs:
       - uses: astral-sh/setup-uv@v7
       - run: uvx ruff check src
 
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv run --python 3.12 pyright
+        shell: bash
+
   test:
     runs-on: ubuntu-latest
     strategy:

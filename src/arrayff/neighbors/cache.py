@@ -34,6 +34,8 @@ class NeighborCache[T]:
         self._key: tuple | None = None
         self._positions: np.ndarray | None = None
         self._value: T | None = None
+        # Physical motion already spent when a wrap moved the reference.
+        self._drift = 0.0
 
     @staticmethod
     def geometry_key(atoms: Atoms) -> str:
@@ -58,21 +60,100 @@ class NeighborCache[T]:
             and self._key == key
             and self._positions is not None
         ):
-            displacement = float(
-                np.linalg.norm(positions - self._positions, axis=1).max(
-                    initial=0.0
-                )
+            cell = np.asarray(atoms.cell.array, dtype=np.float64)
+            periodic = np.asarray(atoms.pbc, dtype=bool)
+            displacement, wrap = _displacement_and_wrap(
+                self._positions, positions, cell, periodic
             )
             tolerance = self.skin / 2.0 if self.skin > 0.0 else 0.0
-            if displacement <= tolerance:
+            if self._drift + displacement <= tolerance and _absorb_wrap(
+                self._value, wrap
+            ):
+                if np.any(wrap):
+                    # Shifts now match ``positions``.  Keep the budget of
+                    # real motion so the next steps still rebuild on time.
+                    self._positions = positions.copy()
+                    self._drift += displacement
                 return self._value
         value = build(float(cutoff) + self.skin)
         self._key = key
         self._positions = positions.copy()
         self._value = value
+        self._drift = 0.0
         return value
 
     def clear(self) -> None:
         self._key = None
         self._positions = None
         self._value = None
+        self._drift = 0.0
+
+
+def _displacement_and_wrap(
+    previous: np.ndarray,
+    current: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+) -> tuple[float, np.ndarray]:
+    """Largest minimum-image move, and the integer cell wrap of each atom.
+
+    Wrapping into the cell is not a real displacement.  The returned wrap
+    ``n`` satisfies ``current ≈ previous + mic + n @ cell``, so a cached
+    neighbour table can keep its pairs and only update image offsets.
+    """
+    delta = current - previous
+    wrap = np.zeros(delta.shape, dtype=np.int64)
+    if len(delta) == 0:
+        return 0.0, wrap
+    mic = delta
+    if bool(pbc.any()) and float(np.abs(cell).sum()) > 0.0:
+        from ase.geometry import find_mic
+
+        mic, _ = find_mic(delta, cell, pbc)
+        lattice = delta - mic
+        if float(np.abs(lattice).max()) > 1e-8:
+            solved = np.rint(lattice @ np.linalg.pinv(cell))
+            if np.allclose(solved @ cell, lattice, atol=1e-6):
+                wrap = solved.astype(np.int64)
+    return float(np.linalg.norm(mic, axis=1).max()), wrap
+
+
+def _absorb_wrap(value: Any, wrap: np.ndarray) -> bool:
+    """Rewrite image offsets so ``value`` matches the wrapped coordinates.
+
+    Returns ``False`` when the offsets are not plain numpy arrays; the caller
+    then rebuilds the table.
+    """
+    if not np.any(wrap):
+        return True
+    pairs = getattr(value, "pairs", value)
+    from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
+
+    if isinstance(pairs, NeighborEdgeList):
+        if pairs.shift_x.dtype.kind not in "iu":
+            return False
+        if not all(
+            isinstance(array, np.ndarray)
+            for array in (pairs.source, pairs.shift_x)
+        ):
+            return False
+        source = np.asarray(pairs.source)
+        target = np.asarray(pairs.target)
+        delta = wrap[source] - wrap[target]
+        np.add(pairs.shift_x, delta[:, 0], out=pairs.shift_x, casting="unsafe")
+        np.add(pairs.shift_y, delta[:, 1], out=pairs.shift_y, casting="unsafe")
+        np.add(pairs.shift_z, delta[:, 2], out=pairs.shift_z, casting="unsafe")
+        cached: Any = pairs.__dict__
+        cached.pop("shift", None)
+        return True
+    if isinstance(pairs, NeighborPaddedTable):
+        if not isinstance(pairs.shift, np.ndarray):
+            return False
+        index = np.asarray(pairs.index)
+        mask = np.asarray(pairs.mask, dtype=bool)
+        safe = np.where(mask, index, 0)
+        delta = wrap[:, None, :] - wrap[safe]
+        delta = np.where(mask[..., None], delta, 0)
+        np.add(pairs.shift, delta, out=pairs.shift, casting="unsafe")
+        return True
+    return False
