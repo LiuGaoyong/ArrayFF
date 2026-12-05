@@ -18,6 +18,7 @@ from arrayff.mc import (
 )
 from arrayff.models.base import PotentialBase
 
+DATA = Path(__file__).parent / "data" 
 
 class Harmonic(PotentialBase):
     """Single-particle harmonic trap ``E = 0.5 k Σ |r - c|²``."""
@@ -32,7 +33,7 @@ class Harmonic(PotentialBase):
         r = atoms.positions - centers
         out = {"energy": float(0.5 * self.k * (r**2).sum())}
         if "forces" in properties:
-            out["forces"] = -self.k * r
+            out["forces"] = -self.k * r # type: ignore
         return out
 
 
@@ -196,9 +197,9 @@ def test_observer_and_trajectory(tmp_path):
     mc.attach(lambda: seen.append(mc.atoms.get_potential_energy()), interval=10)
     result = mc.run(30)
     assert len(seen) >= 2
-    frames = read(tmp_path / "mc.traj", index=":")
+    frames: list[Atoms] = read(tmp_path / "mc.traj", index=":") # type: ignore
     assert len(frames) == 31  # initial configuration plus one frame per move
-    last = frames[-1].get_potential_energy()
+    last: float = frames[-1].get_potential_energy() # type: ignore
     assert last == pytest.approx(result.current_energy)
 
 
@@ -267,7 +268,7 @@ def test_tfmc_matches_lammps_eam(tmp_path):
     lammps = shutil.which("lmp_serial")
     if lammps is None:
         pytest.skip("lmp_serial is not installed")
-    potential = "/opt/homebrew/share/lammps/potentials/Cu_zhou.eam.alloy"
+    potential = (DATA / "eam" / "Cu_zhou.eam.alloy").as_posix()
     crystal = bulk("Cu", "fcc", a=3.615, cubic=True)
     # This setfl file stores Cu as Z=1; the table itself is the Zhou Cu EAM.
     crystal.numbers[:] = 1
@@ -343,7 +344,7 @@ def test_local_energy_matches_full_delta():
     from arrayff.models.uf.uf3 import UF3
 
     uf3 = Path(__file__).parent / "data" / "uf3" / "Nb.uf3"
-    eam = "/opt/homebrew/share/lammps/potentials/CuNi.eam.alloy"
+    eam = (DATA / "eam" / "CuNi.eam.alloy").as_posix()
     copper = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
     copper.rattle(0.05, seed=1)
     niobium = bulk("Nb", "bcc", a=3.3, cubic=True).repeat((2, 2, 2))
@@ -356,11 +357,10 @@ def test_local_energy_matches_full_delta():
         (EAM(eam), alloy),
         (UF3(uf3), niobium),
     ]
-    library = "/opt/homebrew/share/lammps/potentials/library.meam"
+    library = (DATA / "meam" / "library.meam").as_posix()
     if Path(library).exists():
         from arrayff.models.meam import MEAM
-
-        meam = "/opt/homebrew/share/lammps/potentials/Cu.meam"
+        meam = (DATA / "meam" / "Cu.meam").as_posix()
         large = bulk("Cu", "fcc", a=3.62, cubic=True).repeat((3, 3, 3))
         large.rattle(0.05, seed=4)
         cases.append((MEAM(library, meam, ("Cu",)), large))

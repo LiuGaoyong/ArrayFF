@@ -16,7 +16,7 @@ torch = pytest.importorskip("torch")
 TESTS = pathlib.Path(__file__).parent
 FFIELD = TESTS / "data" / "reaxff" / "ffield.reax.cho"
 NBMO = TESTS / "data" / "uf3" / "NbMo_test.uf3"
-MEAM_DIR = pathlib.Path("/opt/homebrew/share/lammps/potentials")
+MEAM_DIR = TESTS / 'data' / 'meam'
 
 
 def _nudge(module) -> None:

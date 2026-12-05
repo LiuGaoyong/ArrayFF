@@ -14,10 +14,10 @@ from ase.io import write
 
 from arrayff.models.meam.meam import MEAM
 
-LIBRARY = "/opt/homebrew/share/lammps/potentials/library.meam"
-CU = "/opt/homebrew/share/lammps/potentials/Cu.meam"
-NI = "/opt/homebrew/share/lammps/potentials/Ni.meam"
-
+DATA = Path(__file__).parent / "data" / "meam"
+LIBRARY = DATA / "library.meam"
+CU = DATA / "Cu.meam"
+NI = DATA / "Ni.meam"
 
 def _lammps(atoms, library: str, meam: str, element: str):
     """Return LAMMPS ``(energy, forces, per-atom energies)``."""
