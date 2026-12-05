@@ -6,7 +6,8 @@ from typing import Any
 
 from arrayff.core.dispatch import do
 from arrayff.core.system import System
-from arrayff.models.reaxff.bond_order import BondState
+from arrayff.models.reaxff.bond_order import Adjoint, BondState
+from arrayff.models.reaxff.terms.angles import cos_gradient
 from arrayff.neighbors.pairs import PairView
 
 __all__ = ["hydrogen_bonds"]
@@ -23,6 +24,7 @@ def hydrogen_bonds(
     params: dict[str, Any],
     *,
     hbond_cut: float,
+    adjoint: Adjoint | None = None,
 ) -> Any:
     """``p_hb1 (1 - exp(-p_hb2 BO)) exp(-p_hb3 (...)) sin^4(theta / 2)``."""
     table = params["hbond"]
@@ -43,11 +45,27 @@ def hydrogen_bonds(
         return table[name][donor, hydrogen, acceptor]
 
     r0 = parameter("r0_hb")
-    energy = (
-        parameter("p_hb1")
-        * (1.0 - do("exp", -parameter("p_hb2") * bo))
-        * do("exp", -parameter("p_hb3") * (r0 / r_jk + r_jk / r0 - 2.0))
-        * sin4
+    p_hb1, p_hb2, p_hb3 = parameter("p_hb1"), parameter("p_hb2"), parameter(
+        "p_hb3"
     )
+    exp_bo = do("exp", -p_hb2 * bo)
+    exp_r = do("exp", -p_hb3 * (r0 / r_jk + r_jk / r0 - 2.0))
+    energy = p_hb1 * (1.0 - exp_bo) * exp_r * sin4
     active = do("logical_and", bo >= HB_THRESHOLD, r_jk <= hbond_cut)
+    if adjoint is not None:
+
+        def masked(value: Any) -> Any:
+            return do("where", active, value, 0.0)
+
+        g_bo = masked(p_hb1 * p_hb2 * exp_bo * exp_r * sin4)
+        adjoint.add("bo", adjoint.to_bonds(g_bo, bond))
+        g_r = masked(energy * (-p_hb3) * (1.0 / r0 - r0 / (r_jk * r_jk)))
+        adjoint.add("edge_r", adjoint.to_edges(g_r, edge))
+        _, d_first, d_second = cos_gradient(d_ji, d_jk, limit=1.0)
+        g_cos = masked(
+            p_hb1 * (1.0 - exp_bo) * exp_r * (-0.5) * (1.0 - cos)
+        )
+        g_cos = g_cos[:, None]
+        adjoint.add("bond_vec", adjoint.to_bonds(g_cos * d_first, bond))
+        adjoint.add("edge_vec", adjoint.to_edges(g_cos * d_second, edge))
     return do("sum", do("where", active, energy, 0.0))

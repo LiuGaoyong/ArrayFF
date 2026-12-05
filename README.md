@@ -28,12 +28,12 @@ uv pip install -e ".[jax]"       # JAX backend (with autoray)
 uv pip install -e ".[sklearn]"   # scikit-learn neighbour builder
 uv pip install -e ".[builders]"  # sklearn / vesin / matscipy / pymatgen neighbours
 uv pip install -e ".[uf3]"       # NumPy autodiff for UF3
-uv pip install -e ".[reaxff]"    # NumPy autodiff for ReaxFF
+uv pip install -e ".[reaxff]"    # NumPy autodiff for ReaxFF (optional)
 ```
 
 The hard dependencies are NumPy, SciPy (>= 1.6) and ASE. Without autograd
-every NumPy feature works except `method="autodiff"` (and ReaxFF, which
-only has autodiff forces). Torch/JAX arrays and `jit=True`
+every NumPy feature works except `method="autodiff"`. Torch/JAX arrays and
+`jit=True`
 on those backends need autoray (pulled in by the `torch`/`jax` extras). A
 missing optional dependency raises `MissingBackendError` with the install
 command.
@@ -150,6 +150,11 @@ Charge models and ReaxFF keep their own tables.
   torsion, conjugation, hydrogen-bond, van der Waals and Coulomb terms.
   Charges from the built-in QEq/EEM solve (`charges="qeq"` / `"eem"`) or
   from an external charge model (`charges="none"`, e.g. `"reaxff+qeq"`).
+  Forces and stress are closed form (every term's derivative by the bond
+  orders, `Delta` and the geometry, carried back through the bond order
+  corrections as in LAMMPS), at fixed charges; they agree with
+  `method="autodiff"` to 1e-12 and with LAMMPS to 1e-9. On ethanol energy+
+  forces take 1.8 ms on NumPy (2.0x the energy alone; autodiff 7 ms).
 
 All of them provide per-atom energies except ReaxFF.
 
@@ -192,8 +197,12 @@ of charge `-Z` bound to each core by `1/2 K_s |r_s - r_c|^2`. Charges and
 shell displacements are minimised together (charge solve, then a damped
 per-atom Newton step on the shells with a line search); forces use the
 envelope theorem at that minimum, and periodic cells go through the same
-Ewald solver as the core-shell energy. A uniform external `field` is
-supported for clusters.
+Ewald solver as the core-shell energy. The stress is the closed-form virial
+at the relaxed charges and shells (real-space and reciprocal Ewald parts,
+own core-shell pair, spring). A uniform external `field` is supported for
+clusters. The 2N-site pair table keeps a Verlet skin (`site_skin`, default
+0.5 A), so one relaxation builds it once; pairs beyond the cutoff are
+dropped, so the energy does not depend on the skin.
 
 ```python
 pqeq = PQEq(chi={1: 4.5, 8: 8.5}, J={1: 12.0, 8: 10.0},
@@ -215,8 +224,8 @@ step); the energy is then rebuilt on the backend
 with the charges and shells held fixed, so `method="autodiff"` forces and
 stress are exact (envelope theorem) and agree with the analytic ones to
 1e-9 on clusters and periodic cells. The relaxation dominates the cost: on
-the 4-atom periodic test cell energy+forces take about 22 ms on NumPy and
-PyTorch, 26 ms (analytic) and 42 ms (autodiff) on JAX.
+a 16-atom periodic cell the relaxation takes about 50 ms and energy, forces
+and stress together 56 ms on NumPy.
 
 ## Monte Carlo
 
@@ -287,7 +296,7 @@ atoms.calc = model.to_calculator()  # trained parameters back into ASE
 
 Forces are summed per component: components with closed-form forces add
 them directly (they stay differentiable in the parameters, so force matching
-trains them); components without them (ReaxFF) are differentiated with
+trains them); components without them are differentiated with
 respect to one positions leaf shared by the batch, together with one strain
 leaf per structure when stress is requested, in a single backward pass.
 All modules follow `module.to(device, dtype)`.
@@ -445,7 +454,7 @@ checked against the NumPy result.
 | `QEq` / `EEM` (cluster / periodic) | yes | yes | yes | yes, envelope theorem | yes, frozen or relaxed charges | `QEqTorch` / `EEMTorch` |
 | `PQEq` | yes | yes | yes | yes, envelope theorem | yes, fixed relaxed charges and shells | `PQEqTorch` |
 | `UF2` / `UF3` | yes | yes | yes | yes | yes | `UF2Torch` / `UF3Torch` |
-| `ReaxFF` | yes | yes | yes | - (see [TODO.md](TODO.md)) | yes | `ReaxFFTorch` |
+| `ReaxFF` | yes | yes | yes | yes, fixed charges | yes | `ReaxFFTorch` |
 | `CompositePotential` | yes | yes | yes | sum of components | sum of components | - |
 
 - `method="auto"` (default) uses closed-form derivatives when the model
@@ -456,8 +465,8 @@ checked against the NumPy result.
 - `method="autodiff"` uses autograd for NumPy (optional extra
   `arrayff[autograd]`), `torch.func` for PyTorch and `jax.grad` for JAX.
   Stress is the derivative with respect to a homogeneous strain; when
-  forces and stress are both requested (and `jit` is off) one reverse pass
-  over positions and strain gives both.
+  forces and stress are both requested one reverse pass over positions and
+  strain gives both (also under `jit`).
 - `method="finite-difference"` is a diagnostic: forces stay analytic and only
   the stress is obtained by central differences.
 - `float32` and accelerators (`dtype=`, `device=`) are supported on PyTorch;
@@ -469,8 +478,8 @@ gives the same numbers:
 | Backend | Analytic | Autodiff energy+forces | Autodiff stress |
 |---|---|---|---|
 | NumPy | eager (`jit` is ignored silently) | eager | eager |
-| PyTorch | compiled (`torch.jit.trace`) | compiled energy kernel, then `torch.autograd` | eager |
-| JAX | compiled (`jax.jit`) | compiled `value_and_grad` | eager |
+| PyTorch | compiled (`torch.jit.trace`) | compiled energy kernel, then `torch.autograd` | compiled with forces (one pass), eager alone |
+| JAX | compiled (`jax.jit`) | compiled `value_and_grad` | compiled with forces (one pass), eager alone |
 
 For QEq, `jit` applies to the analytic path only.
 

@@ -191,6 +191,43 @@ def test_emt_config_file_training_and_eval(tmp_path, capsys):
     _, err = capsys.readouterr()
     assert status == 2
     assert "no trainable parameters" in err
+    assert "trainable components: ['emt']" in err
+
+
+def test_export_with_two_trainable_components_fails_before_training(
+    tmp_path, capsys
+):
+    from arrayff.models.pairwise.lj import LennardJones
+
+    data = _dataset(
+        tmp_path / "train.xyz",
+        LennardJones(sigma={29: 2.2}, epsilon={29: 0.5}, cutoff=6.0),
+    )
+    out = tmp_path / "run"
+    config = tmp_path / "config.toml"
+    config.write_text(
+        "\n".join(
+            [
+                "[model]",
+                "spec = 'lj+morse'",
+                "[model.morse]",
+                "initial = {29 = {r0 = 2.5, depth = 0.3, a = 1.4}}",
+                "cutoff = 6.0",
+                "[data]",
+                f"train = '{data}'",
+                "[train]",
+                "epochs = 3",
+                "[output]",
+                f"dir = '{out}'",
+                "export = 'params.json'",
+            ]
+        )
+    )
+    status = main(["train", str(config)])
+    _, err = capsys.readouterr()
+    assert status == 2
+    assert "exactly one trainable component" in err
+    assert not (out / "log.csv").exists()
 
 
 def test_morse_config_file_lbfgs_eval_and_export(tmp_path, capsys):

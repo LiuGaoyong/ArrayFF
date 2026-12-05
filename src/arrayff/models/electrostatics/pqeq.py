@@ -215,7 +215,7 @@ class PQEq(Potential[dict[str, Any]]):
         max_iter: int = 100,
         ewald_accuracy: float = 1e-8,
         ewald_cutoff: float = 8.0,
-        site_skin: float = 0.0,
+        site_skin: float = 0.5,
         backend: str = "numpy",
         dtype: Any = None,
         device: Any = None,
@@ -255,16 +255,31 @@ class PQEq(Potential[dict[str, Any]]):
         self._warm: np.ndarray | None = None
         self.shell_displacements = np.zeros((0, 3))
         self.site_skin = float(site_skin)
-        # Cache of the 2N core/shell pair table, keyed on the ghost
-        # geometry.  ``skin=0`` only reuses a bitwise-identical geometry,
-        # which already happens within one relax() iteration (the shell
-        # step and the line search's accepted trial share a displacement);
-        # a positive ``site_skin`` reuses across nearby displacements too,
-        # at the cost of a few harmless extra real-space pairs within the
-        # skin shell.
+        # Cache of the 2N core/shell pair table (Verlet skin).  The table is
+        # built to cutoff + site_skin and reused while no site moved more
+        # than site_skin / 2, so a whole relax() usually builds it once;
+        # _build_ghost drops the pairs beyond the cutoff, so the energy does
+        # not depend on when the table was built.  ``site_skin=0`` reuses a
+        # bitwise-identical geometry only.
         self._site_neighbors = NeighborCache(self.site_skin)
 
+    def _invalidate(self) -> None:
+        """Forget the per-element tables (call after changing parameters)."""
+        self._element_cache = {}
+        self._ghost_memo = None
+
     def _element_data(self, numbers: np.ndarray) -> dict[str, np.ndarray]:
+        numbers = np.asarray(numbers)
+        cache = getattr(self, "_element_cache", None)
+        if cache is None:
+            cache = self._element_cache = {}
+        key = numbers.tobytes()
+        cached = cache.get(key)
+        if cached is None:
+            cached = cache[key] = self._element_tables(numbers)
+        return cached
+
+    def _element_tables(self, numbers: np.ndarray) -> dict[str, np.ndarray]:
         unique = np.unique(numbers)
 
         def values(override, column: int, name: str) -> np.ndarray:
@@ -311,8 +326,25 @@ class PQEq(Potential[dict[str, Any]]):
 
         The minimum-image pair of an atom's own core and shell is removed;
         :meth:`_intra` adds its coupling back.  Periodic images of the own
-        shell keep the full kernel.
+        shell keep the full kernel.  The last result is reused for a
+        bitwise-identical geometry: one ``relax()`` trial asks for it from
+        both the charge solve and the shell gradient.
         """
+        key = (
+            np.asarray(atoms.numbers).tobytes(),
+            np.asarray(atoms.positions, dtype=float).tobytes(),
+            np.asarray(atoms.cell.array, dtype=float).tobytes(),
+            np.asarray(atoms.pbc).tobytes(),
+            np.asarray(displacement, dtype=float).tobytes(),
+        )
+        memo = getattr(self, "_ghost_memo", None)
+        if memo is not None and memo[0] == key:
+            return memo[1]
+        result = self._build_ghost(atoms, displacement)
+        self._ghost_memo = (key, result)
+        return result
+
+    def _build_ghost(self, atoms: Atoms, displacement: np.ndarray):
         n = len(atoms)
         positions, numbers = self._sites(atoms, displacement)
         ghost = Atoms(
@@ -363,9 +395,18 @@ class PQEq(Potential[dict[str, Any]]):
             axis=1,
         )
         partner = np.concatenate([np.arange(n) + n, np.arange(n)])
-        own = (partner[source] == target) & np.all(shift == 0, axis=1)
-        if np.any(own):
-            keep = ~own
+        drop = (partner[source] == target) & np.all(shift == 0, axis=1)
+        if cutoff is not None and self.site_skin > 0.0:
+            # The cached table reaches cutoff + skin; pairs beyond the cutoff
+            # would make the energy depend on when the table was built.
+            vectors = (
+                positions[target]
+                - positions[source]
+                + shift @ np.asarray(atoms.cell.array, dtype=float)
+            )
+            drop |= np.einsum("ij,ij->i", vectors, vectors) > cutoff**2
+        if np.any(drop):
+            keep = ~drop
             pairs = NeighborEdgeList(
                 source=source[keep],
                 target=target[keep],
@@ -676,11 +717,50 @@ class PQEq(Potential[dict[str, Any]]):
     def _stress(
         self, atoms: Atoms, charges: np.ndarray, displacement: np.ndarray
     ) -> np.ndarray:
+        """Closed-form stress at the relaxed charges and shells.
+
+        ``q`` is stationary under a strain-independent constraint and the
+        shell gradient vanishes, so ``dE/d strain`` is the virial at fixed
+        ``q`` and ``u`` (the displacement strains with the cell): the site
+        pair virial, the reciprocal-space virial, the own core-shell pair
+        and the spring.
+        """
         if not np.asarray(atoms.pbc).all():
             return np.zeros((1, 3, 3))
-        # Finite-difference strain at the relaxed shells.  The shell force is
-        # zero, so holding the displacement (not the Cartesian shell position)
-        # fixed is the envelope derivative.
+        system, nbrs, kernel, params, solver = self._ghost(atoms, displacement)
+        sites = self._site_charges(atoms, charges)
+        view, _phi, dphi = solver.real_space(system, nbrs, kernel, params)
+        product = view.gather_i(sites) * view.gather_j(sites)
+        coefficient = self.ke * product * dphi / view.r
+        virial = np.asarray(to_numpy(view.virial(coefficient, system)))[0]
+        _, lattice = solver.lattice_derivatives(
+            sites, system, nbrs, want_forces=False, want_stress=True
+        )
+        if lattice is not None:
+            virial = virial + self.ke * np.asarray(to_numpy(lattice))
+        n = len(atoms)
+        _value, first, _ = self._intra(atoms, displacement, nbrs)
+        distance = np.linalg.norm(displacement, axis=1)
+        safe = np.where(distance > 1e-12, distance, 1.0)
+        pair = self.ke * sites[:n] * sites[n:] * first / safe
+        own = np.where(distance > 1e-12, pair, 0.0)
+        data = self._element_data(np.asarray(atoms.numbers))
+        spring = data["spring"][data["species"]]
+        weight = own + spring
+        virial = virial + np.einsum(
+            "n,ni,nj->ij", weight, displacement, displacement
+        )
+        virial = 0.5 * (virial + virial.T)
+        return (virial / float(atoms.get_volume())).reshape(1, 3, 3)
+
+    def _strain_difference(
+        self, atoms: Atoms, charges: np.ndarray, displacement: np.ndarray
+    ) -> np.ndarray:
+        """Central-difference strain derivative (reference for the tests)."""
+        if not np.asarray(atoms.pbc).all():
+            return np.zeros((1, 3, 3))
+        # Holding the displacement (not the Cartesian shell position) fixed
+        # is the envelope derivative, the shell force being zero.
         cell = np.asarray(atoms.cell.array, dtype=float)
         volume = float(atoms.get_volume())
         step = 1e-5
@@ -689,7 +769,8 @@ class PQEq(Potential[dict[str, Any]]):
             scaled = atoms.copy()
             deform = np.eye(3)
             deform[i, j] += amount
-            scaled.set_cell(deform @ cell, scale_atoms=True)
+            # Rows of ``cell`` are lattice vectors: r -> deform r.
+            scaled.set_cell(cell @ deform.T, scale_atoms=True)
             # Displacements are Cartesian and scale with the cell.
             moved = displacement @ deform.T
             return self._energy_from(
@@ -710,6 +791,8 @@ class PQEq(Potential[dict[str, Any]]):
         """Drop the base model's cache and the 2N-site pair-table cache."""
         super().clear_cache()
         self._site_neighbors.clear()
+        self._ghost_memo = None
+        self._invalidate()
 
     # -- backend pipeline ------------------------------------------------------
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:

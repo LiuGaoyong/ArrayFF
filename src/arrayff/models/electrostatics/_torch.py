@@ -209,7 +209,7 @@ class PQEqTorch(PQEq, TorchPotential):
         max_iter: int = 100,
         ewald_accuracy: float = 1e-8,
         ewald_cutoff: float = 8.0,
-        site_skin: float = 0.0,
+        site_skin: float = 0.5,
         implicit: bool = True,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
@@ -255,6 +255,7 @@ class PQEqTorch(PQEq, TorchPotential):
 
     def _install(self, chi, raw_j, raw_spring) -> None:
         """Copy the current parameters into the numpy PQEq tables."""
+        self._invalidate()
         chi_np = chi.detach().cpu().numpy()
         jay = torch.exp(raw_j.detach()).cpu().numpy()
         stiffness = torch.exp(raw_spring.detach()).cpu().numpy()

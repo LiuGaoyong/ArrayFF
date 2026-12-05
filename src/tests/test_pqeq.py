@@ -357,7 +357,7 @@ def test_site_neighbor_table_reused_at_fixed_geometry(monkeypatch):
     from arrayff.neighbors._table import NeighborEdgeList
 
     atoms = _rattled_cell()
-    model = PQEq(**_OH, solver_method="dense")
+    model = PQEq(**_OH, solver_method="dense", site_skin=0.0)
 
     calls = {"n": 0}
     original = NeighborEdgeList.from_ase.__func__
@@ -376,6 +376,59 @@ def test_site_neighbor_table_reused_at_fixed_geometry(monkeypatch):
     other = np.full((len(atoms), 3), 0.02)
     model._ghost(atoms, other)
     assert calls["n"] == 2
+
+
+def test_site_skin_reuses_the_table_without_changing_the_energy(monkeypatch):
+    """A positive ``site_skin`` builds the table once per relax.
+
+    Pairs between the cutoff and cutoff + skin are dropped, so energy,
+    forces and stress agree with ``site_skin=0`` to rounding.
+    """
+    from arrayff.neighbors._table import NeighborEdgeList
+
+    atoms = _rattled_cell().repeat((2, 1, 1))
+    props = ("energy", "forces", "stress", "charges")
+    exact = PQEq(**_OH, site_skin=0.0).evaluate(atoms, properties=props)
+
+    calls = {"n": 0}
+    original = NeighborEdgeList.from_ase.__func__
+
+    def counted(cls, ghost, *args, **kwargs):
+        if len(ghost) == 2 * len(atoms):  # the 2N-site table only
+            calls["n"] += 1
+        return original(cls, ghost, *args, **kwargs)
+
+    monkeypatch.setattr(NeighborEdgeList, "from_ase", classmethod(counted))
+    model = PQEq(**_OH, site_skin=0.5)
+    skinned = model.evaluate(atoms, properties=props)
+    assert calls["n"] == 1
+    assert skinned["energy"] == pytest.approx(exact["energy"], abs=1e-10)
+    for name in props[1:]:
+        np.testing.assert_allclose(
+            skinned[name], exact[name], atol=1e-9, err_msg=name
+        )
+    # A second structure close by reuses the table and still agrees.
+    moved = atoms.copy()
+    moved.rattle(0.01, seed=5)
+    again = model.evaluate(moved, properties=props)
+    assert calls["n"] == 1
+    fresh = PQEq(**_OH, site_skin=0.0).evaluate(moved, properties=props)
+    assert again["energy"] == pytest.approx(fresh["energy"], abs=1e-10)
+    np.testing.assert_allclose(again["stress"], fresh["stress"], atol=1e-9)
+
+
+def test_closed_form_stress_matches_strain_differences():
+    """Sheared cell: the virial against central strain differences."""
+    atoms = _rattled_cell()
+    deform = np.eye(3) + 0.03 * np.random.default_rng(0).normal(size=(3, 3))
+    atoms.set_cell(atoms.cell.array @ deform, scale_atoms=True)
+    model = PQEq(**_OH)
+    charges, displacement = model.relax(atoms)
+    np.testing.assert_allclose(
+        model._stress(atoms, charges, displacement),
+        model._strain_difference(atoms, charges, displacement),
+        atol=1e-8,
+    )
 
 
 def _structures():

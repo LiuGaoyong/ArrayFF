@@ -12,6 +12,7 @@ from typing import Any
 from arrayff.core.dispatch import do
 from arrayff.core.switching import reaxff_taper
 from arrayff.core.system import System
+from arrayff.models.reaxff.bond_order import Adjoint
 from arrayff.models.reaxff.params import GP
 from arrayff.neighbors.pairs import PairView
 
@@ -21,11 +22,18 @@ C_ELE = 332.06371
 EV_TO_KCAL = 23.02
 
 
-def _taper(view: PairView, swa: float, swb: float) -> tuple[Any, Any]:
+def _taper(
+    view: PairView, swa: float, swb: float
+) -> tuple[Any, Any, Any]:
+    """``(r, Tap, dTap/dr)`` with both zero outside ``(0, swb)``."""
     inside = do("logical_and", view.r < swb, view.r > 0.0)
     r = do("where", inside, view.r, swb)
-    value, _ = reaxff_taper(r, swb, swa)
-    return r, do("where", inside, value, 0.0)
+    value, slope = reaxff_taper(r, swb, swa)
+    return (
+        r,
+        do("where", inside, value, 0.0),
+        do("where", inside, slope, 0.0),
+    )
 
 
 def van_der_waals(
@@ -36,12 +44,13 @@ def van_der_waals(
     swa: float,
     swb: float,
     vdw_type: int,
+    adjoint: Adjoint | None = None,
 ) -> Any:
     """Morse-type van der Waals (optionally shielded) plus inner wall."""
     pair, gp = params["pair"], params["gp"]
     si = view.gather_i(system.species)
     sj = view.gather_j(system.species)
-    r, taper = _taper(view, swa, swb)
+    r, taper, dtaper = _taper(view, swa, swb)
     alpha = pair["alpha"][si, sj]
     r_vdw = pair["r_vdW"][si, sj]
     if vdw_type in (1, 3):
@@ -49,18 +58,26 @@ def van_der_waals(
         gamma_w = pair["gamma_w"][si, sj]
         safe_gamma = do("where", gamma_w > 0.0, gamma_w, 1.0)
         fn13 = (r**p_vdw1 + (1.0 / safe_gamma) ** p_vdw1) ** (1.0 / p_vdw1)
+        dfn13 = fn13 ** (1.0 - p_vdw1) * r ** (p_vdw1 - 1.0)
     else:
         fn13 = r
-    energy = pair["D"][si, sj] * (
-        do("exp", alpha * (1.0 - fn13 / r_vdw))
-        - 2.0 * do("exp", 0.5 * alpha * (1.0 - fn13 / r_vdw))
-    )
+        dfn13 = 1.0
+    exp1 = do("exp", alpha * (1.0 - fn13 / r_vdw))
+    exp2 = do("exp", 0.5 * alpha * (1.0 - fn13 / r_vdw))
+    depth = pair["D"][si, sj]
+    energy = depth * (exp1 - 2.0 * exp2)
+    slope = -depth * alpha / r_vdw * (exp1 - exp2) * dfn13
     if vdw_type in (2, 3):
         rcore = pair["rcore"][si, sj]
         safe_rcore = do("where", rcore > 0.0, rcore, 1.0)
-        energy = energy + pair["ecore"][si, sj] * do(
-            "exp", pair["acore"][si, sj] * (1.0 - r / safe_rcore)
+        acore = pair["acore"][si, sj]
+        core = pair["ecore"][si, sj] * do(
+            "exp", acore * (1.0 - r / safe_rcore)
         )
+        energy = energy + core
+        slope = slope - acore / safe_rcore * core
+    if adjoint is not None:
+        adjoint.add("edge_r", 0.5 * (dtaper * energy + taper * slope))
     return 0.5 * do("sum", taper * energy)
 
 
@@ -72,16 +89,24 @@ def coulomb(
     *,
     swa: float,
     swb: float,
+    adjoint: Adjoint | None = None,
 ) -> Any:
-    """Shielded, tapered Coulomb energy of the equilibrated charges."""
+    """Shielded, tapered Coulomb energy of the equilibrated charges.
+
+    The derivative is taken at fixed charges (Hellmann-Feynman).
+    """
     gamma = params["atom"]["gamma"]
     si = view.gather_i(system.species)
     sj = view.gather_j(system.species)
-    r, taper = _taper(view, swa, swb)
+    r, taper, dtaper = _taper(view, swa, swb)
     screening = (gamma[si] * gamma[sj]) ** -1.5
     denominator = (r * r * r + screening) ** (1.0 / 3.0)
-    energy = view.gather_i(charges) * view.gather_j(charges) * taper
-    return 0.5 * C_ELE * do("sum", energy / denominator)
+    qq = view.gather_i(charges) * view.gather_j(charges)
+    if adjoint is not None:
+        inverse = 1.0 / denominator
+        slope = dtaper * inverse - taper * r * r * inverse**4
+        adjoint.add("edge_r", 0.5 * C_ELE * qq * slope)
+    return 0.5 * C_ELE * do("sum", qq * taper / denominator)
 
 
 def polarization(system: System, params: dict[str, Any], charges: Any) -> Any:

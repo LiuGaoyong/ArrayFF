@@ -321,6 +321,55 @@ def test_analytic_forces_and_stress_match_autodiff(case, backend):
     assert np.max(np.abs(analytic["stress"])) > 1e-3
 
 
+@pytest.mark.parametrize("ibar", [3, -5])
+def test_analytic_g_forms_match_autodiff(tmp_path, ibar):
+    """``G(Gamma)`` of ``ibar=3`` / ``-5`` (no library element uses them)."""
+    import dataclasses as dc
+
+    if not Path(LIBRARY).exists():
+        pytest.skip("MEAM library is not installed")
+    from arrayff.io.meam_library import read_library, write_library
+
+    library = read_library(LIBRARY)
+    library["Cu"] = dc.replace(library["Cu"], ibar=ibar)
+    path = tmp_path / "library.meam"
+    write_library({"Cu": library["Cu"]}, path)
+    model = MEAM(str(path), CU, ("Cu",))
+    assert model._choices == (ibar,)
+    atoms = _sheared_copper()
+    props = ("energy", "forces", "stress", "energies")
+    analytic = model.evaluate(atoms, properties=props, method="analytic")
+    autodiff = model.evaluate(atoms, properties=props, method="autodiff")
+    # Cu has ibar=0, i.e. sqrt(1 + Gamma); ibar=-5 equals it for Gamma > -1.
+    reference = MEAM(LIBRARY, CU, ("Cu",)).energy(atoms)
+    if ibar == 3:
+        assert abs(analytic["energy"] - reference) > 0.1
+    else:
+        assert analytic["energy"] == pytest.approx(reference, abs=1e-9)
+    assert analytic["energy"] == pytest.approx(autodiff["energy"], abs=1e-9)
+    for name in props[1:]:
+        np.testing.assert_allclose(
+            analytic[name], autodiff[name], rtol=0.0, atol=1e-9
+        )
+
+
+@pytest.mark.parametrize("ibar", [0, 1, 3, -5])
+def test_g_slope_matches_autodiff_over_gamma(ibar):
+    """``dG/dGamma`` of every form, including ``Gamma < -1`` for -5."""
+    autograd = pytest.importorskip("autograd")
+    from arrayff.models.meam.meam import _g, _g_terms
+
+    low = -0.95 if ibar in (0, 4) else -3.0
+    gamma = np.linspace(low, 2.0, 41)
+    ibars = np.full(gamma.shape, ibar)
+    value, slope = _g_terms(gamma, ibars, (ibar,))
+    np.testing.assert_allclose(value, _g(gamma, ibars, (ibar,)), atol=1e-14)
+    expected = autograd.elementwise_grad(
+        lambda x: _g(x, ibars, (ibar,))
+    )(gamma)
+    np.testing.assert_allclose(slope, expected, rtol=1e-12, atol=1e-12)
+
+
 def test_analytic_forces_parameter_gradients_match_autodiff():
     """Gradients of the closed-form forces in the parameters are exact."""
     import torch

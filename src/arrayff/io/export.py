@@ -24,14 +24,18 @@ from typing import Any
 
 import numpy as np
 
-__all__ = ["export", "read_parameters_json"]
+__all__ = ["export", "exportable_component", "read_parameters_json"]
 
 _FFIELD = (".ffield", ".reax")
 _MEAM = (".meam", ".library")
 
 
-def _single(model: Any) -> Any:
-    """The one trainable component of a :class:`TorchModel`."""
+def exportable_component(model: Any) -> Any:
+    """The one trainable component of a :class:`TorchModel`.
+
+    Raises ``ValueError`` when there is more than one (``arrayff train``
+    calls this before the first epoch when an export path is set).
+    """
     trainable = getattr(model, "trainable", None)
     if trainable is None or not hasattr(model, "component"):
         return model
@@ -129,7 +133,7 @@ def read_parameters_json(path: str | pathlib.Path) -> dict[str, Any]:
 def export(model: Any, path: str | pathlib.Path) -> list[pathlib.Path]:
     """Write the parameters of ``model``; returns the files written."""
     path = pathlib.Path(path)
-    model = _single(model)
+    model = exportable_component(model)
     suffix = path.suffix.lower()
     if suffix in _FFIELD:
         from arrayff.io.reaxff_ffield import write_ffield

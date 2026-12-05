@@ -362,9 +362,11 @@ def _optimizer(model: Any, train: dict[str, Any]) -> Any:
 
     parameters = [p for p in model.parameters() if p.requires_grad]
     if not parameters:
+        names = list(getattr(model, "trainable", {}).keys())
         raise ValueError(
-            "the model has no trainable parameters; check model.spec and "
-            "model.frozen"
+            "the model has no trainable parameters "
+            f"(trainable components: {names or 'none'}; emt, for one, has "
+            "none); check model.spec and model.frozen"
         )
     if train["optimizer"] == "lbfgs":
         return torch.optim.LBFGS(
@@ -424,6 +426,11 @@ def train(
         )
     species = _species(config, train_set + valid_set)
     model = build_model(config, species)
+    if config["output"].get("export"):
+        # Fail now rather than after the last epoch.
+        from arrayff.io.export import exportable_component
+
+        exportable_component(model)
     # Every epoch visits the same structures: build their tables once.
     model.cache_structures(len(train_set) + len(valid_set))
     optimizer = _optimizer(model, options)

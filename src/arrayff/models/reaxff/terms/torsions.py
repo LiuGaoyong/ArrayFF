@@ -11,9 +11,13 @@ from typing import Any
 
 from arrayff.core.dispatch import do
 from arrayff.core.system import System
-from arrayff.models.reaxff.bond_order import BondState
+from arrayff.models.reaxff.bond_order import Adjoint, BondState
 from arrayff.models.reaxff.params import GP
-from arrayff.models.reaxff.terms.angles import bond_angle
+from arrayff.models.reaxff.terms.angles import (
+    bond_angle,
+    cos_gradient,
+    ratio_slope,
+)
 
 __all__ = ["torsions"]
 
@@ -41,6 +45,7 @@ def torsions(
     params: dict[str, Any],
     *,
     thb_cut: float,
+    adjoint: Adjoint | None = None,
 ) -> dict[str, Any]:
     """Return ``{"torsion", "conjugation"}`` energies."""
     gp = params["gp"]
@@ -118,6 +123,104 @@ def torsions(
         * fn12
         * (1.0 + (cos_omega * cos_omega - 1.0) * sin_ijk * sin_jkl)
     )
+    if adjoint is not None:
+
+        def masked(value: Any) -> Any:
+            return do("where", active, value, 0.0)
+
+        sines = sin_ijk * sin_jkl
+        p_cot1 = parameter("p_cot1")
+        # Scalar derivatives of torsion + conjugation.
+        exps = [do("exp", -p_tor2 * boa) for boa in (boa_ij, boa_jk, boa_kl)]
+        ones = [1.0 - e for e in exps]
+        g_boa = [
+            masked(
+                cv * sines * p_tor2 * exps[0] * ones[1] * ones[2]
+                + conjugation * (-2.0 * p_cot2 * (boa_ij - 1.5))
+            ),
+            masked(
+                cv * sines * p_tor2 * ones[0] * exps[1] * ones[2]
+                + conjugation * (-2.0 * p_cot2 * (boa_jk - 1.5))
+            ),
+            masked(
+                cv * sines * p_tor2 * ones[0] * ones[1] * exps[2]
+                + conjugation * (-2.0 * p_cot2 * (boa_kl - 1.5))
+            ),
+        ]
+        dcv_domega = 0.5 * (
+            parameter("V1")
+            - 4.0 * parameter("V2") * exp_tor1 * cos_omega
+            + parameter("V3") * (12.0 * cos_omega * cos_omega - 3.0)
+        )
+        g_omega = masked(
+            fn10 * sines * dcv_domega
+            + p_cot1 * fn12 * 2.0 * cos_omega * sines
+        )
+        g_sines = fn10 * cv + p_cot1 * fn12 * (cos_omega * cos_omega - 1.0)
+        g_sin_ijk = masked(g_sines * sin_jkl)
+        g_sin_jkl = masked(g_sines * sin_ijk)
+        half_v2 = 0.5 * parameter("V2")
+        g_exp1 = masked(fn10 * sines * half_v2 * (1.0 - cos2omega))
+        g_inner = g_exp1 * exp_tor1 * parameter("p_tor1") * 2.0 * (
+            2.0 - state.bo_pi[c] - f11
+        )
+        g_bo_pi = -g_inner
+        g_f11 = -g_inner
+        g_dboc = g_f11 * ratio_slope(exp_tor3, exp_tor4, p_tor3, p_tor4)
+
+        adjoint.add(
+            "bo",
+            adjoint.to_bonds(g_boa[0], a)
+            + adjoint.to_bonds(g_boa[1], c)
+            + adjoint.to_bonds(g_boa[2], b),
+        )
+        adjoint.add("bo_pi", adjoint.to_bonds(g_bo_pi, c))
+        adjoint.add(
+            "total",
+            adjoint.to_atoms(g_dboc, quads.j)
+            + adjoint.to_atoms(g_dboc, quads.k),
+        )
+
+        # Geometry: the two bond angles and the dihedral.
+        cos1, d1_ji, d1_jk = cos_gradient(d_ji, d_jk)
+        cos2, d2_mjk, d2_kl = cos_gradient(-d_jk, d_kl)
+        g_cos1 = -g_sin_ijk * cos1 / do("where", sin_ijk > 0.0, sin_ijk, 1.0)
+        g_cos2 = -g_sin_jkl * cos2 / do("where", sin_jkl > 0.0, sin_jkl, 1.0)
+        g_ji = g_cos1[:, None] * d1_ji
+        g_jk = g_cos1[:, None] * d1_jk - g_cos2[:, None] * d2_mjk
+        g_kl = g_cos2[:, None] * d2_kl
+
+        safe2 = do("where", degenerate, 1.0, norm2)
+        inv3 = 1.0 / (safe2 * do("sqrt", safe2))
+        live = do("where", degenerate, 0.0, g_omega)
+        g_uc = live * unnorm_sin * unnorm_sin * inv3
+        g_us = -live * unnorm_cos * unnorm_sin * inv3
+        ac, cb, ab = _dot(d_ji, d_jk), _dot(d_jk, d_kl), _dot(d_ji, d_kl)
+        r_jk = do("sqrt", r_jk2)
+        triple = _dot(d_ji, _cross(d_jk, d_kl))
+        g_ji = g_ji + g_uc[:, None] * (
+            -cb[:, None] * d_jk + r_jk2[:, None] * d_kl
+        ) + (-g_us * r_jk)[:, None] * _cross(d_jk, d_kl)
+        g_kl = g_kl + g_uc[:, None] * (
+            -ac[:, None] * d_jk + r_jk2[:, None] * d_ji
+        ) + (-g_us * r_jk)[:, None] * _cross(d_ji, d_jk)
+        g_jk = (
+            g_jk
+            + g_uc[:, None]
+            * (
+                -cb[:, None] * d_ji
+                - ac[:, None] * d_kl
+                + 2.0 * ab[:, None] * d_jk
+            )
+            + (-g_us * triple / r_jk)[:, None] * d_jk
+            + (-g_us * r_jk)[:, None] * _cross(d_kl, d_ji)
+        )
+        adjoint.add(
+            "bond_vec",
+            adjoint.to_bonds(g_ji, a)
+            + adjoint.to_bonds(g_jk, c)
+            + adjoint.to_bonds(g_kl, b),
+        )
     return {
         "torsion": do("sum", do("where", active, torsion, 0.0)),
         "conjugation": do("sum", do("where", active, conjugation, 0.0)),

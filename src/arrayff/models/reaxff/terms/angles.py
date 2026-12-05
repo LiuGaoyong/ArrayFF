@@ -10,10 +10,15 @@ from typing import Any
 
 from arrayff.core.dispatch import do, segment_sum
 from arrayff.core.system import System
-from arrayff.models.reaxff.bond_order import BondState, safe_power
+from arrayff.models.reaxff.bond_order import Adjoint, BondState, safe_power
 from arrayff.models.reaxff.params import GP
 
-__all__ = ["bond_angle", "valence_angles"]
+__all__ = [
+    "bond_angle",
+    "cos_gradient",
+    "ratio_slope",
+    "valence_angles",
+]
 
 #: Cosines are kept inside (-1, 1) so that arccos has finite derivatives.
 _COS_LIMIT = 1.0 - 1e-12
@@ -33,6 +38,40 @@ def bond_angle(first: Any, second: Any) -> tuple[Any, Any]:
     return cos, do("arccos", cos)
 
 
+def cos_gradient(
+    first: Any, second: Any, limit: float = _COS_LIMIT
+) -> tuple[Any, Any, Any]:
+    """``(cos, dcos/dfirst, dcos/dsecond)`` of the clipped cosine.
+
+    The derivative is zero where the cosine is clipped, as for autodiff.
+    """
+    dot = do("sum", first * second, axis=-1)
+    n1 = do("sqrt", do("sum", first * first, axis=-1))
+    n2 = do("sqrt", do("sum", second * second, axis=-1))
+    raw = dot / (n1 * n2)
+    inside = do("logical_and", raw > -limit, raw < limit)
+    weight = do("where", inside, 1.0 / (n1 * n2), 0.0)
+    d_first = weight[:, None] * (
+        second - (dot / (n1 * n1))[:, None] * first
+    )
+    d_second = weight[:, None] * (
+        first - (dot / (n2 * n2))[:, None] * second
+    )
+    return do("clip", raw, -limit, limit), d_first, d_second
+
+
+def ratio_slope(e_low: Any, e_high: Any, p_low: Any, p_high: Any) -> Any:
+    """Slope of ``(2 + e_low) / (1 + e_low + e_high)``.
+
+    ``e_low = exp(-p_low x)``, ``e_high = exp(p_high x)`` (``f9``, ``f11``).
+    """
+    denominator = 1.0 + e_low + e_high
+    numerator = -p_low * e_low * denominator - (2.0 + e_low) * (
+        -p_low * e_low + p_high * e_high
+    )
+    return numerator / (denominator * denominator)
+
+
 def valence_angles(
     system: System,
     state: BondState,
@@ -41,6 +80,7 @@ def valence_angles(
     *,
     thb_cut: float,
     thb_cutsq: float,
+    adjoint: Adjoint | None = None,
 ) -> dict[str, Any]:
     """Return ``{"angle", "penalty", "coalition"}`` energies."""
     atom, gp = params["atom"], params["gp"]
@@ -89,6 +129,33 @@ def valence_angles(
     p_val3 = atom["p_val3"][sj]
     p_val5 = atom["p_val5"][sj]
     delta_boc = state.delta_boc[j]
+    p_val6 = gp[GP.p_val6]
+    p_val10 = gp[GP.p_val10]
+    exp_val10 = do("exp", -p_val10 * (2.0 - sbo2[j]))
+    delta = state.delta[j]
+    exp_pen3 = do("exp", -gp[GP.p_pen3] * delta)
+    exp_pen4 = do("exp", gp[GP.p_pen4] * delta)
+    f9 = (2.0 + exp_pen3) / (1.0 + exp_pen3 + exp_pen4)
+    p_pen2 = gp[GP.p_pen2]
+    pen_ij = do("exp", -p_pen2 * (boa_ij - 2.0) ** 2)
+    pen_jk = do("exp", -p_pen2 * (boa_jk - 2.0) ** 2)
+    p_coa3, p_coa4 = gp[GP.p_coa3], gp[GP.p_coa4]
+    exp_coa2 = do("exp", gp[GP.p_coa2] * state.delta_val[j])
+    tot_i = state.total[angles.first] - boa_ij
+    tot_k = state.total[angles.second] - boa_jk
+    coa_base = (
+        do("exp", -p_coa3 * tot_i**2)
+        * do("exp", -p_coa3 * tot_k**2)
+        * do("exp", -p_coa4 * (boa_ij - 1.5) ** 2)
+        * do("exp", -p_coa4 * (boa_jk - 1.5) ** 2)
+        / (1.0 + exp_coa2)
+    )
+
+    want = adjoint is not None
+    zero = 0.0 * boa_ij
+    g_boa_ij, g_boa_jk, g_theta = zero, zero, zero
+    g_dboc, g_sbo2, g_delta, g_dval = zero, zero, zero, zero
+    g_tot_i, g_tot_k = zero, zero
 
     total = {"angle": 0.0, "penalty": 0.0, "coalition": 0.0}
     width = table["active"].shape[-1]
@@ -96,18 +163,19 @@ def valence_angles(
         entry = {name: value[si, sj, sk, c] for name, value in table.items()}
         on = do("logical_and", active, entry["active"])
         p_val4 = entry["p_val4"]
-        f7_ij = 1.0 - do("exp", -p_val3 * safe_power(boa_ij, p_val4, on))
-        f7_jk = 1.0 - do("exp", -p_val3 * safe_power(boa_jk, p_val4, on))
-        expval7 = do("exp", -entry["p_val7"] * delta_boc)
-        f8 = p_val5 - (p_val5 - 1.0) * (2.0 + expval6[j]) / (
-            1.0 + expval6[j] + expval7
-        )
-        theta_0 = (
-            180.0
-            - entry["theta_00"]
-            * (1.0 - do("exp", -gp[GP.p_val10] * (2.0 - sbo2[j])))
-        ) * (_PI / 180.0)
-        expval2theta = do("exp", -entry["p_val2"] * (theta_0 - theta) ** 2)
+        pow_ij = safe_power(boa_ij, p_val4, on)
+        pow_jk = safe_power(boa_jk, p_val4, on)
+        f7_ij = 1.0 - do("exp", -p_val3 * pow_ij)
+        f7_jk = 1.0 - do("exp", -p_val3 * pow_jk)
+        p_val7 = entry["p_val7"]
+        expval7 = do("exp", -p_val7 * delta_boc)
+        f8_num = 2.0 + expval6[j]
+        f8_den = 1.0 + expval6[j] + expval7
+        f8 = p_val5 - (p_val5 - 1.0) * f8_num / f8_den
+        theta_00 = entry["theta_00"]
+        theta_0 = (180.0 - theta_00 * (1.0 - exp_val10)) * (_PI / 180.0)
+        p_val2 = entry["p_val2"]
+        expval2theta = do("exp", -p_val2 * (theta_0 - theta) ** 2)
         p_val1 = entry["p_val1"]
         expval12theta = do(
             "where",
@@ -116,33 +184,167 @@ def valence_angles(
             -p_val1 * expval2theta,
         )
         angle = f7_ij * f7_jk * f8 * expval12theta
-
-        delta = state.delta[j]
-        exp_pen3 = do("exp", -gp[GP.p_pen3] * delta)
-        exp_pen4 = do("exp", gp[GP.p_pen4] * delta)
-        f9 = (2.0 + exp_pen3) / (1.0 + exp_pen3 + exp_pen4)
-        p_pen2 = gp[GP.p_pen2]
-        penalty = (
-            entry["p_pen1"]
-            * f9
-            * do("exp", -p_pen2 * (boa_ij - 2.0) ** 2)
-            * do("exp", -p_pen2 * (boa_jk - 2.0) ** 2)
-        )
-
-        p_coa3, p_coa4 = gp[GP.p_coa3], gp[GP.p_coa4]
-        exp_coa2 = do("exp", gp[GP.p_coa2] * state.delta_val[j])
-        coalition = (
-            entry["p_coa1"]
-            / (1.0 + exp_coa2)
-            * do("exp", -p_coa3 * (state.total[angles.first] - boa_ij) ** 2)
-            * do("exp", -p_coa3 * (state.total[angles.second] - boa_jk) ** 2)
-            * do("exp", -p_coa4 * (boa_ij - 1.5) ** 2)
-            * do("exp", -p_coa4 * (boa_jk - 1.5) ** 2)
-        )
+        penalty = entry["p_pen1"] * f9 * pen_ij * pen_jk
+        coalition = entry["p_coa1"] * coa_base
         for name, value in (
             ("angle", angle),
             ("penalty", penalty),
             ("coalition", coalition),
         ):
             total[name] = total[name] + do("sum", do("where", on, value, 0.0))
+        if not want:
+            continue
+
+        def masked(value: Any, on: Any = on) -> Any:
+            return do("where", on, value, 0.0)
+
+        # Valence angle.
+        lower_ij = safe_power(boa_ij, p_val4 - 1.0, on)
+        lower_jk = safe_power(boa_jk, p_val4 - 1.0, on)
+        df7_ij = p_val3 * p_val4 * (1.0 - f7_ij) * lower_ij
+        df7_jk = p_val3 * p_val4 * (1.0 - f7_jk) * lower_jk
+        df8 = -(p_val5 - 1.0) * (
+            p_val6 * expval6[j] * f8_den
+            - f8_num * (p_val6 * expval6[j] - p_val7 * expval7)
+        ) / (f8_den * f8_den)
+        de2 = -p_val1 * f7_ij * f7_jk * f8
+        slope = de2 * 2.0 * p_val2 * (theta_0 - theta) * expval2theta
+        g_boa_ij = g_boa_ij + masked(df7_ij * f7_jk * f8 * expval12theta)
+        g_boa_jk = g_boa_jk + masked(f7_ij * df7_jk * f8 * expval12theta)
+        g_dboc = g_dboc + masked(f7_ij * f7_jk * expval12theta * df8)
+        g_theta = g_theta + masked(slope)
+        dtheta0 = theta_00 * p_val10 * exp_val10 * (_PI / 180.0)
+        g_sbo2 = g_sbo2 + masked(-slope * dtheta0)
+
+        # Penalty.
+        g_boa_ij = g_boa_ij + masked(
+            penalty * (-2.0 * p_pen2 * (boa_ij - 2.0))
+        )
+        g_boa_jk = g_boa_jk + masked(
+            penalty * (-2.0 * p_pen2 * (boa_jk - 2.0))
+        )
+        g_delta = g_delta + masked(
+            entry["p_pen1"]
+            * pen_ij
+            * pen_jk
+            * ratio_slope(exp_pen3, exp_pen4, gp[GP.p_pen3], gp[GP.p_pen4])
+        )
+
+        # Coalition.
+        g_tot_i = g_tot_i + masked(coalition * (-2.0 * p_coa3 * tot_i))
+        g_tot_k = g_tot_k + masked(coalition * (-2.0 * p_coa3 * tot_k))
+        g_boa_ij = g_boa_ij + masked(
+            coalition
+            * (2.0 * p_coa3 * tot_i - 2.0 * p_coa4 * (boa_ij - 1.5))
+        )
+        g_boa_jk = g_boa_jk + masked(
+            coalition
+            * (2.0 * p_coa3 * tot_k - 2.0 * p_coa4 * (boa_jk - 1.5))
+        )
+        g_dval = g_dval + masked(
+            -coalition * gp[GP.p_coa2] * exp_coa2 / (1.0 + exp_coa2)
+        )
+
+    if adjoint is not None:
+        _angle_backward(
+            state,
+            topology,
+            adjoint,
+            sbo=sbo,
+            sbo2_slope=(low, mid, p_val9),
+            prod_sbo=prod_sbo,
+            vlpadj=vlpadj,
+            p_val8=p_val8,
+            grads=(
+                g_boa_ij,
+                g_boa_jk,
+                g_theta,
+                g_dboc,
+                g_sbo2,
+                g_delta,
+                g_dval,
+                g_tot_i,
+                g_tot_k,
+            ),
+        )
     return total
+
+
+def _angle_backward(
+    state: BondState,
+    topology: Any,
+    adjoint: Adjoint,
+    *,
+    sbo: Any,
+    sbo2_slope: tuple[Any, Any, Any],
+    prod_sbo: Any,
+    vlpadj: Any,
+    p_val8: Any,
+    grads: tuple[Any, ...],
+) -> None:
+    """Push the per-angle derivatives onto bonds, atoms and bond vectors."""
+    angles = topology.angles
+    j = angles.center
+    a, b = angles.edge_first, angles.edge_second
+    source = topology.bond_source
+    (
+        g_boa_ij,
+        g_boa_jk,
+        g_theta,
+        g_dboc,
+        g_sbo2,
+        g_delta,
+        g_dval,
+        g_tot_i,
+        g_tot_k,
+    ) = grads
+    adjoint.add(
+        "bo", adjoint.to_bonds(g_boa_ij, a) + adjoint.to_bonds(g_boa_jk, b)
+    )
+
+    # theta = arccos(cos) of the two bond vectors.
+    cos, d_first, d_second = cos_gradient(state.vectors[a], state.vectors[b])
+    g_cos = -g_theta / do("sqrt", 1.0 - cos * cos)
+    adjoint.add(
+        "bond_vec",
+        adjoint.to_bonds(g_cos[:, None] * d_first, a)
+        + adjoint.to_bonds(g_cos[:, None] * d_second, b),
+    )
+
+    # SBO2 of the centre: SBO = sum BO_pi + (1 - prod) (-Delta_boc - p8 adj).
+    low, mid, p_val9 = sbo2_slope
+    g_sbo2_atom = adjoint.to_atoms(g_sbo2, j)
+    slope = do(
+        "where",
+        low,
+        p_val9 * safe_power(sbo, p_val9 - 1.0, low),
+        do(
+            "where",
+            mid,
+            p_val9 * safe_power(2.0 - sbo, p_val9 - 1.0, mid),
+            0.0,
+        ),
+    )
+    g_sbo = g_sbo2_atom * slope
+    g_prod = g_sbo * (state.delta_boc + p_val8 * vlpadj)
+    adjoint.add("bo_pi", g_sbo[source])
+    adjoint.add("bo_pi2", g_sbo[source])
+    adjoint.add(
+        "bo", (g_prod * prod_sbo)[source] * (-8.0 * state.bo**7)
+    )
+    adjoint.add(
+        "nlp",
+        do(
+            "where",
+            state.vlpex >= 0.0,
+            0.0,
+            -g_sbo * (1.0 - prod_sbo) * p_val8,
+        ),
+    )
+    adjoint.add(
+        "total",
+        adjoint.to_atoms(g_dboc + g_delta + g_dval, j)
+        - g_sbo * (1.0 - prod_sbo)
+        + adjoint.to_atoms(g_tot_i, angles.first)
+        + adjoint.to_atoms(g_tot_k, angles.second),
+    )

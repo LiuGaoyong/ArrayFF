@@ -237,7 +237,13 @@ class Evaluator:
         self, system: System, nbrs: Any, params: Any, want: tuple[str, ...]
     ) -> dict[str, Any]:
         out: dict[str, Any] = {}
-        if "forces" in want and "stress" in want and not self.compiles:
+        both = "forces" in want and "stress" in want
+        jitted = None
+        if both and self.compiles:
+            jitted = self._jit_energy_forces_stress(system, nbrs, params)
+        if jitted is not None:
+            out.update(jitted)
+        elif both and not self.compiles:
             out.update(self._energy_forces_stress(system, nbrs, params))
         else:
             if "energy" in want or "forces" in want:
@@ -326,6 +332,87 @@ class Evaluator:
         if forces is not None:
             out["forces"] = forces
         return out
+
+    def _jit_energy_forces_stress(
+        self, system: System, nbrs: Any, params: Any
+    ) -> dict[str, Any] | None:
+        """Compiled energy, forces and stress from one reverse pass.
+
+        The strain ``(B, 6)`` is a second leaf next to the positions; at
+        zero strain its gradient is ``V sigma``.  ``None`` falls back to
+        the separate force and stress passes.
+        """
+        leaves, treedef = flatten((system, nbrs, params))
+        if leaves[0] is not system.positions:  # pragma: no cover - invariant
+            return None
+        leaves = [self._jit_arg(leaf) for leaf in leaves]
+        key = ("autodiff-stress", self.backend, treedef.key, signature(leaves))
+        compiled = self._cache.get(key)
+        if compiled is FAILED:
+            return None
+        evaluator = self
+
+        def energy_kernel(strain: Any, *args: Any) -> Any:
+            system_, nbrs_, params_ = treedef.unflatten(args)
+            strained = evaluator._strained_total(system_, nbrs_, params_)
+            return strained(system_.positions, strain)
+
+        if compiled is None:
+            if self.backend == "jax":
+
+                def kernel(strain: Any, *args: Any) -> tuple[Any, Any, Any]:
+                    positions = args[0]
+                    n, b = positions.shape[0], strain.shape[0]
+                    packed = do(
+                        "concatenate",
+                        [
+                            do("reshape", positions, (n * 3,)),
+                            do("reshape", strain, (b * 6,)),
+                        ],
+                    )
+
+                    def value(x: Any) -> Any:
+                        return energy_kernel(
+                            do("reshape", x[n * 3 :], (b, 6)),
+                            do("reshape", x[: n * 3], (n, 3)),
+                            *args[1:],
+                        )
+
+                    total, gradient = ad.value_and_grad(value)(packed)
+                    return (
+                        total,
+                        -do("reshape", gradient[: n * 3], (n, 3)),
+                        do("reshape", gradient[n * 3 :], (b, 6)),
+                    )
+
+                compiled = autojit(kernel, backend="jax")
+            else:
+                compiled = autojit(energy_kernel, backend="torch")
+            self._cache[key] = compiled
+        zero = do("zeros", (system.n_graphs, 6), like=system.positions)
+        try:
+            if self.backend == "jax":
+                total, forces, derivative = compiled(zero, *leaves)
+            else:
+                import torch
+
+                positions = leaves[0].detach().clone().requires_grad_(True)
+                strain = zero.detach().clone().requires_grad_(True)
+                total = compiled(strain, positions, *leaves[1:])
+                g_pos, derivative = torch.autograd.grad(
+                    total, (positions, strain)
+                )
+                forces = -g_pos
+                total = total.detach()
+        except Exception as exc:  # pragma: no cover - backend dependent
+            self._warn(exc)
+            self._cache[key] = FAILED
+            return None
+        return {
+            "energy": self._per_graph(total, system, nbrs, params),
+            "forces": forces,
+            "stress": self._sigma(system, derivative),
+        }
 
     def _strained_total(
         self, system: System, nbrs: Any, params: Any

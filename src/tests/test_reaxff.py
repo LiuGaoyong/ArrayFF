@@ -98,8 +98,9 @@ def test_energy_forces_stress_and_charges_match_lammps(calc, name):
     )
 
 
+@pytest.mark.parametrize("method", ["analytic", "autodiff"])
 @pytest.mark.parametrize("backend", ["torch", "jax"])
-def test_backends_agree(backend):
+def test_backends_agree(backend, method):
     pytest.importorskip(backend)
     if backend == "jax":
         from arrayff.core import enable_x64
@@ -107,7 +108,7 @@ def test_backends_agree(backend):
         enable_x64()
     atoms = _atoms("mixture")
     result = ReaxFF(FFIELD, backend=backend).evaluate(
-        atoms, properties=("energy", "forces")
+        atoms, properties=("energy", "forces", "stress"), method=method
     )
     assert result["energy"] == pytest.approx(
         float(REFERENCE["mixture_energy"]), abs=1e-9
@@ -115,13 +116,132 @@ def test_backends_agree(backend):
     np.testing.assert_allclose(
         result["forces"], REFERENCE["mixture_forces"], atol=1e-9
     )
+    np.testing.assert_allclose(
+        result["stress"], REFERENCE["mixture_stress"], atol=1e-7
+    )
 
 
-def test_analytic_method_is_rejected(calc):
-    from arrayff.core.exceptions import ScopeError
+#: Terms that share one kernel (their derivatives are computed together).
+GROUPS = (
+    ("bond",),
+    ("atom",),
+    ("lone_pair",),
+    ("angle", "penalty", "coalition"),
+    ("torsion", "conjugation"),
+    ("hbond",),
+    ("vdw",),
+    ("coulomb",),
+)
 
-    with pytest.raises(ScopeError, match="analytic"):
-        calc.evaluate(_atoms("co"), properties=("forces",), method="analytic")
+
+def _perturbed(name: str, scale: float, seed: int) -> Atoms:
+    atoms = _atoms(name)
+    centre = atoms.positions.mean(axis=0)
+    atoms.positions = centre + (atoms.positions - centre) * scale
+    atoms.rattle(0.08, seed=seed)
+    return atoms
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_analytic_terms_match_autodiff(calc, name):
+    """Each term's closed-form ``dE/dR`` against autograd of that term."""
+    from arrayff.core import ad
+    from arrayff.models.reaxff.model import KCAL
+
+    pytest.importorskip("autograd")
+    system, nbrs, params = calc._context(_atoms(name))
+    for only in GROUPS:
+        _, gradient, view = calc.energy_gradient(system, nbrs, params, only)
+        forces = np.asarray(view.to_atoms(gradient)) - np.stack(
+            [
+                np.bincount(view.neighbour, gradient[:, k], system.n_atoms)
+                for k in range(3)
+            ],
+            axis=-1,
+        )
+
+        def energy(positions, only=only):
+            terms = calc.energy_terms(
+                system.replace(positions=positions), nbrs, params, only
+            )
+            return KCAL * sum(terms.values())
+
+        expected = -np.asarray(ad.grad(energy)(system.positions))
+        np.testing.assert_allclose(forces, expected, atol=1e-9, err_msg=only)
+
+
+@pytest.mark.parametrize("scale", [0.85, 1.0, 1.15])
+@pytest.mark.parametrize("name", ["ch3ch2oh", "hcooh", "mixture", "c2"])
+def test_analytic_forces_and_stress_match_autodiff(calc, name, scale):
+    pytest.importorskip("autograd")
+    props = ("energy", "forces", "stress")
+    for seed in range(2):
+        atoms = _perturbed(name, scale, seed)
+        analytic = calc.evaluate(atoms, properties=props, method="analytic")
+        autodiff = calc.evaluate(atoms, properties=props, method="autodiff")
+        assert analytic["energy"] == pytest.approx(
+            autodiff["energy"], abs=1e-10
+        )
+        for key in ("forces", "stress"):
+            np.testing.assert_allclose(
+                analytic[key], autodiff[key], atol=1e-9, err_msg=key
+            )
+
+
+def test_analytic_forces_and_stress_match_finite_differences():
+    """Without charges (their response is frozen, as in LAMMPS)."""
+    calc = ReaxFF(FFIELD, charges="none")
+    atoms = _perturbed("hcooh", 1.0, 3)
+    atoms.set_cell(np.eye(3) * 7.0, scale_atoms=False)
+    atoms.center()
+    result = calc.evaluate(
+        atoms, properties=("forces", "stress"), method="analytic"
+    )
+    step = 1e-5
+    for atom in range(len(atoms)):
+        for axis in range(3):
+            moved = []
+            for sign in (1.0, -1.0):
+                trial = atoms.copy()
+                trial.positions[atom, axis] += sign * step
+                moved.append(calc.energy(trial))
+            numeric = -(moved[0] - moved[1]) / (2.0 * step)
+            assert result["forces"][atom, axis] == pytest.approx(
+                numeric, abs=1e-6
+            )
+    volume = atoms.get_volume()
+    cell = atoms.cell.array.copy()
+    for i in range(3):
+        for j in range(3):
+            moved = []
+            for sign in (1.0, -1.0):
+                deform = np.eye(3)
+                deform[i, j] += sign * step
+                trial = atoms.copy()
+                trial.set_cell(cell @ deform, scale_atoms=True)
+                moved.append(calc.energy(trial))
+            numeric = (moved[0] - moved[1]) / (2.0 * step) / volume
+            assert result["stress"][i, j] == pytest.approx(
+                numeric, abs=1e-7
+            ), (i, j)
+
+
+def test_analytic_is_the_default_path(calc, monkeypatch):
+    from arrayff.models.reaxff import model as reaxff_model
+
+    calls = {"n": 0}
+    original = reaxff_model.bond_order_backward
+
+    def counted(*args):
+        calls["n"] += 1
+        return original(*args)
+
+    monkeypatch.setattr(reaxff_model, "bond_order_backward", counted)
+    calc.evaluate(_atoms("co"), properties=("energy", "forces", "stress"))
+    assert calls["n"] == 1
+    with pytest.raises(ValueError, match="computed together"):
+        system, nbrs, params = calc._context(_atoms("co"))
+        calc.energy_gradient(system, nbrs, params, ("angle",))
 
 
 def test_calculator_and_registry():
