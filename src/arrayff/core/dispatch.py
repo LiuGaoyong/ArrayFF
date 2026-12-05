@@ -112,6 +112,62 @@ def _torch_special(name: str):
     return fn
 
 
+def _torch_reduction(torch_name: str):
+    def fn(a: Any, axis: Any = None, keepdims: bool = False, **kw: Any) -> Any:
+        import torch
+
+        reduce = getattr(torch, torch_name)
+        if axis is None:
+            if not keepdims:
+                return reduce(a, **kw)
+            axis = tuple(range(a.ndim))
+        return reduce(a, dim=axis, keepdim=keepdims, **kw)
+
+    return fn
+
+
+def _torch_concatenate(arrays: Any, axis: int = 0) -> Any:
+    import torch
+
+    return torch.cat(arrays, dim=axis)
+
+
+def _torch_stack(arrays: Any, axis: int = 0) -> Any:
+    import torch
+
+    return torch.stack(arrays, dim=axis)
+
+
+def _torch_clip(a: Any, a_min: Any = None, a_max: Any = None) -> Any:
+    import torch
+
+    return torch.clamp(a, a_min, a_max)
+
+
+#: NumPy-signature torch functions for the :func:`do` fast path.  autoray
+#: adapts these names with an ``OrderedDict`` argument translator that
+#: ``torch.compile`` mis-traces on torch 2.13 (the tensor is bound to the
+#: wrong parameter), so the fast path calls torch directly instead.  The
+#: reductions are those whose torch versions take a tuple ``dim`` like
+#: NumPy's ``axis``.
+_TORCH_NATIVE: dict[str, Any] = {
+    "sum": _torch_reduction("sum"),
+    "max": _torch_reduction("amax"),
+    "min": _torch_reduction("amin"),
+    "concatenate": _torch_concatenate,
+    "stack": _torch_stack,
+    "clip": _torch_clip,
+}
+
+
+def _torch_impl(name: str) -> Any:
+    """Implementation of ``name`` for the torch fast path of :func:`do`."""
+    if ("torch", name) not in _FUNCTIONS and name in _TORCH_NATIVE:
+        return _TORCH_NATIVE[name]
+    register_autograd_alias()  # torch scipy.special names
+    return get_function("torch", name)
+
+
 def register_autograd_alias() -> None:
     """Teach the dispatcher about :mod:`autograd` traced arrays.
 
@@ -211,8 +267,7 @@ def do(fn: str, *args: Any, like: str | None = None, **kwargs: Any) -> Any:
             if isinstance(first, tensor):
                 impl = _TORCH_FUNCS.get(fn)
                 if impl is None:
-                    register_autograd_alias()  # torch scipy.special names
-                    impl = get_function("torch", fn)
+                    impl = _torch_impl(fn)
                     _TORCH_FUNCS[fn] = impl
                 return impl(*args, **kwargs)
     register_autograd_alias()

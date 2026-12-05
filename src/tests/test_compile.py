@@ -59,6 +59,27 @@ def test_do_torch_fast_path_matches_autoray():
         assert torch.equal(do(name, *args), ar.do(name, *args))
     stacked = do("stack", [x, x])
     assert stacked.shape == (2, 7)
+    m = torch.arange(24, dtype=torch.float64).reshape(2, 3, 4) - 5.0
+    for name in ("sum", "max", "min"):
+        for kwargs in (
+            {},
+            {"axis": -1},
+            {"axis": (0, 2)},
+            {"axis": 1, "keepdims": True},
+            {"keepdims": True},
+        ):
+            # NumPy is the reference: autoray itself rejects some of these
+            # (``keepdims`` without ``axis``).
+            expected = getattr(np, name)(m.numpy(), **kwargs)
+            got = do(name, m, **kwargs)
+            assert got.shape == expected.shape, (name, kwargs)
+            np.testing.assert_array_equal(got.numpy(), expected)
+    assert torch.equal(do("sum", m, -1), ar.do("sum", m, -1))
+    for name in ("concatenate", "stack"):
+        for args in (([m, m],), ([m, m], 1), ([m, m], -1)):
+            assert torch.equal(do(name, *args), ar.do(name, *args))
+    assert torch.equal(do("clip", m, -1.0, 3.0), ar.do("clip", m, -1.0, 3.0))
+    assert torch.equal(do("clip", m, a_max=2.0), ar.do("clip", m, a_max=2.0))
     np.testing.assert_allclose(
         do("einsum", "i,i->", x, x).item(), float((x * x).sum())
     )
