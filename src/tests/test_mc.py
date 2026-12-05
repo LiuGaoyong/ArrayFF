@@ -18,7 +18,7 @@ from arrayff.mc import (
 )
 from arrayff.models.base import PotentialBase
 
-DATA = Path(__file__).parent / "data" 
+DATA = Path(__file__).parent / "data"
 
 class Harmonic(PotentialBase):
     """Single-particle harmonic trap ``E = 0.5 k Σ |r - c|²``."""
