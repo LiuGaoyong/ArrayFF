@@ -182,7 +182,10 @@ def test_meam_torch_untrained_matches_meam():
 
 
 def test_meam_torch_parameter_gradients_match_finite_differences():
-    import torch
+    try:
+        import torch
+    except ImportError:
+        pytest.skip("torch is not installed")
 
     module = _torch_module()
     atoms = _rattled()
@@ -425,8 +428,10 @@ def test_meam_writers_round_trip(tmp_path):
 
 def test_trained_meam_export_matches_lammps(tmp_path):
     """LAMMPS reads the exported files and reproduces the trained module."""
-    import torch
-
+    try:
+        import torch
+    except ImportError:
+        pytest.skip("torch is not installed")
     from arrayff.io.meam_library import write_library, write_meam_file
 
     module = _torch_module()
