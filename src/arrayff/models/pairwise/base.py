@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from arrayff.core.dispatch import do
+from arrayff.core.switching import quintic_switch
 from arrayff.core.system import System, graph_sum, graph_volume
 from arrayff.models.base import Potential
 from arrayff.models.pairwise.forms import MIXERS, PairForm
@@ -22,34 +23,11 @@ from arrayff.neighbors.pairs import PairView, pair_view
 
 __all__ = ["PairwisePotential"]
 
-
-def _switch(r: Any, cutoff: Any) -> Any:
-    """Smooth C1 switch that goes to zero at ``cutoff``.
-
-    Active over the last 10% of the cutoff; identity elsewhere.
-    """
-    inner = 0.9 * cutoff
-    width = cutoff - inner
-    x = (r - inner) / width
-    x = do("where", r <= inner, 0.0, x)
-    x = do("where", r >= cutoff, 1.0, x)
-    return 1.0 - (x * x * x * (10.0 + x * (-15.0 + 6.0 * x)))
+#: The smoothing switch acts over the last 10% of every pair cutoff.
+_SWITCH_START = 0.9
 
 
-def _switch_derivative(r: Any, cutoff: Any) -> Any:
-    """Derivative of :func:`_switch` with respect to ``r``."""
-    inner = 0.9 * cutoff
-    width = cutoff - inner
-    x = (r - inner) / width
-    x = do("where", r <= inner, 0.0, x)
-    x = do("where", r >= cutoff, 1.0, x)
-    derivative = -30.0 * x * x * (1.0 - x) * (1.0 - x) / width
-    derivative = do("where", r <= inner, 0.0, derivative)
-    derivative = do("where", r >= cutoff, 0.0, derivative)
-    return derivative
-
-
-class PairwisePotential(Potential):
+class PairwisePotential(Potential[PairParameters]):
     """Base class for pair potentials.
 
     Parameters
@@ -68,6 +46,7 @@ class PairwisePotential(Potential):
 
     form: PairForm
     default_layout = "edges"
+    pads_pairs = True
 
     def __init__(
         self,
@@ -84,7 +63,7 @@ class PairwisePotential(Potential):
 
     # -- hooks ---------------------------------------------------------------
     @abc.abstractmethod
-    def element_parameters(  # type: ignore[override]
+    def element_parameters(
         self,
         elements: np.ndarray,
     ) -> PairParameters:
@@ -128,19 +107,19 @@ class PairwisePotential(Potential):
         if with_derivative:
             derivative = form.d_energy_dr(r_safe, mixed)
         if self.smooth:
-            switch = _switch(r_safe, cutoff)
+            switch, d_switch = quintic_switch(
+                r_safe, _SWITCH_START * cutoff, cutoff
+            )
             if with_derivative:
                 # ``value`` already contains the shift subtraction (if any).
-                derivative = derivative * switch + value * _switch_derivative(
-                    r_safe, cutoff
-                )
+                derivative = derivative * switch + value * d_switch
             value = value * switch
         value = do("where", inside, value, 0.0)
         if with_derivative:
             derivative = do("where", inside, derivative / r_safe, 0.0)
         return view, value, derivative
 
-    def per_atom_energy(  # type: ignore[override]
+    def per_atom_energy(
         self, system: System, nbrs: Neighbors, params: PairParameters
     ) -> Any:
         view, value, _ = self._pairs(
@@ -148,7 +127,7 @@ class PairwisePotential(Potential):
         )
         return 0.5 * view.to_atoms(value)
 
-    def analytic(  # type: ignore[override]
+    def analytic(
         self,
         system: System,
         nbrs: Neighbors,

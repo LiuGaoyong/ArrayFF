@@ -89,9 +89,7 @@ def _salt(rattle=0.0):
 
 
 def _point_charge_energy(calc, atoms, charges):
-    arrays, static = calc._setup(atoms)
-    matrix, _ = calc._matrix(arrays.positions, arrays.cell, arrays, static)
-    return 0.5 * charges @ np.asarray(matrix) @ charges
+    return 0.5 * charges @ calc.hardness_matrix(atoms) @ charges
 
 
 def test_shielded_periodic_warns_once():

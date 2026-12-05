@@ -51,6 +51,76 @@ def test_energy_and_forces_add():
     )
 
 
+def test_shared_neighbor_table_matches_separate_evaluations():
+    from ase.build import bulk
+
+    from arrayff.models import EMT
+
+    atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.05, seed=1)
+    short = LennardJones(cutoff=5.0, sigma=2.4, epsilon=0.1)
+    long = LennardJones(cutoff=8.0, sigma=2.4, epsilon=0.05)
+    composite = short + long + EMT()
+    energy, forces = composite.energy_and_forces(atoms)
+    ref_e = short.energy(atoms) + long.energy(atoms) + EMT().energy(atoms)
+    ref_f = (
+        short.energy_and_forces(atoms)[1]
+        + long.energy_and_forces(atoms)[1]
+        + EMT().energy_and_forces(atoms)[1]
+    )
+    assert energy == pytest.approx(ref_e, rel=1e-12)
+    np.testing.assert_allclose(forces, ref_f, atol=1e-8)
+    assert composite._shared is not None
+
+
+def _shared_case(**options):
+    from ase.build import bulk
+
+    from arrayff.models import EMT
+
+    atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.05, seed=1)
+    parts = (
+        LennardJones(cutoff=5.0, sigma=2.4, epsilon=0.1, **options),
+        EMT(**options),
+    )
+    return atoms, parts
+
+
+@pytest.mark.parametrize("layout", ["edges", "padded"])
+def test_shared_table_on_torch_backend(layout):
+    pytest.importorskip("torch")
+    atoms, parts = _shared_case(backend="torch")
+    parts[0].layout = layout
+    composite = parts[0] + parts[1]
+    energy, forces = composite.energy_and_forces(atoms)
+    _, reference = _shared_case()
+    ref_e = sum(part.energy(atoms) for part in reference)
+    ref_f = sum(part.energy_and_forces(atoms)[1] for part in reference)
+    assert energy == pytest.approx(ref_e, rel=1e-10)
+    np.testing.assert_allclose(forces, ref_f, atol=1e-8)
+
+
+def test_shared_views_follow_wraps_and_rebuilds():
+    atoms, parts = _shared_case()
+    composite = parts[0] + parts[1]
+    composite.energy(atoms)
+    view = composite._views[id(parts[0])]
+    composite.energy(atoms)
+    assert composite._views[id(parts[0])] is view  # reused, not refiltered
+    for moved in (
+        # A wrap fixes the shared shifts in place: views must be refreshed.
+        lambda a: (a.positions.__setitem__(0, a.positions[0] + a.cell[0])),
+        # A real move beyond skin/2 rebuilds the shared table.
+        lambda a: a.positions.__setitem__((1, 0), a.positions[1, 0] + 0.6),
+    ):
+        moved(atoms)
+        atoms.wrap()
+        _, fresh = _shared_case()
+        expected = sum(part.energy(atoms) for part in fresh)
+        assert composite.energy(atoms) == pytest.approx(expected, rel=1e-12)
+
+
 def test_composite_flatten_and_sum():
     lj = _lj()
     qeq = QEq(chi=4.5, J=12.0)
@@ -87,3 +157,35 @@ def test_calculator_drives_composite():
     assert np.isfinite(energy)
     assert atoms.calc.results["charges"].shape == (3,)
     assert atoms.get_forces().shape == (3, 3)
+
+
+def test_shared_table_with_mixed_skins_stays_exact():
+    """The shared table follows the smallest skin of the components.
+
+    With the largest skin, MEAM (skin 0.2) kept pruned triplets after moves
+    far beyond its own skin and its energy went wrong by ~100 eV.
+    """
+    from ase.build import bulk
+
+    from arrayff.models.meam import MEAM
+    from arrayff.models.pairwise.lj import LennardJones
+
+    data = "src/tests/data/meam/"
+    lib, cu = data + "library.meam", data + "Cu.meam"
+    props = ("energy", "forces", "stress")
+    atoms = bulk("Cu", "fcc", a=3.4, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.35, seed=1)
+    both = MEAM(lib, cu, ("Cu",), skin=0.2) + LennardJones(
+        epsilon=0.0, sigma=2.3, cutoff=3.0, skin=2.0
+    )
+    both.evaluate(atoms, properties=props)
+    start = atoms.positions.copy()
+    rng = np.random.default_rng(5)
+    for _ in range(3):
+        step = rng.normal(size=start.shape)
+        step *= 0.99 / np.linalg.norm(step, axis=1)[:, None]
+        atoms.positions = start + step
+        got = both.evaluate(atoms, properties=props)
+        ref = MEAM(lib, cu, ("Cu",), skin=0.0).evaluate(atoms, properties=props)
+        for name in props:
+            np.testing.assert_allclose(got[name], ref[name], atol=1e-10)

@@ -63,3 +63,26 @@ def test_stress_requires_periodic_cell():
     molecule = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]])
     with pytest.raises(ValueError, match="periodic"):
         LennardJones(cutoff=8.0, sigma=3.4, epsilon=0.01).stress(molecule)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_joint_forces_and_stress_match_separate_passes(backend):
+    # Forces and stress requested together share one reverse pass.
+    pytest.importorskip("torch" if backend == "torch" else "autograd")
+    atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.05, seed=1)
+    atoms.set_cell(atoms.cell * [1.0, 1.02, 0.99], scale_atoms=True)
+    model = EMT(backend=backend)
+    joint = model.evaluate(
+        atoms, properties=("energy", "forces", "stress"), method="autodiff"
+    )
+    forces = model.evaluate(
+        atoms, properties=("energy", "forces"), method="autodiff"
+    )
+    stress = model.evaluate(atoms, properties=("stress",), method="autodiff")
+    np.testing.assert_allclose(joint["energy"], forces["energy"], atol=1e-12)
+    np.testing.assert_allclose(joint["forces"], forces["forces"], atol=1e-12)
+    np.testing.assert_allclose(joint["stress"], stress["stress"], atol=1e-12)
+    np.testing.assert_allclose(
+        joint["stress"], EMT().stress(atoms, method="analytic"), atol=1e-10
+    )

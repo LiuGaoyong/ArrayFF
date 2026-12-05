@@ -8,7 +8,7 @@ Repository = "https://github.com/LiuGaoyong/ArrayFF"
 Issues = "https://github.com/LiuGaoyong/ArrayFF/issues/"
 [project]
 name = "arrayff"
-version = "0.1.0"
+version = "0.2.0"
 readme = "README.md"
 description = "The Force Field Library Based on Multiple Array Backends like NumPy, PyTorch and JAX."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]
@@ -25,6 +25,9 @@ classifiers = [
     "Intended Audience :: Science/Research",
 ]
 dependencies = ["numpy", "ase>=3.23", "scipy>=1.6"]
+
+[project.scripts]
+arrayff = "arrayff.cli:main"
 
 [project.optional-dependencies]
 autograd = ["autograd>=1.6"]
@@ -49,6 +52,7 @@ dev = [
     "jupyterlab",
     "chemiscope",
     # "playwright>=1.52", # chemiscope [headless]
+    "vesin",
     "autograd>=1.6",
     "autoray>=0.6",
     "nglview",
@@ -56,7 +60,25 @@ dev = [
     "torch>=2.10",
     "matscipy",
     "scikit-learn>=1.5",
+    "pyright>=1.1.390",
 ]
+
+[tool.pyright]
+include = ["src/arrayff"]
+typeCheckingMode = "basic"
+pythonVersion = "3.12"
+reportMissingImports = false
+reportMissingModuleSource = false
+# basic mode still flags unannotated numerical code and torch's partial
+# stubs.  Those stay visible as warnings; the job fails on errors.
+reportAttributeAccessIssue = "warning"
+reportArgumentType = "warning"
+reportOptionalSubscript = "warning"
+reportOptionalMemberAccess = "warning"
+reportOptionalIterable = "warning"
+reportOperatorIssue = "warning"
+reportAssignmentType = "warning"
+reportCallIssue = "warning"
 
 # uv config
 [tool.uv]
@@ -80,6 +102,9 @@ filterwarnings = [
 ]
 addopts = "--maxfail=1 -rf" # exit after 1 failures, report fail info
 testpaths = ["src/tests"]
+markers = [
+    "slow: JAX compilation or external LAMMPS runs (deselect with -m 'not slow')",
+]
 
 # ruff config
 [tool.ruff]

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses as dc
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 
@@ -23,15 +24,74 @@ PairTable = NeighborEdgeList | NeighborPaddedTable
 
 @dc.dataclass(frozen=True)
 class Neighbors:
-    """Neighbour tables of one system (or one batch of systems)."""
+    """Neighbour tables of one system (or one batch of systems).
+
+    Attributes
+    ----------
+    pairs:
+        Directed pairs within the cutoff (both directions).
+    triplets:
+        Optional :class:`~arrayff.neighbors._manybody.TripletList`.
+    quadruplets:
+        Optional :class:`~arrayff.neighbors._manybody.QuadrupletList`.
+    reciprocal:
+        Optional reciprocal lattice data of an Ewald sum.
+    extras:
+        Optional model specific tables (a dataclass of arrays).
+    """
 
     pairs: PairTable
+    triplets: Any = None
+    quadruplets: Any = None
+    reciprocal: Any = None
+    extras: Any = None
 
     @property
     def layout(self) -> str:
         if isinstance(self.pairs, NeighborPaddedTable):
             return "padded"
         return "edges"
+
+    def within(self, cutoff: float, system: Any) -> Neighbors:
+        """Pairs shorter than ``cutoff`` (the skin shell is dropped).
+
+        The filter is a numpy table operation: ``system`` only supplies the
+        geometry and may live on any backend.  The result stays numpy; move
+        it with ``to_backend``.  Many-body tables are cleared, the caller
+        rebuilds them from the filtered pairs.
+        """
+        from arrayff.core.dispatch import to_numpy
+        from arrayff.core.system import System
+        from arrayff.neighbors.pairs import pair_view
+
+        geometry = System(
+            positions=np.asarray(to_numpy(system.positions), dtype=float),
+            species=np.asarray(to_numpy(system.species)),
+            cell=np.asarray(to_numpy(system.cell), dtype=float),
+            elements=system.elements,
+            pbc=system.pbc,
+        )
+        table = _numpy_table(self.pairs)
+        view = pair_view(geometry, table)
+        near = np.asarray(view.r) < float(cutoff)
+        if isinstance(table, NeighborEdgeList):
+            pairs: PairTable = NeighborEdgeList(
+                source=np.asarray(table.source)[near],
+                target=np.asarray(table.target)[near],
+                shift_x=np.asarray(table.shift_x)[near],
+                shift_y=np.asarray(table.shift_y)[near],
+                shift_z=np.asarray(table.shift_z)[near],
+            )
+        else:
+            mask = np.asarray(table.mask, dtype=bool) & near
+            pairs = NeighborPaddedTable(
+                index=np.asarray(table.index),
+                shift=np.asarray(table.shift),
+                mask=mask,
+            )
+        return dc.replace(
+            self, pairs=pairs, triplets=None, quadruplets=None
+        )
 
 
 def _numpy_table(table: PairTable) -> PairTable:

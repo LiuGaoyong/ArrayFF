@@ -25,6 +25,7 @@ __all__ = [
     "available_potentials",
     "build_potential",
     "get_potential",
+    "has_torch",
     "parse_spec",
     "register_potential",
     "resolve",
@@ -75,19 +76,29 @@ _BUILTINS: dict[str, Entry] = {
     ),
     "emt": Entry(f"{_M}.emt.emt:EMT", torch=f"{_M}.emt._torch:EMTTorch"),
     "eam": Entry(f"{_M}.eam.eam:EAM", torch=f"{_M}.eam._torch:EAMTorch"),
-    "qeq": Entry(f"{_M}.electrostatics.qeq:QEq", kind="charge"),
-    "eem": Entry(
-        f"{_M}.electrostatics.placeholders:EEM",
+    "qeq": Entry(
+        f"{_M}.electrostatics.qeq:QEq",
+        torch=f"{_M}.electrostatics._torch:QEqTorch",
         kind="charge",
-        implemented=False,
+    ),
+    "eem": Entry(
+        f"{_M}.electrostatics.eem:EEM",
+        torch=f"{_M}.electrostatics._torch:EEMTorch",
+        kind="charge",
     ),
     "pqeq": Entry(
-        f"{_M}.electrostatics.placeholders:PQEq",
+        f"{_M}.electrostatics.pqeq:PQEq",
+        torch=f"{_M}.electrostatics._torch:PQEqTorch",
         kind="charge",
-        implemented=False,
     ),
-    "meam": Entry(f"{_M}.placeholders:MEAM", implemented=False),
-    "uf3": Entry(f"{_M}.placeholders:UF3", implemented=False),
+    "meam": Entry(
+        f"{_M}.meam.meam:MEAM", torch=f"{_M}.meam._torch:MEAMTorch"
+    ),
+    "reaxff": Entry(
+        f"{_M}.reaxff.model:ReaxFF", torch=f"{_M}.reaxff._torch:ReaxFFTorch"
+    ),
+    "uf2": Entry(f"{_M}.uf.uf3:UF2", torch=f"{_M}.uf._torch:UF2Torch"),
+    "uf3": Entry(f"{_M}.uf.uf3:UF3", torch=f"{_M}.uf._torch:UF3Torch"),
 }
 
 _REGISTRY: dict[str, Entry] = dict(_BUILTINS)
@@ -167,6 +178,11 @@ def resolve(name: str, flavour: str = "target") -> type:
     return _load(target)
 
 
+def has_torch(name: str) -> bool:
+    """Whether ``name`` has a trainable torch implementation."""
+    return _entry(name)[1].torch is not None
+
+
 def parse_spec(spec: str) -> tuple[str, ...]:
     """Split ``"emt+qeq"`` into canonical component names."""
     if not isinstance(spec, str):
@@ -197,17 +213,23 @@ def route_kwargs(
     names: tuple[str, ...],
     kwargs: dict[str, Any],
     flavour: str = "target",
+    *,
+    classes: dict[str, type] | None = None,
+    shared: tuple[str, ...] = SHARED_OPTIONS,
 ) -> dict[str, dict[str, Any]]:
     """Split ``kwargs`` into one keyword dictionary per component.
 
-    * :data:`SHARED_OPTIONS` go to every component whose constructor accepts
-      them (QEq has no ``skin``, the KIM Lennard-Jones model no ``cutoff``
-      broadcast, ...).
+    * ``shared`` options (:data:`SHARED_OPTIONS` by default) go to every
+      component whose constructor accepts them (QEq has no ``skin``, the
+      KIM Lennard-Jones model no ``cutoff`` broadcast, ...).
     * ``name={...}`` holds the options of component ``name``.
     * A single component may also take its options directly.
+
+    ``classes`` overrides the class looked up for a component (by default
+    the ``flavour`` entry of the registry).
     """
     kwargs = dict(kwargs)
-    shared = {k: kwargs.pop(k) for k in SHARED_OPTIONS if k in kwargs}
+    common = {k: kwargs.pop(k) for k in shared if k in kwargs}
     nested: dict[str, dict[str, Any]] = {}
     for name in names:
         if name in kwargs and isinstance(kwargs[name], dict):
@@ -220,14 +242,15 @@ def route_kwargs(
     routed: dict[str, dict[str, Any]] = {}
     for name in names:
         own = nested.get(name, kwargs if len(names) == 1 else {})
-        accepted, variadic = _accepted(resolve(name, flavour))
+        cls = (classes or {}).get(name) or resolve(name, flavour)
+        accepted, variadic = _accepted(cls)
         unknown = set(own) - accepted
         if unknown and not variadic:
             raise TypeError(
                 f"{name!r} does not accept {sorted(unknown)}; accepted "
                 f"options: {sorted(accepted)}"
             )
-        options = {k: v for k, v in shared.items() if variadic or k in accepted}
+        options = {k: v for k, v in common.items() if variadic or k in accepted}
         options.update(own)
         routed[name] = options
     return routed

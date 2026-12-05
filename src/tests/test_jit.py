@@ -74,6 +74,31 @@ def test_numpy_jit_runs_eagerly_without_warning():
 
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")
 @pytest.mark.parametrize("backend", ["torch", "jax"])
+def test_jit_forces_and_stress_share_one_kernel(backend):
+    """Autodiff forces + stress under jit come from one compiled pass."""
+    pytest.importorskip(backend)
+    if backend == "jax":
+        enable_x64()
+    _allow_trace_warnings(backend)
+    atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.05, seed=1)
+    kwargs = dict(cutoff=8.0, sigma=3.405, epsilon=0.01032, shift=True)
+    props = ("energy", "forces", "stress")
+    eager = LennardJones(backend=backend, **kwargs).evaluate(
+        atoms, properties=props, method="autodiff"
+    )
+    jitted = LennardJones(backend=backend, jit=True, **kwargs)
+    result = jitted.evaluate(atoms, properties=props, method="autodiff")
+    assert result["energy"] == pytest.approx(eager["energy"], rel=1e-12)
+    for name in props[1:]:
+        np.testing.assert_allclose(result[name], eager[name], atol=1e-9)
+    # One compiled kernel: no separate force and stress kernels.
+    assert len(jitted._evaluator._cache) == 1
+    _compiled(jitted, backend)
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+@pytest.mark.parametrize("backend", ["torch", "jax"])
 def test_emt_jit_matches_eager(backend):
     pytest.importorskip(backend)
     if backend == "jax":
