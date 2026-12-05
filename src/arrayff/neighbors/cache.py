@@ -8,6 +8,7 @@ and alchemical moves keep their table.
 from __future__ import annotations
 
 import hashlib
+from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any, TypeVar
 
@@ -31,6 +32,9 @@ class NeighborCache[T]:
         if skin < 0.0:
             raise ValueError("skin must be non-negative")
         self.skin = float(skin)
+        #: Exact-geometry LRU memo (see :meth:`memoize`); ``None`` = off.
+        self._memo: OrderedDict[str, Any] | None = None
+        self._memo_size = 0
         self._key: tuple | None = None
         self._positions: np.ndarray | None = None
         self._value: T | None = None
@@ -56,6 +60,8 @@ class NeighborCache[T]:
         options: tuple[Any, ...] = (),
     ) -> T:
         """Return the cached table or ``build(cutoff + skin)``."""
+        if self._memo is not None:
+            return self._memo_get(atoms, cutoff, build, options)
         key = (self.geometry_key(atoms), float(cutoff), self.skin, options)
         positions = np.asarray(atoms.positions, dtype=np.float64)
         if (
@@ -87,11 +93,58 @@ class NeighborCache[T]:
         self.version += 1
         return value
 
+    def memoize(self, size: int) -> None:
+        """Keep up to ``size`` tables keyed on the exact geometry.
+
+        Meant for training, where a fixed set of structures is visited
+        every epoch: the single Verlet entry would be rebuilt for every
+        structure.  In memo mode a table is reused only for bitwise
+        identical positions, cell, periodicity and species, and it is
+        never patched in place, so no entry can go stale.  ``size=0``
+        returns to the single-entry Verlet cache.
+        """
+        if size < 0:
+            raise ValueError("size must be non-negative")
+        self._memo_size = int(size)
+        self._memo = OrderedDict() if size > 0 else None
+        self.clear()
+
+    @property
+    def memoizing(self) -> bool:
+        return self._memo is not None
+
+    def _memo_get(
+        self,
+        atoms: Atoms,
+        cutoff: float,
+        build: Callable[[float], T],
+        options: tuple[Any, ...],
+    ) -> T:
+        assert self._memo is not None
+        digest = hashlib.blake2b(digest_size=16)
+        digest.update(self.geometry_key(atoms).encode())
+        digest.update(np.asarray(atoms.positions, np.float64).tobytes())
+        digest.update(np.asarray(atoms.numbers, np.int64).tobytes())
+        digest.update(repr((float(cutoff), self.skin, options)).encode())
+        key = digest.hexdigest()
+        value = self._memo.get(key)
+        if value is not None:
+            self._memo.move_to_end(key)
+            return value
+        value = build(float(cutoff) + self.skin)
+        self._memo[key] = value
+        while len(self._memo) > self._memo_size:
+            self._memo.popitem(last=False)
+        self.version += 1
+        return value
+
     def clear(self) -> None:
         self._key = None
         self._positions = None
         self._value = None
         self._drift = 0.0
+        if self._memo is not None:
+            self._memo.clear()
 
 
 def _displacement_and_wrap(

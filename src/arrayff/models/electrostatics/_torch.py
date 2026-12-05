@@ -15,6 +15,7 @@ import torch
 from torch import nn
 
 from arrayff.models._torch import TorchPotential
+from arrayff.models.base import Capabilities
 from arrayff.models.electrostatics.charges.base import per_element
 from arrayff.models.electrostatics.eem import EEM
 from arrayff.models.electrostatics.pqeq import PQEq
@@ -159,61 +160,37 @@ class EEMTorch(_ChargeTorch, EEM):
         self._init_placement(dtype, device)
 
 
-class _PQEqParameterEnergy(torch.autograd.Function):
-    """Numpy PQEq energy with exact parameter gradients.
-
-    The energy is minimised over the charges (with the total-charge
-    constraint) and the shell displacements, so by the envelope theorem its
-    parameter derivatives are the explicit partials at the minimum::
-
-        dE/dchi_e = sum_{a in e} q_a
-        dE/dJ_e   = sum_{a in e} q_a^2 / 2
-        dE/dK_e   = sum_{a in e} |u_a|^2 / 2
-
-    ``J`` and ``K_s`` are stored as logarithms, which adds a factor of the
-    parameter itself.  One relaxation per forward pass, none in backward.
-    """
-
-    @staticmethod
-    def forward(ctx, chi, raw_j, raw_spring, model, atoms):
-        model._install(chi, raw_j, raw_spring)
-        result = PQEq.evaluate(
-            model,
-            atoms,
-            properties=("energy", "charges", "shell_displacements"),
-        )
-        slot = {z: k for k, z in enumerate(model.elements)}
-        owner = np.array([slot[int(z)] for z in atoms.numbers])
-        size = len(model.elements)
-        charges = np.asarray(result["charges"], dtype=float)
-        squared = np.sum(
-            np.asarray(result["shell_displacements"], dtype=float) ** 2,
-            axis=1,
-        )
-        sums = [
-            np.bincount(owner, weights=values, minlength=size)
-            for values in (charges, 0.5 * charges**2, 0.5 * squared)
-        ]
-        d_chi, d_j, d_spring = (chi.new_tensor(values) for values in sums)
-        ctx.save_for_backward(
-            d_chi, d_j * torch.exp(raw_j), d_spring * torch.exp(raw_spring)
-        )
-        return chi.new_tensor(float(result["energy"]))
-
-    @staticmethod
-    def backward(ctx, grad):
-        d_chi, d_raw_j, d_raw_spring = ctx.saved_tensors
-        return grad * d_chi, grad * d_raw_j, grad * d_raw_spring, None, None
-
-
 class PQEqTorch(PQEq, TorchPotential):
     """PQEq with trainable ``chi``, ``J`` and ``K_s``.
 
-    The charge and shell solve stays in numpy.  The energy's gradients with
-    respect to the three parameter vectors are exact (envelope theorem, see
-    :class:`_PQEqParameterEnergy`).  ``radius`` and the core charge stay
+    The charge and shell relaxation runs in numpy on the current parameter
+    values; :meth:`total_energy` then rebuilds the energy in torch at the
+    relaxed charges and shells.  By the envelope theorem the energy
+    gradients with respect to the parameters are exact.  Forces and stress
+    come from autodiff at fixed charges and shells.
+
+    With ``implicit=True`` (default) the relaxed state ``x* = (q, u)`` is
+    handed over as ``x* + S (theta - theta.detach())``: the value is
+    unchanged, and ``S = dx*/dtheta`` comes from the implicit function
+    theorem on the stationarity conditions, i.e. the bordered (KKT) system
+    ``[[H, c], [c^T, 0]] [S; dmu] = [-B; 0]`` with ``H = d2E/dx2``,
+    ``B = d2E/dx dtheta`` and ``c`` the total-charge constraint.  Force and
+    stress gradients with respect to the parameters then include the
+    charge and shell response.  ``H`` is a dense ``4N x 4N`` matrix built
+    by autodiff, so this costs ``O(N^3)`` per structure; it is skipped when
+    gradients are disabled.  ``implicit=False`` hands ``x*`` over as a
+    constant (explicit terms only).  ``radius`` and the core charge stay
     fixed.
     """
+
+    # Autodiff forces keep the (explicit) graph to the parameters, which
+    # force matching needs; the numpy envelope forces would be constants.
+    capabilities = Capabilities(
+        analytic_forces=False,
+        analytic_stress=False,
+        produces_charges=True,
+        batched=False,
+    )
 
     def __init__(
         self,
@@ -226,10 +203,19 @@ class PQEqTorch(PQEq, TorchPotential):
         *,
         lam: float = 0.5,
         q_total: float = 0.0,
+        field: tuple[float, float, float] | None = None,
+        solver_method: str = "cg",
+        tol: float = 1e-10,
+        max_iter: int = 100,
+        ewald_accuracy: float = 1e-8,
+        ewald_cutoff: float = 8.0,
+        site_skin: float = 0.0,
+        implicit: bool = True,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
         nn.Module.__init__(self)
+        self.implicit = bool(implicit)
         PQEq.__init__(
             self,
             chi,
@@ -239,7 +225,14 @@ class PQEqTorch(PQEq, TorchPotential):
             charge,
             lam=lam,
             q_total=q_total,
-            backend="numpy",
+            field=field,
+            solver_method=solver_method,
+            tol=tol,
+            max_iter=max_iter,
+            ewald_accuracy=ewald_accuracy,
+            ewald_cutoff=ewald_cutoff,
+            site_skin=site_skin,
+            backend="torch",
             dtype=dtype,
         )
         self.elements = sorted(int(z) for z in species)
@@ -271,19 +264,87 @@ class PQEqTorch(PQEq, TorchPotential):
             z: float(stiffness[i]) for i, z in enumerate(self.elements)
         }
 
-    def energy(self, atoms, *, method: str | None = None) -> Any:
-        trainable = (
-            self.chi_param.requires_grad
-            or self.raw_J.requires_grad
-            or self.raw_spring.requires_grad
-        )
-        if trainable and torch.is_grad_enabled():
-            return _PQEqParameterEnergy.apply(
-                self.chi_param, self.raw_J, self.raw_spring, self, atoms
+    def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
+        found = [int(z) for z in elements]
+        if not set(found) <= set(self.elements):
+            raise ValueError(
+                f"PQEqTorch was built for elements {self.elements}, got "
+                f"{found}"
             )
-        self._install(self.chi_param, self.raw_J, self.raw_spring)
-        return PQEq.energy(self, atoms, method=method)
+        index = [self.elements.index(z) for z in found]
+        params = PQEq.element_parameters(self, elements)
+        params["chi"] = self.chi_param[index]
+        params["hardness"] = torch.exp(self.raw_J[index])
+        params["spring"] = torch.exp(self.raw_spring[index])
+        return params
 
-    def evaluate(self, atoms, *, properties=("energy",), method=None):
+    def _context(self, atoms):
+        # relax() reads the numpy tables; sync them with the parameters.
         self._install(self.chi_param, self.raw_J, self.raw_spring)
-        return PQEq.evaluate(self, atoms, properties=properties, method=method)
+        system, nbrs, params = PQEq._context(self, atoms)
+        if self.implicit and torch.is_grad_enabled():
+            params = self._implicit_state(system, nbrs, params)
+        return system, nbrs, params
+
+    def _implicit_state(self, system, nbrs, params) -> dict[str, Any]:
+        """Attach ``dx*/dtheta`` to the relaxed charges and shells.
+
+        Returns ``params`` with ``charges`` / ``displacement`` replaced by
+        ``x* + S (theta - theta.detach())``, equal in value to ``x*``, so
+        any derivative with respect to the parameters picks up the
+        response ``S`` of the joint minimum.
+        """
+        thetas = [
+            p
+            for p in (self.chi_param, self.raw_J, self.raw_spring)
+            if p.requires_grad
+        ]
+        if not thetas:
+            return params
+        charges = params["charges"]
+        displacement = params["displacement"]
+        n = int(charges.shape[0])
+        size = 4 * n
+        state = torch.cat([charges, displacement.reshape(-1)])
+        state = state.detach().clone().requires_grad_(True)
+        # Fresh parameter tables: the double backward below frees the
+        # saved tensors of its graph, which must not be the graph of
+        # ``params`` that the caller differentiates afterwards.
+        trial = dict(params)
+        trial.update(self.element_parameters(system.elements))
+        trial["charges"] = state[:n]
+        trial["displacement"] = state[n:].reshape(n, 3)
+        with torch.enable_grad():
+            energy = self.total_energy(system, nbrs, trial).sum()
+            (gradient,) = torch.autograd.grad(
+                energy, state, create_graph=True
+            )
+            rows = torch.autograd.grad(
+                gradient,
+                [state, *thetas],
+                grad_outputs=torch.eye(
+                    size, dtype=state.dtype, device=state.device
+                ),
+                is_grads_batched=True,
+                allow_unused=True,
+                materialize_grads=True,
+            )
+        hessian = rows[0]
+        mixed = torch.cat([r.reshape(size, -1) for r in rows[1:]], dim=1)
+        # Bordered system: H S + c dmu = -B, c^T S = 0 (q_total fixed).
+        constraint = torch.zeros(size, dtype=state.dtype, device=state.device)
+        constraint[:n] = 1.0
+        bordered = torch.zeros(
+            (size + 1, size + 1), dtype=state.dtype, device=state.device
+        )
+        bordered[:size, :size] = 0.5 * (hessian + hessian.T)
+        bordered[:size, size] = constraint
+        bordered[size, :size] = constraint
+        rhs = torch.cat([-mixed, mixed.new_zeros((1, mixed.shape[1]))])
+        sensitivity = torch.linalg.solve(bordered, rhs)[:size].detach()
+        theta = torch.cat([p.reshape(-1) for p in thetas])
+        delta = sensitivity @ (theta - theta.detach())
+        out = dict(params)
+        out["charges"] = charges + delta[:n]
+        out["displacement"] = displacement + delta[n:].reshape(n, 3)
+        return out

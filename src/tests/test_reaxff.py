@@ -202,7 +202,124 @@ def test_torch_module_matches_and_trains():
     loss = out["energy"].sum() ** 2 + (out["forces"] ** 2).sum()
     loss.backward()
     module = model.component("reaxff")
-    assert float(module.tables["pair"]["De_s"].grad.abs().sum()) > 0.0
-    assert float(module.tables["atom"]["chi"].grad.abs().sum()) > 0.0
-    assert float(module.general.grad.abs().sum()) > 0.0
+    for section in ("general", "atom", "bond", "angle"):
+        gradient = module.ffield_params[section].grad
+        assert float(gradient.abs().sum()) > 0.0, section
     _ = torch
+
+
+def test_ffield_write_read_round_trip(tmp_path):
+    from arrayff.io.reaxff_ffield import read_ffield, write_ffield
+
+    original = read_ffield(FFIELD)
+    path = tmp_path / "ffield.out"
+    write_ffield(original, path)
+    again = read_ffield(path)
+    np.testing.assert_array_equal(again.general, original.general)
+    assert again.elements == original.elements
+    for name in ("atoms", "bonds", "offdiagonal", "torsions", "hbonds"):
+        assert getattr(again, name) == getattr(original, name), name
+    assert again.angles == original.angles
+    reference = ReaxFF(FFIELD).energy(_atoms("ch3ch2oh"))
+    assert ReaxFF(path).energy(_atoms("ch3ch2oh")) == pytest.approx(
+        reference, rel=1e-14, abs=1e-12
+    )
+
+
+def _perturbed_module(**kwargs):
+    torch = pytest.importorskip("torch")
+    from arrayff.models.reaxff._torch import ReaxFFTorch
+
+    module = ReaxFFTorch(FFIELD, [1, 6, 8], **kwargs)
+    generator = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for parameter in module.ffield_params.values():
+            noise = torch.randn(
+                parameter.shape, generator=generator, dtype=parameter.dtype
+            )
+            parameter.mul_(1.0 + 1e-3 * noise)
+    return module
+
+
+def test_reaxff_torch_untrained_matches_reaxff():
+    pytest.importorskip("torch")
+    from arrayff.models.reaxff._torch import ReaxFFTorch
+
+    atoms = _atoms("ch3ch2oh")
+    props = ("energy", "forces", "charges")
+    reference = ReaxFF(FFIELD).evaluate(atoms, properties=props)
+    result = ReaxFFTorch(FFIELD, [1, 6, 8]).evaluate(atoms, properties=props)
+    assert result["energy"] == pytest.approx(reference["energy"], abs=1e-10)
+    for name in props[1:]:
+        np.testing.assert_allclose(result[name], reference[name], atol=1e-10)
+
+
+def test_reaxff_torch_export_reproduces_module(tmp_path):
+    """A trained state written to ffield and read back gives the same model."""
+    from arrayff.io.reaxff_ffield import write_ffield
+
+    module = _perturbed_module()
+    path = tmp_path / "trained.ffield"
+    write_ffield(module.as_parameters(), path)
+    for name in ("ch3ch2oh", "water_dimer", "mixture"):
+        atoms = _atoms(name)
+        expected = module.evaluate(atoms, properties=("energy", "forces"))
+        exported = ReaxFF(path).evaluate(atoms, properties=("energy", "forces"))
+        assert exported["energy"] == pytest.approx(
+            expected["energy"], rel=1e-12, abs=1e-10
+        ), name
+        np.testing.assert_allclose(
+            exported["forces"], expected["forces"], atol=1e-9, err_msg=name
+        )
+
+
+def test_reaxff_torch_steps_leave_its_force_field_untouched():
+    """In-place parameter updates must not rewrite ``module.forcefield``.
+
+    Regression: the general parameters once shared memory with the parsed
+    file, so a step silently moved the frozen taper radius ``swb`` too.
+    """
+    from arrayff.io.reaxff_ffield import read_ffield
+
+    pristine = read_ffield(FFIELD)
+    module = _perturbed_module()
+    np.testing.assert_array_equal(module.forcefield.general, pristine.general)
+    for symbol in ("C", "H", "O"):
+        assert module.forcefield.atoms[symbol] == pristine.atoms[symbol]
+    assert module.forcefield.bonds == pristine.bonds
+
+
+def test_reaxff_torch_parameter_gradients_match_finite_differences():
+    import torch
+
+    module = _perturbed_module(charges="none")
+    atoms = _atoms("ch3ch2oh")
+
+    def energy() -> torch.Tensor:
+        return module(atoms)
+
+    names = list(module.ffield_params)
+    grads = torch.autograd.grad(
+        energy(), [module.ffield_params[n] for n in names]
+    )
+    checked = 0
+    for name, gradient in zip(names, grads):
+        flat = module.ffield_params[name].view(-1)
+        order = torch.argsort(gradient.view(-1).abs(), descending=True)
+        for index in order[:3].tolist():
+            original = float(flat[index].detach())
+            step = 1e-6 * max(1.0, abs(original))
+            with torch.no_grad():
+                flat[index] = original + step
+            high = float(energy().detach())
+            with torch.no_grad():
+                flat[index] = original - step
+            low = float(energy().detach())
+            with torch.no_grad():
+                flat[index] = original
+            numeric = (high - low) / (2.0 * step)
+            assert float(gradient.view(-1)[index]) == pytest.approx(
+                numeric, rel=1e-5, abs=1e-6
+            ), (name, index)
+            checked += abs(numeric) > 1e-6
+    assert checked >= 15

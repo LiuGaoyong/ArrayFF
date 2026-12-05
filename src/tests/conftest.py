@@ -18,6 +18,7 @@ _LAMMPS = (
     "test_meam.py::test_rattled_",
     "test_meam.py::test_nickel_",
     "test_meam.py::test_large_rattled_cell_matches_lammps",
+    "test_meam.py::test_trained_meam_export_matches_lammps",
 )
 
 

@@ -14,14 +14,15 @@ same ``chi``, ``J`` and pair exponent.
 
 from __future__ import annotations
 
-from typing import Any
-
 import math
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 from ase import Atoms
 
-from arrayff.core.dispatch import to_numpy
+from arrayff.core import ad
+from arrayff.core.dispatch import do, to_numpy
 from arrayff.core.exceptions import ScopeError
 from arrayff.core.system import System
 from arrayff.models.base import Capabilities, Potential
@@ -29,6 +30,7 @@ from arrayff.models.electrostatics.charges.base import per_element
 from arrayff.models.electrostatics.kernels import KE, PairGaussianKernel
 from arrayff.models.electrostatics.solvers import DirectSolver, EwaldSolver
 from arrayff.neighbors._table import NeighborEdgeList
+from arrayff.neighbors.cache import NeighborCache
 from arrayff.neighbors.container import Neighbors
 
 __all__ = ["PQEQ_PARAMETERS", "PQEq"]
@@ -85,6 +87,33 @@ def _cg(
     return solution
 
 
+#: Number of ``(s, y)`` pairs kept by the shell L-BFGS.
+_LBFGS_MEMORY = 8
+
+
+def _lbfgs_direction(
+    gradient: np.ndarray,
+    hessian: np.ndarray,
+    history: list[tuple[np.ndarray, np.ndarray, float]],
+) -> np.ndarray:
+    """L-BFGS two-loop step ``H^-1 g`` with a per-atom 3x3 ``H0``.
+
+    ``history`` holds ``(s, y, 1 / (s . y))`` pairs, oldest first.  With an
+    empty history this is the preconditioned Newton step.
+    """
+    r = gradient.ravel().copy()
+    alphas = []
+    for s, y, rho in reversed(history):
+        a = rho * float(s @ r)
+        alphas.append(a)
+        r -= a * y
+    r = np.linalg.solve(hessian, r.reshape(-1, 3)[..., None])[..., 0].ravel()
+    for (s, y, rho), a in zip(history, reversed(alphas), strict=True):
+        b = rho * float(y @ r)
+        r += (a - b) * s
+    return r.reshape(gradient.shape)
+
+
 def _kernel_derivatives(
     beta: float, distance: float
 ) -> tuple[float, float, float]:
@@ -130,6 +159,20 @@ def _kernel_derivatives_array(
     return value, first, second
 
 
+def _smooth_erf_over_r(beta: Any, squared: Any) -> Any:
+    """``erf(beta r) / r`` of ``r = sqrt(squared)``, any backend.
+
+    Below ``r = 1e-8`` the series ``2 beta / sqrt(pi) (1 - (beta r)^2 / 3)``
+    replaces it; ``where`` keeps the masked branch finite so gradients stay
+    defined at ``r = 0``.
+    """
+    near = squared < 1e-16
+    distance = do("sqrt", do("where", near, squared * 0.0 + 1.0, squared))
+    exact = do("scipy.special.erf", beta * distance) / distance
+    series = 2.0 * beta / _SQRT_PI * (1.0 - beta**2 * squared / 3.0)
+    return do("where", near, series, exact)
+
+
 class PQEq(Potential[dict[str, Any]]):
     """Core–shell PQEq.
 
@@ -172,6 +215,7 @@ class PQEq(Potential[dict[str, Any]]):
         max_iter: int = 100,
         ewald_accuracy: float = 1e-8,
         ewald_cutoff: float = 8.0,
+        site_skin: float = 0.0,
         backend: str = "numpy",
         dtype: Any = None,
         device: Any = None,
@@ -210,6 +254,15 @@ class PQEq(Potential[dict[str, Any]]):
         self._direct = DirectSolver()
         self._warm: np.ndarray | None = None
         self.shell_displacements = np.zeros((0, 3))
+        self.site_skin = float(site_skin)
+        # Cache of the 2N core/shell pair table, keyed on the ghost
+        # geometry.  ``skin=0`` only reuses a bitwise-identical geometry,
+        # which already happens within one relax() iteration (the shell
+        # step and the line search's accepted trial share a displacement);
+        # a positive ``site_skin`` reuses across nearby displacements too,
+        # at the cost of a few harmless extra real-space pairs within the
+        # skin shell.
+        self._site_neighbors = NeighborCache(self.site_skin)
 
     def _element_data(self, numbers: np.ndarray) -> dict[str, np.ndarray]:
         unique = np.unique(numbers)
@@ -266,7 +319,7 @@ class PQEq(Potential[dict[str, Any]]):
             numbers=numbers, positions=positions, cell=atoms.cell, pbc=atoms.pbc
         )
         periodic = bool(np.asarray(atoms.pbc).all())
-        kernel = PairGaussianKernel(self._radius_table(atoms), self.lam)
+        kernel = self._kernel(np.asarray(atoms.numbers))
         solver = self._ewald if periodic else self._direct
         system = System.from_atoms(ghost)
         params = {
@@ -275,18 +328,30 @@ class PQEq(Potential[dict[str, Any]]):
         }
         cutoff = solver.pair_cutoff(ghost, kernel)
         reciprocal = solver.prepare(ghost, kernel)
-        if cutoff is None:
-            source, target = np.nonzero(~np.eye(2 * n, dtype=bool))
-            zeros = np.zeros(len(source), dtype=np.int64)
-            pairs = NeighborEdgeList(
-                source=source.astype(np.int64),
-                target=target.astype(np.int64),
-                shift_x=zeros,
-                shift_y=zeros.copy(),
-                shift_z=zeros.copy(),
-            )
-        else:
-            pairs = NeighborEdgeList.from_ase(ghost, cutoff)
+
+        def build(radius: float) -> NeighborEdgeList:
+            if cutoff is None:
+                source, target = np.nonzero(~np.eye(2 * n, dtype=bool))
+                zeros = np.zeros(len(source), dtype=np.int64)
+                return NeighborEdgeList(
+                    source=source.astype(np.int64),
+                    target=target.astype(np.int64),
+                    shift_x=zeros,
+                    shift_y=zeros.copy(),
+                    shift_z=zeros.copy(),
+                )
+            return NeighborEdgeList.from_ase(ghost, radius)
+
+        # Cache key: geometry (cell/pbc/2n) plus the cutoff and solver name;
+        # the cutoff only depends on the (fixed) element radii, not on the
+        # displacement, so repeated calls with the same shell positions hit
+        # the cache exactly (skin=0.0 default) instead of rebuilding.
+        pairs = self._site_neighbors.get(
+            ghost,
+            np.inf if cutoff is None else cutoff,
+            build,
+            (solver.name,),
+        )
         source = np.asarray(pairs.source)
         target = np.asarray(pairs.target)
         shift = np.stack(
@@ -310,6 +375,23 @@ class PQEq(Potential[dict[str, Any]]):
             )
         nbrs = Neighbors(pairs=pairs, reciprocal=reciprocal)
         return system, nbrs, kernel, params, solver
+
+    def _site_table(self, atoms: Atoms, displacement: np.ndarray) -> Neighbors:
+        """The 2N-site pair table of :meth:`_ghost`, moved to the backend.
+
+        Only integer indices/shifts and the reciprocal indices move; the
+        positions and cell enter :meth:`total_energy` from ``system``, so
+        the energy stays differentiable in them.
+        """
+        _, nbrs, _, _, _ = self._ghost(atoms, displacement)
+        pairs = nbrs.pairs.to_backend(self.backend, device=self.device)
+        reciprocal = nbrs.reciprocal
+        if reciprocal is not None:
+            reciprocal = type(reciprocal)(
+                kvectors=self._to_backend(reciprocal.kvectors),
+                alpha=reciprocal.alpha,
+            )
+        return Neighbors(pairs=pairs, reciprocal=reciprocal)
 
     def _intra(
         self, atoms: Atoms, displacement: np.ndarray, nbrs: Neighbors
@@ -375,13 +457,15 @@ class PQEq(Potential[dict[str, Any]]):
             forces = forces + self.ke * np.asarray(to_numpy(lattice))
         return forces, nbrs
 
-    def _radius_table(self, atoms: Atoms) -> dict[int, float]:
-        numbers = np.unique(np.asarray(atoms.numbers))
+    def _kernel(self, numbers: np.ndarray) -> PairGaussianKernel:
+        numbers = np.unique(numbers)
         if self._radius is None:
-            return {int(z): PQEQ_PARAMETERS[int(z)][2] for z in numbers}
-        if isinstance(self._radius, dict):
-            return {int(z): float(self._radius[int(z)]) for z in numbers}
-        return {int(z): float(self._radius) for z in numbers}
+            radii = {int(z): PQEQ_PARAMETERS[int(z)][2] for z in numbers}
+        elif isinstance(self._radius, dict):
+            radii = {int(z): float(self._radius[int(z)]) for z in numbers}
+        else:
+            radii = {int(z): float(self._radius) for z in numbers}
+        return PairGaussianKernel(radii, self.lam)
 
     def _equilibrate(self, matrix: np.ndarray, chi: np.ndarray) -> np.ndarray:
         n = matrix.shape[0]
@@ -483,37 +567,58 @@ class PQEq(Potential[dict[str, Any]]):
     def relax(self, atoms: Atoms) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(charges, shell displacements)`` at the joint minimum.
 
-        Each iteration solves the charges at fixed shells, then takes a
-        preconditioned Newton step on the shells with a backtracking line
-        search on the charge-relaxed energy.
+        Each iteration solves the charges at fixed shells, then takes an
+        L-BFGS step on the shells with a backtracking line search on the
+        charge-relaxed energy.  The per-atom spring plus own-pair curvature
+        is the initial inverse Hessian; L-BFGS adds the charge response
+        (the Schur complement of the charge block), which the per-atom
+        preconditioner misses and which made plain preconditioned Newton
+        converge only linearly.
         """
         if self.field is not None and np.asarray(atoms.pbc).any():
             raise ValueError("an external field is only supported for clusters")
         displacement = np.zeros((len(atoms), 3))
         energy, charges = self._relaxed_energy(atoms, displacement)
-        gradient = np.zeros_like(displacement)
+        gradient, hessian = self._shell_step(atoms, displacement, charges)
+        history: list[tuple[np.ndarray, np.ndarray, float]] = []
         self.iterations = 0
         for _ in range(self.max_iter):
-            gradient, hessian = self._shell_step(atoms, displacement, charges)
             if float(np.max(np.abs(gradient))) < self.tol:
                 break
-            step = np.linalg.solve(hessian, gradient[..., None])[..., 0]
+            step = _lbfgs_direction(gradient, hessian, history)
             slope = -float(np.sum(gradient * step))
+            if slope >= 0.0:  # not a descent direction: restart
+                history.clear()
+                step = _lbfgs_direction(gradient, hessian, history)
+                slope = -float(np.sum(gradient * step))
             # Below this the energy change is lost in float64 rounding and
-            # the Armijo test is meaningless; take the full Newton step.
+            # the Armijo test is meaningless; accept a smaller gradient.
             resolvable = -slope > 1e-12 * max(1.0, abs(energy))
+            norm = float(np.linalg.norm(gradient))
             scale = 1.0
             for _ in range(30):
                 trial = displacement - scale * step
                 trial_energy, trial_charges = self._relaxed_energy(
                     atoms, trial
                 )
-                if not resolvable:
-                    break
-                if trial_energy <= energy + 1e-4 * scale * slope:
+                trial_gradient, trial_hessian = self._shell_step(
+                    atoms, trial, trial_charges
+                )
+                if resolvable:
+                    if trial_energy <= energy + 1e-4 * scale * slope:
+                        break
+                elif float(np.linalg.norm(trial_gradient)) < norm:
                     break
                 scale *= 0.5
+            s = (trial - displacement).ravel()
+            y = (trial_gradient - gradient).ravel()
+            curvature = float(s @ y)
+            scale_sy = float(np.linalg.norm(s) * np.linalg.norm(y))
+            if curvature > 1e-16 * scale_sy:
+                history.append((s, y, 1.0 / curvature))
+                del history[:-_LBFGS_MEMORY]
             displacement, energy, charges = trial, trial_energy, trial_charges
+            gradient, hessian = trial_gradient, trial_hessian
             self.iterations += 1
         else:
             raise RuntimeError(
@@ -579,27 +684,166 @@ class PQEq(Potential[dict[str, Any]]):
         cell = np.asarray(atoms.cell.array, dtype=float)
         volume = float(atoms.get_volume())
         step = 1e-5
+
+        def strained(i: int, j: int, amount: float) -> float:
+            scaled = atoms.copy()
+            deform = np.eye(3)
+            deform[i, j] += amount
+            scaled.set_cell(deform @ cell, scale_atoms=True)
+            # Displacements are Cartesian and scale with the cell.
+            moved = displacement @ deform.T
+            return self._energy_from(
+                scaled, charges, moved, self._matrix(scaled, moved)
+            )
+
+        # Central differences: the one-sided form was only accurate to
+        # ~1e-6 eV/A^3, short of the autodiff stress.
         stress = np.zeros((3, 3))
-        base = self._energy_from(
-            atoms, charges, displacement, self._matrix(atoms, displacement)
-        )
         for i in range(3):
             for j in range(3):
-                scaled = atoms.copy()
-                deform = np.eye(3)
-                deform[i, j] += step
-                scaled.set_cell(deform @ cell, scale_atoms=True)
-                # Displacements are Cartesian and scale with the cell.
-                moved = displacement @ deform.T
-                energy = self._energy_from(
-                    scaled, charges, moved, self._matrix(scaled, moved)
-                )
-                stress[i, j] = (energy - base) / step / volume
+                high = strained(i, j, step)
+                low = strained(i, j, -step)
+                stress[i, j] = (high - low) / (2.0 * step) / volume
         return stress.reshape(1, 3, 3)
 
-    def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        return self._element_data(elements)
+    def clear_cache(self) -> None:
+        """Drop the base model's cache and the 2N-site pair-table cache."""
+        super().clear_cache()
+        self._site_neighbors.clear()
 
+    # -- backend pipeline ------------------------------------------------------
+    def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
+        data = self._element_data(np.asarray(elements))
+        return {
+            name: self._to_backend(value)
+            for name, value in data.items()
+            if name != "species"
+        }
+
+    def _context(self, atoms: Atoms) -> tuple[System, Neighbors, Any]:
+        """Relax in numpy, then hand ``q`` and ``u`` over as constants.
+
+        By the envelope theorem the energy gradients with ``q`` and ``u``
+        held fixed are the exact relaxed gradients, so detaching them keeps
+        autodiff forces, stress and parameter gradients exact.
+        """
+        charges, displacement = self.relax(atoms)
+        system = System.from_atoms(
+            atoms, self.backend, dtype=self.dtype, device=self.device
+        )
+        params = dict(self.element_parameters(system.elements))
+        params["charges"] = ad.stop_gradient(self._to_backend(charges))
+        params["displacement"] = ad.stop_gradient(
+            self._to_backend(displacement)
+        )
+        return system, self._site_table(atoms, displacement), params
+
+    def _batch_context(self, atoms_list: Sequence[Atoms]):
+        raise ScopeError("PQEq evaluates one structure at a time")
+
+    def _own_coupling(self, system: System, nbrs: Neighbors, params) -> Any:
+        """Backend version of the ``f(|u|)`` returned by :meth:`_intra`."""
+        alpha = params["alpha"][system.species]
+        beta = do("sqrt", alpha / 2.0)
+        squared = do("sum", params["displacement"] ** 2, axis=1)
+        value = _smooth_erf_over_r(beta, squared) - 2.0 * beta / _SQRT_PI
+        if nbrs.reciprocal is not None:
+            ewald = beta * 0.0 + float(nbrs.reciprocal.alpha)
+            value = value - _smooth_erf_over_r(ewald, squared)
+        return value
+
+    def total_energy(
+        self, system: System, nbrs: Neighbors, params: Any
+    ) -> Any:
+        if system.n_graphs != 1:
+            raise ScopeError("PQEq is not batched")
+        species = system.species
+        charges = params["charges"]
+        displacement = params["displacement"]
+        zeta = params["Z"][species]
+        core_q = charges + zeta
+        shell_q = -zeta
+        positions = system.positions
+        shells = positions + displacement
+        sites = system.replace(
+            positions=do("concatenate", [positions, shells], axis=0),
+            species=do("concatenate", [species, species], axis=0),
+        )
+        solver = self._direct if nbrs.reciprocal is None else self._ewald
+        kernel = self._kernel(system.elements)
+        coulomb = solver.matrix(sites, nbrs, kernel, params)
+        site_q = do("concatenate", [core_q, shell_q], axis=0)
+        energy = 0.5 * self.ke * do(
+            "sum", site_q * do("matmul", coulomb, site_q)
+        )
+        own = self._own_coupling(system, nbrs, params)
+        energy = energy + self.ke * do("sum", core_q * shell_q * own)
+        energy = energy + do(
+            "sum",
+            params["chi"][species] * charges
+            + 0.5 * params["hardness"][species] * charges**2,
+        )
+        energy = energy + 0.5 * do(
+            "sum",
+            params["spring"][species] * do("sum", displacement**2, axis=1),
+        )
+        if self.field is not None:
+            field = self._to_backend(self.field)
+            energy = energy - do(
+                "sum", core_q * do("matmul", positions, field)
+            )
+            energy = energy - do(
+                "sum", shell_q * do("matmul", shells, field)
+            )
+        return do("reshape", energy, (1,))
+
+    @staticmethod
+    def _numpy_state(
+        system: System, params: Any
+    ) -> tuple[Atoms, np.ndarray, np.ndarray]:
+        """``(atoms, q, u)`` in numpy for the envelope-force kernels."""
+        species = np.asarray(to_numpy(system.species), dtype=np.int64)
+        atoms = Atoms(
+            numbers=np.asarray(system.elements)[species],
+            positions=np.asarray(to_numpy(system.positions), dtype=float),
+            cell=np.asarray(to_numpy(system.cell), dtype=float)[0],
+            pbc=np.asarray(system.pbc)[0],
+        )
+        charges = np.asarray(to_numpy(params["charges"]), dtype=float)
+        shells = np.asarray(to_numpy(params["displacement"]), dtype=float)
+        return atoms, charges, shells
+
+    def analytic(
+        self,
+        system: System,
+        nbrs: Neighbors,
+        params: Any,
+        want: tuple[str, ...],
+    ) -> dict[str, Any]:
+        """Envelope-theorem forces and stress from the numpy kernels.
+
+        The energy comes from :meth:`total_energy`, so it keeps the graph to
+        the parameters; forces and stress are constants of the parameters.
+        """
+        out: dict[str, Any] = {}
+        if "energy" in want:
+            out["energy"] = self.total_energy(system, nbrs, params)
+        if "charges" in want:
+            out["charges"] = params["charges"]
+        if "forces" not in want and "stress" not in want:
+            return out
+        atoms, charges, displacement = self._numpy_state(system, params)
+        if "forces" in want:
+            out["forces"] = self._to_backend(
+                self._core_forces(atoms, charges, displacement)
+            )
+        if "stress" in want:
+            out["stress"] = self._to_backend(
+                self._stress(atoms, charges, displacement)
+            )
+        return out
+
+    # -- user API --------------------------------------------------------------
     def per_atom_energy(self, system, nbrs, params):
         raise ScopeError("PQEq does not provide per-atom energies")
 
@@ -614,25 +858,15 @@ class PQEq(Potential[dict[str, Any]]):
         properties: tuple[str, ...] = ("energy",),
         method: str | None = None,
     ) -> dict[str, Any]:
-        resolved = self.method if method is None else method
-        if resolved == "finite-difference":
-            return super().evaluate(
-                atoms, properties=properties, method=resolved
-            )
-        charges, displacement = self.relax(atoms)
-        coulomb = self._matrix(atoms, displacement)
-        out: dict[str, Any] = {}
-        if "energy" in properties or "stress" in properties:
-            out["energy"] = self._energy_from(
-                atoms, charges, displacement, coulomb
-            )
-        if "charges" in properties:
-            out["charges"] = charges
-        if "shell_displacements" in properties:
-            out["shell_displacements"] = displacement
-        if "forces" in properties:
-            out["forces"] = self._core_forces(atoms, charges, displacement)
-        if "stress" in properties:
-            self._check_properties([atoms], ("stress",))
-            out["stress"] = self._stress(atoms, charges, displacement)
+        """:meth:`Potential.evaluate` plus ``"shell_displacements"``."""
+        props = tuple(properties)
+        shells = "shell_displacements" in props
+        rest = tuple(p for p in props if p != "shell_displacements")
+        out = super().evaluate(
+            atoms, properties=rest or ("energy",), method=method
+        )
+        if not rest:
+            out = {}
+        if shells:
+            out["shell_displacements"] = self.shell_displacements.copy()
         return out

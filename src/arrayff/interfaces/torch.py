@@ -130,6 +130,20 @@ class TorchModel(nn.Module):
     def components(self) -> list[Any]:
         return [self.component(name) for name in self.names]
 
+    def cache_structures(self, size: int) -> None:
+        """Keep the neighbour tables of up to ``size`` structures.
+
+        Training visits the same structures every epoch; with this on,
+        their tables (and many-body extras such as the ReaxFF topology)
+        are built once instead of on every step.  A table is reused only
+        for bitwise identical geometry and species.  ``size=0`` restores
+        the single-entry Verlet cache of each component.
+        """
+        for component in self.components:
+            cache = getattr(component, "_neighbors", None)
+            if cache is not None:
+                cache.memoize(size)
+
     @staticmethod
     def _contexts(
         component: Any, structures: list[Atoms], offsets: np.ndarray
@@ -179,6 +193,26 @@ class TorchModel(nn.Module):
         structures = [atoms] if isinstance(atoms, Atoms) else list(atoms)
         if not structures:
             raise ValueError("TorchModel needs at least one structure")
+        # Components may share parameter tables across the structures of
+        # this call (see ReaxFFTorch._shared_tables); a new token per call,
+        # cleared on return, keeps a table from outliving its graph.
+        self._forward_count = getattr(self, "_forward_count", 0) + 1
+        for component in self.trainable.values():
+            component._forward_token = (id(self), self._forward_count)
+        try:
+            return self._forward(structures, forces, stress, charges)
+        finally:
+            for component in self.trainable.values():
+                component._forward_token = None
+                component._tables_cache = None
+
+    def _forward(
+        self,
+        structures: list[Atoms],
+        forces: bool,
+        stress: bool,
+        charges: bool,
+    ) -> dict[str, torch.Tensor]:
         if stress and any(a.cell.rank != 3 for a in structures):
             raise ValueError("stress requires a fully periodic cell")
         offsets = np.concatenate(([0], np.cumsum([len(a) for a in structures])))
@@ -196,11 +230,13 @@ class TorchModel(nn.Module):
         want = ("energy",) + ("forces",) * forces + ("stress",) * stress
         energy_terms, force_terms, stress_terms = [], [], []
         charge_parts: list[torch.Tensor] = []
+        strained: list[list[tuple[Any, Any, torch.Tensor]]] = []
         autodiff_total = None
         for component in components:
             analytic = self._analytic(component, forces, stress)
             produces = component.capabilities.produces_charges and charges
             e_parts, f_parts, s_parts = [], [], []
+            strain_parts: list[tuple[Any, Any, torch.Tensor]] = []
             for system, nbrs, params, start, stop in self._contexts(
                 component, structures, offsets
             ):
@@ -216,17 +252,27 @@ class TorchModel(nn.Module):
                         charge_parts.append(out["charges"])
                     continue
                 system = system.replace(positions=leaf[start:stop])
-                energy = component.total_energy(system, nbrs, params)
+                if stress:
+                    # Strain is a second leaf so that the single backward
+                    # pass below yields forces and stress together.
+                    strain = torch.zeros(
+                        (system.n_graphs, 6),
+                        dtype=leaf.dtype,
+                        device=leaf.device,
+                        requires_grad=True,
+                    )
+                    energy = component._evaluator.strained_energy(
+                        system, nbrs, params
+                    )(system.positions, strain)
+                    strain_parts.append((component, system, strain))
+                else:
+                    energy = component.total_energy(system, nbrs, params)
                 e_parts.append(energy)
                 autodiff_total = (
                     energy.sum()
                     if autodiff_total is None
                     else autodiff_total + energy.sum()
                 )
-                if stress:
-                    s_parts.append(
-                        component._evaluator.stress(system, nbrs, params)
-                    )
                 if produces:
                     charge_parts.append(
                         component.analytic(system, nbrs, params, ("charges",))[
@@ -238,20 +284,37 @@ class TorchModel(nn.Module):
                 force_terms.append(torch.cat(f_parts))
             if s_parts:
                 stress_terms.append(torch.cat(s_parts))
+            if strain_parts:
+                strained.append(strain_parts)
 
         result: dict[str, torch.Tensor] = {"energy": sum(energy_terms)}
+        position_gradient = None
+        if autodiff_total is not None and (forces or strained):
+            # One backward pass for every autodiff force and stress term.
+            strains = [s for parts in strained for _, _, s in parts]
+            inputs = ([leaf] if forces else []) + strains
+            gradients = list(
+                torch.autograd.grad(
+                    autodiff_total,
+                    inputs,
+                    create_graph=self.training,
+                    retain_graph=True,
+                )
+            )
+            if forces:
+                position_gradient = gradients.pop(0)
+            for parts in strained:
+                sigma = [
+                    component._evaluator._sigma(system, gradients.pop(0))
+                    for component, system, _ in parts
+                ]
+                stress_terms.append(torch.cat(sigma))
         if forces:
             total = (
                 sum(force_terms) if force_terms else torch.zeros_like(positions)
             )
-            if autodiff_total is not None:
-                (gradient,) = torch.autograd.grad(
-                    autodiff_total,
-                    leaf,
-                    create_graph=self.training,
-                    retain_graph=True,
-                )
-                total = total - gradient
+            if position_gradient is not None:
+                total = total - position_gradient
             result["forces"] = total
         if stress:
             result["stress"] = sum(stress_terms)

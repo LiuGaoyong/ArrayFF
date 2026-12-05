@@ -57,6 +57,16 @@ KERNEL_FUNCTIONS = {
     "_rose",
     "_g",
     "_beta",
+    "_cutoff_terms",
+    "_g_terms",
+    "_background_terms",
+    "_embedding_terms",
+    "_shell_terms",
+    "_phi_terms",
+    "_switch_terms",
+    "_screening_terms",
+    "_screening_gradient",
+    "_meam_gradient",
 }
 #: Kernels must exist in each of these modules (guards against renames).
 EXPECTED = {

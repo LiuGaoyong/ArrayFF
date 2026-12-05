@@ -322,6 +322,22 @@ class Potential[ParamsT](PotentialBase):
             atoms, self._cutoff_for(atoms), build, self._table_options()
         )
 
+    def _pair_table(self, atoms: Atoms) -> Any:
+        """Plain pair table at ``cutoff + skin`` for batching.
+
+        Memoised per structure when the cache is in memo mode (training);
+        otherwise built afresh, as a batch has no single Verlet reference.
+        """
+        cutoff = self._cutoff_for(atoms)
+        if not self._neighbors.memoizing:
+            return self._build_table(atoms, cutoff + self.skin)
+        return self._neighbors.get(
+            atoms,
+            cutoff,
+            lambda radius: self._build_table(atoms, radius),
+            self._table_options() + ("pairs",),
+        )
+
     def clear_cache(self) -> None:
         """Drop the cached neighbour table and compiled kernels."""
         self._neighbors.clear()
@@ -344,10 +360,7 @@ class Potential[ParamsT](PotentialBase):
         system = System.collate(
             atoms_list, self.backend, dtype=self.dtype, device=self.device
         )
-        tables = [
-            self._build_table(atoms, self._cutoff_for(atoms) + self.skin)
-            for atoms in atoms_list
-        ]
+        tables = [self._pair_table(atoms) for atoms in atoms_list]
         pairs = concatenate_tables(
             tables,
             system.atom_offsets().tolist(),

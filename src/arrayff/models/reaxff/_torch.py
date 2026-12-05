@@ -1,17 +1,34 @@
-"""Trainable torch module for ReaxFF.
+"""Trainable torch module for ReaxFF, in force-field (``ffield``) space.
 
-Every floating point parameter of the trained elements (atom, pair, angle,
-torsion and hydrogen-bond tables and the general parameters) is an
-``nn.Parameter``; boolean masks (which interactions exist) are buffers.
+The trainable parameters are the entries of the force field file itself:
+the general parameters, the atom parameters of the trained elements and
+the bond, off-diagonal, angle, torsion and hydrogen-bond records among
+them.  The expanded tables the kernel reads are rebuilt from them in torch
+on every call, with the same mixing rules as
+:func:`~arrayff.models.reaxff.params.element_tables`, so any trained state
+can be written back with :meth:`ReaxFFTorch.as_parameters` and
+:func:`~arrayff.io.reaxff_ffield.write_ffield`.
 
-The bonded topology (which pairs can be bonds, which angles, torsions and
-hydrogen bonds have parameters) is built from the force field the module
-was created with; increase ``skin`` if training moves the bond order
-parameters far.
+Fixed during training:
+
+* the atomic mass and the hydrogen-bond type of every element;
+* the general parameters the model reads as constants: the taper radii
+  ``swa``/``swb``, the bond-order cutoff and the triple-bond switch;
+* which interactions exist (bond flags, active angles, torsions, hydrogen
+  bonds) and which off-diagonal entries override the mixing rule, as read
+  from the initial force field;
+* the bonded topology (which pairs can be bonds); increase ``skin`` if
+  training moves the bond-order parameters far.
+
+A record shared by several keys (both orders of a bond, a wildcard
+torsion) is one parameter row, as in the file.  For first-row elements
+(mass < 21) ``valency_val`` follows ``valency_boc``, the convention the
+reader applies.
 """
 
 from __future__ import annotations
 
+import copy
 import pathlib
 from typing import Any
 
@@ -19,24 +36,116 @@ import numpy as np
 import torch
 from torch import nn
 
-from arrayff.io.reaxff_ffield import ReaxFFParameters
+from arrayff.io.reaxff_ffield import (
+    ANGLE_FIELDS,
+    BOND_FIELDS,
+    HBOND_FIELDS,
+    OFFDIAG_FIELDS,
+    TORSION_FIELDS,
+    ReaxFFParameters,
+)
 from arrayff.models._torch import TorchPotential
 from arrayff.models.reaxff.model import ReaxFF
+from arrayff.models.reaxff.params import _ATOM_NAMES, GP
 
-__all__ = ["ReaxFFTorch"]
+__all__ = ["SECTIONS", "ReaxFFTorch"]
 
 #: Number of species axes of every table group.
 _RANK = {"atom": 1, "pair": 2, "angle": 3, "torsion": 4, "hbond": 3}
 
+#: Trainable force-field sections.
+SECTIONS = ("general", "atom", "bond", "offdiag", "angle", "torsion", "hbond")
+
+#: Atom values that stay fixed (they select code paths, not magnitudes).
+_FIXED_ATOM = ("mass", "p_hbond")
+#: General parameters read as constants when the model is built (taper
+#: radii, bond-order cutoff, triple-bond switch); they stay fixed.
+_FIXED_GENERAL = (GP.swa, GP.swb, GP.bo_cut, GP.triple_bond)
+_ATOM_TRAINED = tuple(n for n in _ATOM_NAMES if n not in _FIXED_ATOM)
+_BOND_NAMES = tuple(n for n in BOND_FIELDS if n is not None)
+_FIELDS = {
+    "bond": _BOND_NAMES,
+    "offdiag": OFFDIAG_FIELDS,
+    "angle": ANGLE_FIELDS,
+    "torsion": TORSION_FIELDS,
+    "hbond": HBOND_FIELDS,
+}
+#: ``(table name, off-diagonal field, factor)`` of the mixing overrides.
+_OVERRIDES = (
+    ("D", "D", 1.0),
+    ("r_vdW", "r_vdW", 2.0),
+    ("alpha", "alpha", 1.0),
+    ("r_s", "r_s", 1.0),
+    ("r_p", "r_p", 1.0),
+    ("r_pp", "r_pp", 1.0),
+)
+
+
+def _records(
+    mapping: dict, symbols: list[str], multi: bool
+) -> tuple[list[dict], list[tuple[int, ...]], list[int]]:
+    """Unique records among ``symbols`` and where each one is placed.
+
+    Returns ``(records, positions, owners)``: ``positions[n]`` is a table
+    index (species indices, plus the slot for angle lists) filled by row
+    ``owners[n]`` of ``records``.  Records shared by several keys keep one
+    row (identity, as the reader stores them).
+    """
+    slot = {symbol: n for n, symbol in enumerate(symbols)}
+    records: list[dict] = []
+    seen: dict[int, int] = {}
+    positions: list[tuple[int, ...]] = []
+    owners: list[int] = []
+    for key, value in mapping.items():
+        if not all(symbol in slot for symbol in key):
+            continue
+        for c, record in enumerate(value if multi else [value]):
+            row = seen.get(id(record))
+            if row is None:
+                row = seen[id(record)] = len(records)
+                records.append(record)
+            index = tuple(slot[symbol] for symbol in key)
+            positions.append(index + ((c,) if multi else ()))
+            owners.append(row)
+    return records, positions, owners
+
+
+def _geometric(values: torch.Tensor) -> torch.Tensor:
+    """``sqrt(a_i a_j)``, zero where the product is not positive.
+
+    The numpy tables turn the NaN of a negative product into zero; the
+    inner ``where`` keeps ``sqrt`` (and its gradient) finite there.
+    """
+    product = values[:, None] * values[None, :]
+    positive = product > 0.0
+    safe = torch.where(positive, product, torch.ones_like(product))
+    return torch.where(positive, torch.sqrt(safe), torch.zeros_like(product))
+
+
+def _mean(values: torch.Tensor) -> torch.Tensor:
+    return 0.5 * (values[:, None] + values[None, :])
+
 
 class ReaxFFTorch(ReaxFF, TorchPotential):
-    """ReaxFF with trainable parameters for the elements ``species``."""
+    """ReaxFF with trainable force-field entries for ``species``.
+
+    Parameters
+    ----------
+    ffield:
+        Force field file or parsed :class:`ReaxFFParameters`.
+    species:
+        Atomic numbers the module is trained for.
+    trainable:
+        Sections to train, a subset of :data:`SECTIONS`; the others are
+        registered too but do not require gradients.
+    """
 
     def __init__(
         self,
         ffield: str | pathlib.Path | ReaxFFParameters,
         species: list[int] | tuple[int, ...],
         *,
+        trainable: tuple[str, ...] | list[str] = SECTIONS,
         charges: str = "qeq",
         bond_cut: float = 5.0,
         hbond_cut: float = 7.5,
@@ -45,6 +154,11 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
+        unknown = sorted(set(trainable) - set(SECTIONS))
+        if unknown:
+            raise ValueError(
+                f"unknown ReaxFF sections {unknown}; choose from {SECTIONS}"
+            )
         nn.Module.__init__(self)
         ReaxFF.__init__(
             self,
@@ -57,28 +171,189 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
             builder=builder,
             skin=skin,
         )
+        from ase.data import chemical_symbols
+
+        ff = self.forcefield
         self.elements = sorted(int(z) for z in species)
+        self.symbols = [chemical_symbols[z] for z in self.elements]
+        size = len(self.symbols)
         tables, _ = self._numpy_tables(np.asarray(self.elements))
-        self.tables = nn.ModuleDict()
-        self._masks: dict[str, dict[str, str]] = {}
+        self.trainable_sections = tuple(trainable)
+
+        # Copies: torch.as_tensor would share memory with the force field,
+        # so an in-place optimizer step would rewrite self.forcefield.
+        values: dict[str, np.ndarray] = {
+            "general": np.array(ff.general, dtype=float),
+            "atom": np.array(
+                [[ff.atoms[s][n] for n in _ATOM_TRAINED] for s in self.symbols]
+            ),
+        }
+        self._rows: dict[str, list[dict]] = {}
+        self._shapes: dict[str, tuple[int, ...]] = {}
+        sources = {
+            "bond": (ff.bonds, False, 2),
+            "offdiag": (ff.offdiagonal, False, 2),
+            "angle": (ff.angles, True, 3),
+            "torsion": (ff.torsions, False, 4),
+            "hbond": (ff.hbonds, False, 3),
+        }
+        width = int(tables["angle"]["theta_00"].shape[-1])
+        for section, (mapping, multi, rank) in sources.items():
+            rows, positions, owners = _records(mapping, self.symbols, multi)
+            fields = _FIELDS[section]
+            values[section] = np.array(
+                [[row[n] for n in fields] for row in rows], dtype=float
+            ).reshape(len(rows), len(fields))
+            self._rows[section] = rows
+            shape = (size,) * rank + ((width,) if multi else ())
+            self._shapes[section] = shape
+            index = np.asarray(positions, dtype=np.int64).reshape(
+                len(positions), len(shape)
+            )
+            self.register_buffer(f"_pos_{section}", torch.as_tensor(index))
+            self.register_buffer(
+                f"_own_{section}",
+                torch.as_tensor(np.asarray(owners, dtype=np.int64)),
+            )
+        self.ffield_params = nn.ParameterDict(
+            {
+                name: nn.Parameter(
+                    torch.as_tensor(value, dtype=dtype),
+                    requires_grad=name in self.trainable_sections,
+                )
+                for name, value in values.items()
+            }
+        )
+
+        # Fixed tables: flags, integer types and the fixed atom values.
+        self._fixed: dict[str, dict[str, str]] = {g: {} for g in _RANK}
         for group, data in tables.items():
-            parameters = nn.ParameterDict()
-            self._masks[group] = {}
             for name, value in data.items():
                 value = np.asarray(value)
-                if value.dtype == bool:
-                    buffer = f"mask_{group}_{name}"
+                fixed = value.dtype.kind in "bi" or (
+                    group == "atom" and name in _FIXED_ATOM
+                )
+                if fixed:
+                    buffer = f"_fixed_{group}_{name}"
                     self.register_buffer(buffer, torch.as_tensor(value))
-                    self._masks[group][name] = buffer
-                else:
-                    parameters[name] = nn.Parameter(
-                        torch.as_tensor(value, dtype=dtype)
-                    )
-            self.tables[group] = parameters
-        self.general = nn.Parameter(
-            torch.as_tensor(self.forcefield.general, dtype=dtype)
+                    self._fixed[group][name] = buffer
+        light = np.array([ff.atoms[s]["mass"] < 21.0 for s in self.symbols])
+        self.register_buffer("_light", torch.as_tensor(light))
+        override = np.zeros((len(_OVERRIDES), size, size), dtype=bool)
+        slot = {s: n for n, s in enumerate(self.symbols)}
+        for (sa, sb), record in ff.offdiagonal.items():
+            if sa in slot and sb in slot:
+                for k, (_, key, _) in enumerate(_OVERRIDES):
+                    override[k, slot[sa], slot[sb]] = record[key] > 0.0
+        self.register_buffer("_override", torch.as_tensor(override))
+        frozen = np.zeros(len(ff.general), dtype=bool)
+        frozen[list(_FIXED_GENERAL)] = True
+        self.register_buffer("_general_frozen", torch.as_tensor(frozen))
+        self.register_buffer(
+            "_general_initial",
+            torch.tensor(np.array(ff.general, dtype=float), dtype=dtype),
         )
         self._init_placement(dtype, device)
+
+    def _general(self) -> torch.Tensor:
+        """General parameters with the cutoffs and switches held fixed."""
+        return torch.where(
+            self._general_frozen,
+            self._general_initial,
+            self.ffield_params["general"],
+        )
+
+    # -- tables ----------------------------------------------------------------
+    def _scatter(self, section: str, column: int) -> torch.Tensor:
+        """Table of field ``column`` of ``section`` (zero where absent)."""
+        rows = self.ffield_params[section]
+        positions = getattr(self, f"_pos_{section}")
+        owners = getattr(self, f"_own_{section}")
+        base = rows.new_zeros(self._shapes[section])
+        if positions.shape[0] == 0:
+            return base
+        index = tuple(positions[:, axis] for axis in range(positions.shape[1]))
+        return base.index_put(index, rows[owners, column])
+
+    def _atom_table(self) -> dict[str, torch.Tensor]:
+        columns = self.ffield_params["atom"].unbind(-1)
+        atom = dict(zip(_ATOM_TRAINED, columns))
+        atom["valency_val"] = torch.where(
+            self._light, atom["valency_boc"], atom["valency_val"]
+        )
+        for name in _FIXED_ATOM:
+            atom[name] = getattr(self, self._fixed["atom"][name])
+        atom["nlp_opt"] = 0.5 * (atom["valency_e"] - atom["valency"])
+        return atom
+
+    def _pair_table(self, atom: dict[str, torch.Tensor]) -> dict[str, Any]:
+        pair: dict[str, Any] = {
+            "r_s": _mean(atom["r_s"]),
+            "r_p": _mean(atom["r_pi"]),
+            "r_pp": _mean(atom["r_pi_pi"]),
+            "p_boc3": _geometric(atom["b_o_132"]),
+            "p_boc4": _geometric(atom["b_o_131"]),
+            "p_boc5": _geometric(atom["b_o_133"]),
+            "D": _geometric(atom["epsilon"]),
+            "alpha": _geometric(atom["alpha"]),
+            "r_vdW": 2.0 * _geometric(atom["r_vdw"]),
+            "gamma_w": _geometric(atom["gamma_w"]),
+            "rcore": _geometric(atom["rcore2"]),
+            "ecore": _geometric(atom["ecore2"]),
+            "acore": _geometric(atom["acore2"]),
+        }
+        for k, (name, key, factor) in enumerate(_OVERRIDES):
+            column = OFFDIAG_FIELDS.index(key)
+            value = factor * self._scatter("offdiag", column)
+            pair[name] = torch.where(self._override[k], value, pair[name])
+        for column, name in enumerate(_BOND_NAMES):
+            pair[name] = self._scatter("bond", column)
+        return pair
+
+    def _full_tables(self) -> dict[str, dict[str, Any]]:
+        """Every table of :func:`element_tables` for ``self.elements``."""
+        atom = self._atom_table()
+        tables: dict[str, dict[str, Any]] = {
+            "atom": atom,
+            "pair": self._pair_table(atom),
+        }
+        for group, section in (
+            ("angle", "angle"),
+            ("torsion", "torsion"),
+            ("hbond", "hbond"),
+        ):
+            tables[group] = {
+                name: self._scatter(section, column)
+                for column, name in enumerate(_FIELDS[section])
+            }
+        for group, names in self._fixed.items():
+            for name, buffer in names.items():
+                tables[group].setdefault(name, getattr(self, buffer))
+        return tables
+
+    def _shared_tables(self) -> dict[str, dict[str, Any]]:
+        """:meth:`_full_tables`, shared by the structures of one forward.
+
+        The tables only depend on the parameters, so a batch of structures
+        evaluated in one ``TorchModel.forward`` reuses them (one graph,
+        built once).  The key holds the forward token, which
+        ``TorchModel`` bumps on every call, and the in-place version of
+        every parameter, so an optimizer step or a new forward rebuilds.
+        """
+        token = getattr(self, "_forward_token", None)
+        if token is None:
+            return self._full_tables()
+        key = (
+            token,
+            torch.is_grad_enabled(),
+            tuple(p._version for p in self.ffield_params.values()),
+        )
+        cached = getattr(self, "_tables_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        tables = self._full_tables()
+        self._tables_cache = (key, tables)
+        return tables
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
         found = [int(z) for z in elements]
@@ -87,9 +362,9 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
                 f"ReaxFFTorch was built for elements {self.elements}, got "
                 f"{found}"
             )
+        slot = {z: n for n, z in enumerate(self.elements)}
         index = torch.as_tensor(
-            [self.elements.index(z) for z in found],
-            device=self.general.device,
+            [slot[z] for z in found], device=self._placement.device
         )
 
         def select(value: torch.Tensor, rank: int) -> torch.Tensor:
@@ -97,14 +372,40 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
                 value = value.index_select(axis, index)
             return value
 
-        params: dict[str, Any] = {}
-        for group, rank in _RANK.items():
-            data = {
-                name: select(value, rank)
-                for name, value in self.tables[group].items()
+        params: dict[str, Any] = {
+            group: {
+                name: select(value, _RANK[group])
+                for name, value in data.items()
             }
-            for name, buffer in self._masks[group].items():
-                data[name] = select(getattr(self, buffer), rank)
-            params[group] = data
-        params["gp"] = self.general
+            for group, data in self._shared_tables().items()
+        }
+        params["gp"] = self._general()
         return params
+
+    # -- export ----------------------------------------------------------------
+    def as_parameters(self) -> ReaxFFParameters:
+        """The current force field (all elements of the original file).
+
+        Entries of the trained elements carry the current values; the rest
+        is copied unchanged.  Shared records stay shared.
+        """
+        memo: dict[int, Any] = {}
+        ff = copy.deepcopy(self.forcefield, memo)
+        values = {
+            name: parameter.detach().cpu().numpy()
+            for name, parameter in self.ffield_params.items()
+        }
+        ff.general = self._general().detach().cpu().numpy().copy()
+        for row, symbol in enumerate(self.symbols):
+            record = ff.atoms[symbol]
+            for column, name in enumerate(_ATOM_TRAINED):
+                record[name] = float(values["atom"][row, column])
+            if record["mass"] < 21.0:
+                record["valency_val"] = record["valency_boc"]
+        for section, rows in self._rows.items():
+            fields = _FIELDS[section]
+            for row, original in enumerate(rows):
+                record = memo[id(original)]
+                for column, name in enumerate(fields):
+                    record[name] = float(values[section][row, column])
+        return ff

@@ -26,6 +26,9 @@ classifiers = [
 ]
 dependencies = ["numpy", "ase>=3.23", "scipy>=1.6"]
 
+[project.scripts]
+arrayff = "arrayff.cli:main"
+
 [project.optional-dependencies]
 autograd = ["autograd>=1.6"]
 autoray = ["autoray>=0.6"]

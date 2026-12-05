@@ -20,7 +20,13 @@ import pathlib
 
 import numpy as np
 
-__all__ = ["ATOM_FIELDS", "BOND_FIELDS", "ReaxFFParameters", "read_ffield"]
+__all__ = [
+    "ATOM_FIELDS",
+    "BOND_FIELDS",
+    "ReaxFFParameters",
+    "read_ffield",
+    "write_ffield",
+]
 
 #: Names of the 32 per-atom values; ``None`` marks unused columns.
 ATOM_FIELDS = (
@@ -210,3 +216,118 @@ def read_ffield(path: str | pathlib.Path) -> ReaxFFParameters:
         torsions=torsions,
         hbonds=hbonds,
     )
+
+
+def _number(value: float) -> str:
+    # repr() is the shortest string that parses back to the same float.
+    return f"{float(value)!r:>12}"
+
+
+def _row(values) -> str:
+    return " ".join(_number(v) for v in values)
+
+
+def write_ffield(
+    params: ReaxFFParameters,
+    path: str | pathlib.Path,
+    *,
+    comment: str = "ReaxFF force field written by arrayff",
+) -> None:
+    """Write ``params`` in the LAMMPS ``ffield`` layout.
+
+    :func:`read_ffield` of the written file returns the same values.
+    Unused (``n.u.``) columns are written as zero.  Torsions are written
+    after wildcard expansion, as explicit entries; LAMMPS gives explicit
+    entries precedence, so the expanded table is equivalent.
+    """
+    index = {symbol: n + 1 for n, symbol in enumerate(params.elements)}
+
+    def canonical(key: tuple[str, ...]) -> bool:
+        numbers = tuple(index[s] for s in key)
+        return numbers <= numbers[::-1]
+
+    def ids(key: tuple[str, ...]) -> str:
+        return " ".join(f"{index[s]:>2}" for s in key)
+
+    lines = [comment]
+    lines.append(
+        f"{len(params.general):>3}       ! Number of general parameters"
+    )
+    lines += [f"{_number(v)} !p({n})" for n, v in enumerate(params.general)]
+
+    lines.append(
+        f"{len(params.elements):>3}    ! Nr of atoms; atomID;ro(sigma); Val;"
+        "atom mass;Rvdw;Dij;gamma;ro(pi);Val(e)"
+    )
+    lines += [
+        "            alfa;gamma(w);Val(angle);p(ovun5);n.u.;chiEEM;etaEEM;n.u.",
+        "            ro(pipi);p(lp2);Heat increment;p(boc4);p(boc3);p(boc5)"
+        ",n.u.;n.u.",
+        "            p(ovun2);p(val3);n.u.;Val(boc);p(val5);n.u.;n.u.;n.u.",
+    ]
+    for symbol in params.elements:
+        record = params.atoms[symbol]
+        values = [
+            0.0 if name is None else record[name] for name in ATOM_FIELDS
+        ]
+        lines.append(f" {symbol:<2} {_row(values[:8])}")
+        lines += [f"    {_row(values[s : s + 8])}" for s in (8, 16, 24)]
+
+    bonds = [key for key in params.bonds if canonical(key)]
+    lines.append(
+        f"{len(bonds):>3}      ! Nr of bonds; at1;at2;De(sigma);De(pi);"
+        "De(pipi);p(be1);p(bo5);13corr;n.u.;p(bo6),p(ovun1)"
+    )
+    lines.append(
+        "                      p(be2);p(bo3);p(bo4);n.u.;p(bo1);p(bo2)"
+    )
+    for key in bonds:
+        record = params.bonds[key]
+        values = [
+            0.0 if name is None else record[name] for name in BOND_FIELDS
+        ]
+        lines.append(f" {ids(key)} {_row(values[:8])}")
+        lines.append(f"       {_row(values[8:])}")
+
+    offdiagonal = [key for key in params.offdiagonal if canonical(key)]
+    lines.append(
+        f"{len(offdiagonal):>3}    ! Nr of off-diagonal terms. at1;at2;Dij;"
+        "RvdW;alfa;ro(sigma);ro(pi);ro(pipi)"
+    )
+    for key in offdiagonal:
+        record = params.offdiagonal[key]
+        values = [record[name] for name in OFFDIAG_FIELDS]
+        lines.append(f" {ids(key)} {_row(values)}")
+
+    angles = [
+        (key, record)
+        for key, records in params.angles.items()
+        if canonical(key)
+        for record in records
+    ]
+    lines.append(
+        f"{len(angles):>3}    ! Nr of angles. at1;at2;at3;Thetao,o;p(val1);"
+        "p(val2);p(coa1);p(val7);p(pen1);p(val4)"
+    )
+    for key, record in angles:
+        values = [record[name] for name in ANGLE_FIELDS]
+        lines.append(f" {ids(key)} {_row(values)}")
+
+    torsions = [key for key in params.torsions if canonical(key)]
+    lines.append(
+        f"{len(torsions):>3}    ! Nr of torsions. at1;at2;at3;at4;;V1;V2;V3;"
+        "p(tor1);p(cot1);n.u;n.u."
+    )
+    for key in torsions:
+        record = params.torsions[key]
+        values = [record[name] for name in TORSION_FIELDS] + [0.0, 0.0]
+        lines.append(f" {ids(key)} {_row(values)}")
+
+    lines.append(
+        f"{len(params.hbonds):>3}    ! Nr of hydrogen bonds. at1;at2;at3;"
+        "r(hb);p(hb1);p(hb2);p(hb3)"
+    )
+    for key, record in params.hbonds.items():
+        values = [record[name] for name in HBOND_FIELDS]
+        lines.append(f" {ids(key)} {_row(values)}")
+    pathlib.Path(path).write_text("\n".join(lines) + "\n")

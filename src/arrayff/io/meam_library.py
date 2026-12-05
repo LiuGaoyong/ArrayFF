@@ -5,7 +5,14 @@ from __future__ import annotations
 import pathlib
 from dataclasses import dataclass, field
 
-__all__ = ["MEAMElement", "MEAMFile", "read_library", "read_meam_file"]
+__all__ = [
+    "MEAMElement",
+    "MEAMFile",
+    "read_library",
+    "read_meam_file",
+    "write_library",
+    "write_meam_file",
+]
 
 _LATTICES = {
     "fcc": "fcc",
@@ -158,3 +165,70 @@ def read_meam_file(path: str | pathlib.Path | None) -> MEAMFile:
             continue
         tables[name][_index_key(key)] = float(value)  # type: ignore[index]
     return params
+
+
+def _float(value: float) -> str:
+    # repr() is the shortest string that parses back to the same float.
+    return repr(float(value))
+
+
+def write_library(
+    elements: dict[str, MEAMElement], path: str | pathlib.Path
+) -> None:
+    """Write ``elements`` as a LAMMPS ``library.meam`` file.
+
+    :func:`read_library` of the written file returns the same values.
+    """
+    lines = ["# MEAM library written by arrayff"]
+    for element in elements.values():
+        lines.append(
+            f"'{element.name}' '{element.lattice}' {element.z}. "
+            f"{element.atomic_number} {_float(element.mass)}"
+        )
+        values = (
+            element.alpha,
+            *element.beta,
+            element.alat,
+            element.esub,
+            element.asub,
+        )
+        lines.append(" ".join(_float(v) for v in values))
+        lines.append(
+            " ".join(_float(v) for v in (*element.t, element.rozero))
+            + f" {int(element.ibar)}"
+        )
+    pathlib.Path(path).write_text("\n".join(lines) + "\n")
+
+
+def write_meam_file(params: MEAMFile, path: str | pathlib.Path) -> None:
+    """Write ``params`` as a LAMMPS ``.meam`` parameter file.
+
+    Every scalar is written explicitly; table entries use the 1-based
+    element indices of the ``pair_coeff`` line.
+    """
+    lines = [
+        "# MEAM parameters written by arrayff",
+        f"rc = {_float(params.rc)}",
+        f"delr = {_float(params.delr)}",
+        f"augt1 = {int(params.augt1)}",
+        f"ialloy = {int(params.ialloy)}",
+        f"erose_form = {int(params.erose_form)}",
+        f"gsmooth_factor = {_float(params.gsmooth_factor)}",
+    ]
+    tables = (
+        ("nn2", params.nn2, True),
+        ("zbl", params.zbl, True),
+        ("Cmin", params.cmin, False),
+        ("Cmax", params.cmax, False),
+        ("attrac", params.attrac, False),
+        ("repuls", params.repuls, False),
+        ("re", params.re, False),
+        ("alpha", params.alpha_pair, False),
+        ("Ec", params.ec, False),
+    )
+    for name, table, integer in tables:
+        for key, value in sorted(table.items()):
+            index = ",".join(str(n + 1) for n in key)
+            text = str(int(value)) if integer else _float(value)
+            lines.append(f"{name}({index}) = {text}")
+    pathlib.Path(path).write_text("\n".join(lines) + "\n")

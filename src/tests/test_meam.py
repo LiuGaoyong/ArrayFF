@@ -151,3 +151,270 @@ def test_torch_backend_matches_numpy():
     np.testing.assert_allclose(
         other["energies"], reference["energies"], atol=1e-9
     )
+
+
+def _torch_module(**kwargs):
+    pytest.importorskip("torch")
+    if not Path(LIBRARY).exists():
+        pytest.skip("MEAM library is not installed")
+    from arrayff.models.meam._torch import MEAMTorch
+
+    return MEAMTorch(LIBRARY, CU, ("Cu",), **kwargs)
+
+
+def _rattled(seed: int = 7):
+    atoms = bulk("Cu", "fcc", a=3.62, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.08, seed=seed)
+    return atoms
+
+
+def test_meam_torch_untrained_matches_meam():
+    module = _torch_module()
+    atoms = _rattled()
+    props = ("energy", "forces", "energies")
+    reference = MEAM(LIBRARY, CU, ("Cu",)).evaluate(atoms, properties=props)
+    other = module.evaluate(atoms, properties=props)
+    assert other["energy"] == pytest.approx(
+        reference["energy"], rel=1e-12, abs=1e-12
+    )
+    for name in props[1:]:
+        np.testing.assert_allclose(other[name], reference[name], atol=1e-12)
+
+
+def test_meam_torch_parameter_gradients_match_finite_differences():
+    import torch
+
+    module = _torch_module()
+    atoms = _rattled()
+
+    def objective() -> torch.Tensor:
+        forces = module.forces_tensor(atoms)
+        return module(atoms) + 0.1 * (forces**2).sum()
+
+    loss = objective()
+    names = list(module.raw.keys())
+    grads = torch.autograd.grad(loss, [module.raw[n] for n in names])
+    step = 1e-6
+
+    def shifted(flat: torch.Tensor, index: int, value: float) -> float:
+        # Only the assignment is gradient-free: forces_tensor needs grad.
+        with torch.no_grad():
+            flat[index] = value
+        return float(objective().detach())
+
+    checked = 0
+    for name, gradient in zip(names, grads):
+        flat = module.raw[name].view(-1)
+        for index in range(min(flat.numel(), 4)):
+            original = float(flat[index].detach())
+            high = shifted(flat, index, original + step)
+            low = shifted(flat, index, original - step)
+            shifted(flat, index, original)
+            numeric = (high - low) / (2.0 * step)
+            assert float(gradient.view(-1)[index]) == pytest.approx(
+                numeric, rel=1e-5, abs=1e-6
+            ), name
+            checked += abs(numeric) > 1e-6
+    # Guard against a vacuous pass where every gradient is zero.
+    assert checked >= 10
+
+
+def test_meam_torch_training_lowers_loss():
+    import torch
+
+    target_model = MEAM(LIBRARY, CU, ("Cu",))
+    structures = [_rattled(seed) for seed in (11, 12, 13)]
+    targets = [
+        target_model.evaluate(a, properties=("energy", "forces"))
+        for a in structures
+    ]
+    module = _torch_module(trainable=("alpha", "esub", "re"))
+    with torch.no_grad():
+        module.raw["alpha"].add_(0.05)
+        module.raw["esub"].add_(-0.05)
+
+    def loss_value() -> torch.Tensor:
+        total = torch.zeros((), dtype=torch.float64)
+        for atoms, target in zip(structures, targets):
+            energy = module(atoms)
+            forces = module.forces_tensor(atoms)
+            total = total + (energy - target["energy"]) ** 2 / len(atoms)
+            total = total + (
+                (forces - torch.as_tensor(target["forces"])) ** 2
+            ).mean()
+        return total
+
+    optimizer = torch.optim.Adam(
+        [p for p in module.parameters() if p.requires_grad], lr=5e-3
+    )
+    module.train()
+    first = float(loss_value().detach())
+    for _ in range(15):
+        optimizer.zero_grad()
+        loss = loss_value()
+        loss.backward()
+        optimizer.step()
+    module.eval()
+    assert float(loss_value().detach()) < 0.5 * first
+
+
+def _sheared_copper():
+    """Rattled Cu in a slightly sheared, non-cubic periodic cell."""
+    atoms = bulk("Cu", "fcc", a=3.62, cubic=True).repeat((2, 2, 2))
+    cell = atoms.cell.array.copy()
+    cell[0, 1] += 0.08
+    cell[2, 2] *= 1.02
+    atoms.set_cell(cell, scale_atoms=True)
+    atoms.rattle(0.12, seed=8)
+    return atoms
+
+
+def _copper_nickel():
+    """Rattled Cu-Ni alloy: every element pair and triple is screened."""
+    atoms = bulk("Cu", "fcc", a=3.57, cubic=True).repeat((2, 2, 2))
+    symbols = np.array(atoms.get_chemical_symbols())
+    symbols[np.random.default_rng(9).permutation(len(atoms))[:13]] = "Ni"
+    atoms.set_chemical_symbols(symbols.tolist())
+    cell = atoms.cell.array.copy()
+    cell[1, 2] -= 0.06
+    atoms.set_cell(cell, scale_atoms=True)
+    atoms.rattle(0.12, seed=10)
+    return atoms
+
+
+_ANALYTIC_CASES = {
+    "cu": (_sheared_copper, CU, ("Cu",)),
+    "cuni": (_copper_nickel, None, ("Cu", "Ni")),
+}
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+@pytest.mark.parametrize("case", sorted(_ANALYTIC_CASES))
+def test_analytic_forces_and_stress_match_autodiff(case, backend):
+    if backend == "torch":
+        pytest.importorskip("torch")
+    if not Path(LIBRARY).exists():
+        pytest.skip("MEAM library is not installed")
+    build, meam, elements = _ANALYTIC_CASES[case]
+    atoms = build()
+    model = MEAM(LIBRARY, meam, elements, backend=backend)
+    assert model.capabilities.analytic_forces
+    assert model.capabilities.analytic_stress
+    system, nbrs, params = model._context(atoms)
+    # The screening derivative is only exercised by fractional S_ij.
+    from arrayff.models.meam.meam import _screening
+    from arrayff.neighbors.pairs import pair_view
+
+    screen = np.asarray(
+        _screening(pair_view(system, nbrs.pairs), nbrs, system.species, params)
+    )
+    assert np.sum((screen > 1e-6) & (screen < 1.0 - 1e-6)) >= 20
+    props = ("energy", "forces", "stress", "energies")
+    analytic = model.evaluate(atoms, properties=props, method="analytic")
+    autodiff = model.evaluate(atoms, properties=props, method="autodiff")
+    assert analytic["energy"] == pytest.approx(autodiff["energy"], abs=1e-9)
+    for name in props[1:]:
+        np.testing.assert_allclose(
+            analytic[name], autodiff[name], rtol=0.0, atol=1e-9
+        )
+    assert np.max(np.abs(analytic["forces"])) > 0.1
+    assert np.max(np.abs(analytic["stress"])) > 1e-3
+
+
+def test_analytic_forces_parameter_gradients_match_autodiff():
+    """Gradients of the closed-form forces in the parameters are exact."""
+    import torch
+
+    module = _torch_module()
+    atoms = _sheared_copper()
+    weights = torch.as_tensor(
+        np.random.default_rng(12).normal(size=(len(atoms), 3))
+    )
+    names = ("alpha", "re", "t", "cmin")
+    leaves = [module.raw[name] for name in names]
+    module.train()
+    try:
+        grads = {}
+        for method in ("analytic", "autodiff"):
+            forces = module.forces_tensor(atoms, method=method)
+            loss = (forces * weights).sum()
+            grads[method] = torch.autograd.grad(loss, leaves)
+    finally:
+        module.eval()
+    for name, mine, reference in zip(
+        names, grads["analytic"], grads["autodiff"]
+    ):
+        assert float(reference.abs().max()) > 1e-6, name
+        np.testing.assert_allclose(
+            mine.detach().numpy(),
+            reference.detach().numpy(),
+            rtol=1e-9,
+            atol=1e-9,
+            err_msg=name,
+        )
+
+
+def test_meam_writers_round_trip(tmp_path):
+    if not Path(LIBRARY).exists():
+        pytest.skip("MEAM library is not installed")
+    from arrayff.io.meam_library import (
+        read_library,
+        read_meam_file,
+        write_library,
+        write_meam_file,
+    )
+
+    library = read_library(LIBRARY)
+    file = read_meam_file(CU)
+    file.cmin[(0, 0, 0)] = 1.9
+    file.cmax[(0, 0, 0)] = 2.7
+    write_library(library, tmp_path / "library.meam")
+    write_meam_file(file, tmp_path / "Cu.meam")
+    assert read_library(tmp_path / "library.meam") == library
+    assert read_meam_file(tmp_path / "Cu.meam") == file
+
+
+def test_trained_meam_export_matches_lammps(tmp_path):
+    """LAMMPS reads the exported files and reproduces the trained module."""
+    import torch
+
+    from arrayff.io.meam_library import write_library, write_meam_file
+
+    module = _torch_module()
+    with torch.no_grad():
+        module.raw["alpha"].add_(0.02)
+        module.raw["re"].add_(0.004)
+        module.raw["beta"].add_(0.1)
+        module.raw["t"].add_(0.2)
+        module.raw["cmin"].add_(-0.1)
+    library, file = module.as_parameters()
+    write_library(library, tmp_path / "library.meam")
+    write_meam_file(file, tmp_path / "Cu.meam")
+    atoms = _rattled(seed=21)
+    energy, forces, _ = _lammps(
+        atoms, str(tmp_path / "library.meam"), str(tmp_path / "Cu.meam"), "Cu"
+    )
+    expected = module.evaluate(atoms, properties=("energy", "forces"))
+    assert expected["energy"] == pytest.approx(energy, abs=1e-7)
+    np.testing.assert_allclose(expected["forces"], forces, atol=1e-6)
+
+
+def test_meam_torch_as_parameters_round_trip():
+    """A numpy MEAM built from ``as_parameters`` reproduces the module."""
+    import torch
+
+    module = _torch_module()
+    with torch.no_grad():
+        module.raw["alpha"].add_(0.01)
+        module.raw["re"].add_(0.005)
+        module.raw["t"].add_(0.1)
+        module.raw["cmin"].add_(0.05)
+    library, file = module.as_parameters()
+    copy = MEAM(LIBRARY, CU, ("Cu",))
+    copy.library = {**copy.library, **library}
+    copy.file = file
+    copy.clear_cache()
+    copy._param_cache.clear()
+    atoms = _rattled()
+    energy = float(module(atoms).detach())
+    assert copy.energy(atoms) == pytest.approx(energy, rel=1e-12)

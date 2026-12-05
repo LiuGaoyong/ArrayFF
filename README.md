@@ -28,12 +28,12 @@ uv pip install -e ".[jax]"       # JAX backend (with autoray)
 uv pip install -e ".[sklearn]"   # scikit-learn neighbour builder
 uv pip install -e ".[builders]"  # sklearn / vesin / matscipy / pymatgen neighbours
 uv pip install -e ".[uf3]"       # NumPy autodiff for UF3
-uv pip install -e ".[reaxff]"    # NumPy autodiff for ReaxFF and MEAM
+uv pip install -e ".[reaxff]"    # NumPy autodiff for ReaxFF
 ```
 
 The hard dependencies are NumPy, SciPy (>= 1.6) and ASE. Without autograd
-every NumPy feature works except `method="autodiff"` (and the models that
-only have autodiff forces: ReaxFF and MEAM). Torch/JAX arrays and `jit=True`
+every NumPy feature works except `method="autodiff"` (and ReaxFF, which
+only has autodiff forces). Torch/JAX arrays and `jit=True`
 on those backends need autoray (pulled in by the `torch`/`jax` extras). A
 missing optional dependency raises `MissingBackendError` with the install
 command.
@@ -132,8 +132,10 @@ Charge models and ReaxFF keep their own tables.
 - **MEAM**: LAMMPS `library.meam` plus an optional `.meam` parameter file.
   Partial densities `rho^(0..3)`, `G(Gamma)` (`ibar` 0/1/3/4/-5), `augt1`,
   the pair potential of the fcc/bcc reference crystal and elliptical
-  many-body screening (`Cmin`/`Cmax`). Forces and stress are automatic
-  derivatives.
+  many-body screening (`Cmin`/`Cmax`). Forces and stress are closed form
+  (chain rule through `rho_l`, the pair potential and the screening
+  triplets) and agree with `method="autodiff"` to 1e-14. On a 256-atom Cu
+  cell energy+forces cost 1.4-1.5x the energy alone (2.3x with autodiff).
 
   ```python
   from arrayff.models import MEAM
@@ -204,7 +206,17 @@ result = pqeq.evaluate(atoms, properties=("energy", "forces", "charges",
 The built-in table `PQEQ_PARAMETERS` (H, C, N, O, Cu) is used when
 parameters are omitted; its values have not been checked entry by entry
 against the published tables, so pass explicit parameters for production
-work. PQEq runs on NumPy only.
+work.
+
+PQEq runs on NumPy, PyTorch and JAX (`backend=`). The charge and shell
+relaxation always runs in NumPy (L-BFGS on the shells, preconditioned by
+the per-atom spring and self-curvature, charges solved exactly at each
+step); the energy is then rebuilt on the backend
+with the charges and shells held fixed, so `method="autodiff"` forces and
+stress are exact (envelope theorem) and agree with the analytic ones to
+1e-9 on clusters and periodic cells. The relaxation dominates the cost: on
+the 4-atom periodic test cell energy+forces take about 22 ms on NumPy and
+PyTorch, 26 ms (analytic) and 42 ms (autodiff) on JAX.
 
 ## Monte Carlo
 
@@ -275,14 +287,121 @@ atoms.calc = model.to_calculator()  # trained parameters back into ASE
 
 Forces are summed per component: components with closed-form forces add
 them directly (they stay differentiable in the parameters, so force matching
-trains them); components without them (ReaxFF, MEAM) are differentiated with
-respect to one positions leaf shared by the batch. All modules follow
-`module.to(device, dtype)`.
+trains them); components without them (ReaxFF) are differentiated with
+respect to one positions leaf shared by the batch, together with one strain
+leaf per structure when stress is requested, in a single backward pass.
+All modules follow `module.to(device, dtype)`.
 
-`PQEqTorch` trains `chi`, `J` and `K_s`. Its charge and shell solve stays in
-NumPy; the energy gradient with respect to the parameters is exact (envelope
-theorem), while gradients of forces with respect to the parameters are not
-provided.
+Notes on the trainable modules:
+
+- `PQEqTorch` trains `chi`, `J` and `K_s`. The energy gradient with respect
+  to them is exact (envelope theorem). With `implicit=True` (default) the
+  forces and stress are also differentiable through the relaxed charges
+  and shells: the sensitivity `d(q, u)/d(theta)` is solved from the
+  bordered Hessian system (total charge fixed), which matches central
+  differences that re-relax at every step. It builds a dense `4N x 4N`
+  Hessian per structure while gradients are enabled, so it suits small
+  training structures. With `implicit=False` the force gradients with
+  respect to these parameters are zero (forces do not depend on them at
+  fixed `q`, `u`); `arrayff train` warns in that case when the force
+  weight is positive.
+- `MEAMTorch(library, meam, elements, trainable=...)` trains, per element,
+  `alpha`, `beta` (4), `t1..t3`, `esub`, `asub`, `re` and `rozero`, and the
+  screening bounds `Cmin`/`Cmax`; `ibar`, `Z` and the reference lattice stay
+  fixed. The reference density is recomputed from the parameters. Energy
+  and force gradients with respect to them match finite differences.
+  `as_parameters()` returns the library elements and the parameter file.
+- `ReaxFFTorch(ffield, species, trainable=...)` trains the entries of the
+  `ffield` file itself (sections `general`, `atom`, `bond`, `offdiag`,
+  `angle`, `torsion`, `hbond`); the expanded tables are rebuilt from them
+  in torch on every call. Masses, hydrogen-bond types, which interactions
+  exist, and the general parameters read as constants (`swa`, `swb`, the
+  bond-order cutoff, the triple-bond switch) stay fixed. `as_parameters()`
+  returns a `ReaxFFParameters`.
+
+`arrayff.io.export.export(model, path)` writes the parameters of a trained
+module (or of a `TorchModel` with one trainable component) in the format of
+the suffix:
+
+| Suffix | Content |
+|---|---|
+| `.ffield` / `.reax` | ReaxFF force field |
+| `.meam` / `.library` | MEAM library, plus `<stem>.params.meam` |
+| `.uf3` | UF2/UF3 LAMMPS table |
+| `.json` | UF2/UF3 coefficients, or per element LJ, Morse, LJ 9-3, QEq (`chi`, `J`), EEM (`chi`, `eta`) and PQEq (`chi`, `J`, `K_s`, `radius`, `Z`) parameters |
+
+Every format is read back in the tests and reproduces the trained energy;
+the exported MEAM files are also run through LAMMPS `pair_style meam`.
+
+### Training CLI
+
+`arrayff train` fits a `TorchModel` to reference structures read with
+`ase.io.read` (energies, forces and stresses from `atoms.info`,
+`atoms.arrays` or an attached single-point calculator, as ASE writes
+extxyz). It needs the `torch` extra.
+
+```bash
+arrayff train config.toml --set train.epochs=200 --set train.lr=1e-3
+arrayff train --spec lj --data train.extxyz --epochs 50
+arrayff eval  run/best.pt --data test.extxyz
+arrayff export run/best.pt --out trained.json
+```
+
+```toml
+[model]
+spec = "reaxff"
+species = [1, 8]
+[model.reaxff]                  # options of the component
+ffield = "ffield.reax.cho"
+charges = "none"
+trainable = ["atom", "bond"]
+
+[data]
+train = "train.extxyz"
+valid = "valid.extxyz"          # or valid_fraction = 0.1
+energy_key = "energy"
+forces_key = "forces"
+
+[loss]
+energy = 1.0                    # on the energy per atom
+forces = 10.0
+stress = 0.0
+
+[train]
+optimizer = "adam"              # adam | lbfgs
+lr = 3e-5
+epochs = 100
+batch_size = 8
+patience = 20                   # early stop after this many epochs
+seed = 0
+device = "cpu"
+
+[output]
+dir = "run/"
+export = "trained.ffield"       # written from best.pt, inside dir
+```
+
+- Precedence: defaults, the TOML file, the flags (`--spec`, `--data`,
+  `--epochs`, `--lr`, ...), then `--set section.key=value`, which takes
+  TOML values (`--set model.species=[1,8]`). No config file is needed.
+- The loss is the weighted mean squared error of the per-atom energy, the
+  force components and the stress components. Every epoch prints and
+  appends to `log.csv` the MAE and RMSE of each quantity on the validation
+  set (or, without one, on the training set).
+- `best.pt` (lowest validation loss) and `last.pt` hold the config, the
+  `state_dict`, the optimizer state, the shuffle state and the
+  early-stopping counters; `--resume run/last.pt` continues, and a resumed
+  run reproduces the uninterrupted one (tested with several batches per
+  epoch).
+- Neighbour tables (and the ReaxFF topology) of the training and
+  validation structures are built once and reused while their geometry is
+  unchanged (`TorchModel.cache_structures`).
+- `eval` prints the metrics (`--json` also writes them); `export` writes a
+  checkpoint in any of the formats above.
+
+Checked in `src/tests/test_cli.py` with LJ (Adam, resume, export),
+Morse (L-BFGS, config file, eval, export) and, under `-m slow`, a ReaxFF
+water fit exported to `ffield`.
 
 UF2/UF3 coefficients can also be fitted in closed form:
 
@@ -322,11 +441,11 @@ checked against the NumPy result.
 | `Morse` | yes | yes | yes | yes | yes | `MorseTorch` |
 | `EMT` | yes | yes | yes | yes | yes | `EMTTorch` |
 | `EAM` | yes | yes | yes | yes | yes | `EAMTorch` |
-| `MEAM` | yes | yes | yes | - | yes | `MEAMTorch` (not trainable) |
+| `MEAM` | yes | yes | yes | yes | yes | `MEAMTorch` |
 | `QEq` / `EEM` (cluster / periodic) | yes | yes | yes | yes, envelope theorem | yes, frozen or relaxed charges | `QEqTorch` / `EEMTorch` |
-| `PQEq` | yes | - | - | yes, envelope theorem | - | `PQEqTorch` |
+| `PQEq` | yes | yes | yes | yes, envelope theorem | yes, fixed relaxed charges and shells | `PQEqTorch` |
 | `UF2` / `UF3` | yes | yes | yes | yes | yes | `UF2Torch` / `UF3Torch` |
-| `ReaxFF` | yes | yes | yes | - | yes | `ReaxFFTorch` |
+| `ReaxFF` | yes | yes | yes | - (see [TODO.md](TODO.md)) | yes | `ReaxFFTorch` |
 | `CompositePotential` | yes | yes | yes | sum of components | sum of components | - |
 
 - `method="auto"` (default) uses closed-form derivatives when the model
@@ -336,7 +455,9 @@ checked against the NumPy result.
   solver accuracy, because the charge-response term vanishes at the minimum.
 - `method="autodiff"` uses autograd for NumPy (optional extra
   `arrayff[autograd]`), `torch.func` for PyTorch and `jax.grad` for JAX.
-  Stress is the derivative with respect to a homogeneous strain.
+  Stress is the derivative with respect to a homogeneous strain; when
+  forces and stress are both requested (and `jit` is off) one reverse pass
+  over positions and strain gives both.
 - `method="finite-difference"` is a diagnostic: forces stay analytic and only
   the stress is obtained by central differences.
 - `float32` and accelerators (`dtype=`, `device=`) are supported on PyTorch;
@@ -387,8 +508,9 @@ Reference data:
 | `arrayff.neighbors` | neighbour lists, triplets/quadruplets, Verlet cache |
 | `arrayff.models` | potentials, charge models, registry, composites |
 | `arrayff.engine` | derivative method, compilation, stress |
-| `arrayff.io` | file formats (EAM setfl, MEAM library, UF3 `.uf3`/JSON, ReaxFF `ffield`) |
+| `arrayff.io` | file formats (EAM setfl, MEAM library and parameter file, UF3 `.uf3`/JSON, ReaxFF `ffield`; readers and writers) and `export` |
 | `arrayff.interfaces` | `ArrayFFCalculator` (ASE), `TorchModel` (PyTorch) |
+| `arrayff.cli` | the `arrayff train` / `eval` / `export` command line |
 | `arrayff.mc` | Monte Carlo samplers, moves, local energy updates |
 | `arrayff.optimize` | ASE optimization, NEB and dimer helpers |
 

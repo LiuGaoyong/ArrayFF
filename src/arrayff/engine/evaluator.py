@@ -237,10 +237,13 @@ class Evaluator:
         self, system: System, nbrs: Any, params: Any, want: tuple[str, ...]
     ) -> dict[str, Any]:
         out: dict[str, Any] = {}
-        if "energy" in want or "forces" in want:
-            out.update(self._energy_forces(system, nbrs, params, want))
-        if "stress" in want:
-            out["stress"] = self.stress(system, nbrs, params)
+        if "forces" in want and "stress" in want and not self.compiles:
+            out.update(self._energy_forces_stress(system, nbrs, params))
+        else:
+            if "energy" in want or "forces" in want:
+                out.update(self._energy_forces(system, nbrs, params, want))
+            if "stress" in want:
+                out["stress"] = self.stress(system, nbrs, params)
         if "energies" in want:
             out["energies"] = self.model.per_atom_energy(system, nbrs, params)
         return out
@@ -324,19 +327,26 @@ class Evaluator:
             out["forces"] = forces
         return out
 
-    def stress(self, system: System, nbrs: Any, params: Any) -> Any:
-        """``(B, 3, 3)`` stress from the derivative (homogeneous strain)."""
-        positions = system.positions
-        basis = to_backend(
-            strain_basis(),
-            self.backend,
-            dtype=dtype_of(positions),
-            device=device_of(positions),
-        )
-        zero = do("zeros", (system.n_graphs, 6), like=positions)
-        eye = do("eye", 3, like=positions)
+    def _strained_total(
+        self, system: System, nbrs: Any, params: Any
+    ) -> Callable[[Any, Any], Any]:
+        """``(positions, strain (B, 6)) -> total energy`` under strain."""
+        energies = self.strained_energy(system, nbrs, params)
+        return lambda positions, strain: do("sum", energies(positions, strain))
 
-        def strained(strain_params: Any) -> Any:
+    def strained_energy(
+        self, system: System, nbrs: Any, params: Any
+    ) -> Callable[[Any, Any], Any]:
+        """``(positions, strain (B, 6)) -> (B,)`` energies under strain.
+
+        ``positions`` and ``strain`` are free leaves: at zero strain the
+        gradient of the energy is ``(dE/dR, V sigma)``, so one reverse pass
+        gives forces and stress together.
+        """
+        basis = self._strain_basis(system.positions)
+        eye = do("eye", 3, like=system.positions)
+
+        def strained(positions: Any, strain_params: Any) -> Any:
             strain = do("einsum", "bk,kij->bij", strain_params, basis)
             deform = eye + strain
             if system.n_graphs == 1:
@@ -346,16 +356,70 @@ class Evaluator:
                     "einsum", "ni,nij->nj", positions, deform[system.batch]
                 )
             cell = do("matmul", system.cell, deform)
-            return self._total(
+            return self.model.total_energy(
                 system.replace(positions=moved, cell=cell), nbrs, params
             )
 
-        derivative = ad.grad(strained)(zero)
+        return strained
+
+    def _strain_basis(self, like: Any) -> Any:
+        return to_backend(
+            strain_basis(),
+            self.backend,
+            dtype=dtype_of(like),
+            device=device_of(like),
+        )
+
+    def _sigma(self, system: System, derivative: Any) -> Any:
+        """Stress ``(B, 3, 3)`` from ``dE/d strain (B, 6)``."""
+        positions = system.positions
         weights = to_backend(
             np.array([1.0, 1.0, 1.0, 0.5, 0.5, 0.5]),
             self.backend,
             dtype=dtype_of(positions),
             device=device_of(positions),
         )
+        basis = self._strain_basis(positions)
         sigma = do("einsum", "bk,kij->bij", derivative * weights, basis)
         return sigma / graph_volume(system)[:, None, None]
+
+    def _energy_forces_stress(
+        self, system: System, nbrs: Any, params: Any
+    ) -> dict[str, Any]:
+        """Energy, forces and stress from one reverse pass.
+
+        Positions and the strain are packed into one flat vector so every
+        backend differentiates a single argument; at zero strain the
+        position gradient is the plain ``dE/dR``.
+        """
+        positions = system.positions
+        n = int(positions.shape[0])
+        b = system.n_graphs
+        strained = self._strained_total(system, nbrs, params)
+        zero = do("zeros", (b * 6,), like=positions)
+        packed = do(
+            "concatenate", [do("reshape", positions, (n * 3,)), zero]
+        )
+
+        def value(x: Any) -> Any:
+            return strained(
+                do("reshape", x[: n * 3], (n, 3)),
+                do("reshape", x[n * 3 :], (b, 6)),
+            )
+
+        total, gradient = ad.value_and_grad(value)(packed)
+        return {
+            "energy": self._per_graph(total, system, nbrs, params),
+            "forces": -do("reshape", gradient[: n * 3], (n, 3)),
+            "stress": self._sigma(
+                system, do("reshape", gradient[n * 3 :], (b, 6))
+            ),
+        }
+
+    def stress(self, system: System, nbrs: Any, params: Any) -> Any:
+        """``(B, 3, 3)`` stress from the derivative (homogeneous strain)."""
+        positions = system.positions
+        strained = self._strained_total(system, nbrs, params)
+        zero = do("zeros", (system.n_graphs, 6), like=positions)
+        derivative = ad.grad(lambda s: strained(positions, s))(zero)
+        return self._sigma(system, derivative)
