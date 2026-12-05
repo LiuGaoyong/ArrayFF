@@ -36,6 +36,9 @@ class NeighborCache[T]:
         self._value: T | None = None
         # Physical motion already spent when a wrap moved the reference.
         self._drift = 0.0
+        #: Bumped on every rebuild or in-place wrap fix; tables derived
+        #: from the cached value are valid only for one version.
+        self.version = 0
 
     @staticmethod
     def geometry_key(atoms: Atoms) -> str:
@@ -74,12 +77,14 @@ class NeighborCache[T]:
                     # real motion so the next steps still rebuild on time.
                     self._positions = positions.copy()
                     self._drift += displacement
+                    self.version += 1
                 return self._value
         value = build(float(cutoff) + self.skin)
         self._key = key
         self._positions = positions.copy()
         self._value = value
         self._drift = 0.0
+        self.version += 1
         return value
 
     def clear(self) -> None:

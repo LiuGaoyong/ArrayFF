@@ -1,38 +1,50 @@
 """MEAM with reference-structure pair potentials and elliptical screening.
 
-Forces are the automatic derivative of the total energy.  Per-atom energies
-are the embedding energy plus half of every screened pair.  ``ibar`` and
-``augt1`` follow LAMMPS ``pair_style meam``.  Reference shells are fcc and bcc.
+The kernel runs on the cached pair table and on the
+:class:`~arrayff.neighbors._manybody.TripletList` built from it, and goes
+through :func:`~arrayff.core.dispatch.do`, so it works on every backend.
+Forces and stress are the automatic derivatives of the energy (Evaluator);
+per-atom energies are the embedding energy plus half of every screened pair.
+
+* ``rho^(0..3)`` partial densities and ``G(Gamma)`` follow LAMMPS
+  ``pair_style meam`` (``ibar`` and ``augt1``).  ``t`` of the centre atom
+  is used for ``Gamma``.
+* The pair potential is the one implied by the fcc / bcc reference crystal
+  of the centre atom: an atom with ``Z`` neighbours at ``r`` has the Rose
+  energy.
+* ``S_ij`` multiplies ``s_ijk`` over every third atom ``k`` inside the
+  ellipse ``C = Cmax``.  ``k`` lies within ``sqrt(ebound) * r_ij`` of both
+  ends, so the table radius is ``rc * sqrt(max ebound)``.
 """
 
 from __future__ import annotations
 
+import dataclasses as dc
 import math
 from typing import Any
 
 import numpy as np
-from ase import Atoms
 
-from arrayff.core.exceptions import ScopeError
+from arrayff.core.dispatch import do, segment_sum
+from arrayff.core.system import System, graph_sum
 from arrayff.io.meam_library import (
     MEAMElement,
-    MEAMFile,
     read_library,
     read_meam_file,
 )
 from arrayff.models.base import Capabilities, Potential
+from arrayff.neighbors._manybody import build_triplets
+from arrayff.neighbors.container import Neighbors
+from arrayff.neighbors.pairs import pair_view
 
 __all__ = ["MEAM"]
 
-try:
-    import autograd.numpy as anp
-    from autograd import grad as _grad
-except ImportError:  # pragma: no cover
-    anp = np
-    _grad = None
+_CMIN = 2.0
+_CMAX = 2.8
 
 
 def _units(lattice: str) -> np.ndarray:
+    """Unit vectors to the nearest neighbours of the reference lattice."""
     if lattice == "fcc":
         vectors = []
         for axis in range(3):
@@ -63,71 +75,188 @@ def _nearest(element: MEAMElement) -> float:
     raise NotImplementedError(element.lattice)
 
 
-def _cutoff(distance, rc: float, delr: float):
-    if delr <= 0.0:
-        return anp.where(distance < rc, 1.0, 0.0)
-    xi = (distance - (rc - delr)) / delr
-    inner = anp.clip(1.0 - xi, 0.0, 1.0)
-    smooth = (1.0 - inner**4) ** 2
-    return anp.where(
-        distance <= rc - delr, 1.0, anp.where(distance >= rc, 0.0, smooth)
+def _shell_sums(lattice: str) -> tuple[float, float, float]:
+    """``(s1, s2, s3)``: angular sums of the reference shell.
+
+    For equal weights ``w`` on every neighbour the partial densities are
+    ``rho_l = w_l^2 * s_l``.
+    """
+    units = _units(lattice)
+    first = units.sum(axis=0)
+    second = units.T @ units
+    third = np.einsum("ja,jb,jc->abc", units, units, units)
+    s1 = float(first @ first)
+    s2 = float(np.sum(second**2) - len(units) ** 2 / 3.0)
+    s3 = float(np.sum(third**2) - 0.6 * s1)
+    return s1, s2, s3
+
+
+def _ebound(cmax: float) -> float:
+    return cmax * cmax / (4.0 * (cmax - 1.0))
+
+
+# -- kernels (backend agnostic, ``do`` only) ---------------------------------
+def _radial_cutoff(r: Any, rc: float, delr: float) -> Any:
+    """1 below ``rc - delr``, ``(1 - (1 - x)^4)^2`` across, 0 beyond ``rc``."""
+    x = (rc - r) / delr
+    x = do("where", x < 0.0, x * 0.0, do("where", x > 1.0, x * 0.0 + 1.0, x))
+    return (1.0 - (1.0 - x) ** 4) ** 2
+
+
+def _rose(r: Any, re: Any, alpha: Any, ec: Any) -> Any:
+    astar = alpha * (r / re - 1.0)
+    return -ec * (1.0 + astar) * do("exp", -astar)
+
+
+def _g(gamma: Any, ibar: Any, choices: tuple[int, ...]) -> Any:
+    """``G(Gamma)`` for every ``ibar`` form present (see LAMMPS docs)."""
+
+    def one(value: int) -> Any:
+        if value in (0, 4):
+            shifted = 1.0 + gamma
+            safe = do("where", shifted > 1e-12, shifted, shifted * 0.0 + 1e-12)
+            return do("sqrt", safe)
+        if value == 1:
+            return do("exp", 0.5 * gamma)
+        if value == 3:
+            return 2.0 / (1.0 + do("exp", -gamma))
+        if value == -5:
+            shifted = 1.0 + gamma
+            ones = gamma * 0.0 + 1.0
+            sign = do("where", shifted >= 0.0, ones, -ones)
+            magnitude = do("abs", shifted)
+            tiny = ones * 1e-30
+            safe = do("where", magnitude > 1e-30, magnitude, tiny)
+            return sign * do("sqrt", safe)
+        raise NotImplementedError(f"MEAM ibar={value} is not implemented")
+
+    result = one(choices[0])
+    for value in choices[1:]:
+        result = do("where", ibar == value, one(value), result)
+    return result
+
+
+def _background(rho0, rho1, rho2, rho3, t, ibar, choices):
+    """``rho0 G(Gamma)``, zero where there is no density."""
+    occupied = rho0 > 0.0
+    safe = do("where", occupied, rho0, rho0 * 0.0 + 1.0)
+    gamma = (t[..., 1] * rho1 + t[..., 2] * rho2 + t[..., 3] * rho3) / (
+        safe * safe
     )
+    return do("where", occupied, rho0 * _g(gamma, ibar, choices), rho0 * 0.0)
 
 
-def _rose(distance, re: float, alpha: float, ec: float):
-    astar = alpha * (distance / re - 1.0)
-    return -ec * (1.0 + astar) * anp.exp(-astar)
+def _embedding(background, reference, asub, esub):
+    ratio = background / reference
+    positive = ratio > 0.0
+    safe = do("where", positive, ratio, ratio * 0.0 + 1.0)
+    value = asub * esub * ratio * do("log", safe)
+    return do("where", positive, value, ratio * 0.0)
 
 
-def _concrete(value) -> float:
-    """Python float of a numpy value or an autograd box."""
-    value = getattr(value, "_value", value)
-    return float(np.asarray(value))
+def _shell_density(r, species, params, rc, delr, choices):
+    """Background density of the reference shell of ``species`` at ``r``."""
+    re = params["re"][species]
+    rozero = params["rozero"][species]
+    beta = params["beta"][species]
+    fc = _radial_cutoff(r, rc, delr)
+    scaled = r / re - 1.0
+    w = [rozero * do("exp", -beta[..., k] * scaled) * fc for k in range(4)]
+    rho0 = params["z"][species] * w[0]
+    rho1 = params["s1"][species] * w[1] ** 2
+    rho2 = params["s2"][species] * w[2] ** 2
+    rho3 = params["s3"][species] * w[3] ** 2
+    t = params["t"][species]
+    ibar = params["ibar"][species]
+    return _background(rho0, rho1, rho2, rho3, t, ibar, choices)
 
 
-def _mic(delta, cell, periodic):
-    if cell is None:
-        return delta
-    fractional = anp.dot(delta, anp.linalg.inv(cell))
-    wrapped = fractional - anp.round(fractional) * periodic
-    return anp.dot(wrapped, cell)
+def _phi(r, species, params, rc, delr, choices):
+    """Pair potential of the reference crystal of ``species``."""
+    rho = _shell_density(r, species, params, rc, delr, choices)
+    embedding = _embedding(
+        rho,
+        params["rho_ref"][species],
+        params["asub"][species],
+        params["esub"][species],
+    )
+    rose = _rose(
+        r,
+        params["re"][species],
+        params["alpha"][species],
+        params["esub"][species],
+    )
+    return 2.0 / params["z"][species] * (rose - embedding)
 
 
-def _g(gamma, ibar: int):
-    if ibar in (0, 4):
-        return anp.sqrt(anp.maximum(1.0 + gamma, 1e-12))
-    if ibar == 1:
-        return anp.exp(0.5 * gamma)
-    if ibar == 3:
-        return 2.0 / (1.0 + anp.exp(-gamma))
-    if ibar == -5:
-        sign = anp.where(1.0 + gamma >= 0.0, 1.0, -1.0)
-        return sign * anp.sqrt(anp.abs(1.0 + gamma))
-    raise NotImplementedError(f"ibar={ibar}")
+def _switch(xik, xjk, cmin, cmax):
+    """``s_ijk``: 1 outside the ellipse, the switch of ``C`` inside it."""
+    difference = xik - xjk
+    denominator = 1.0 - difference * difference
+    bound = cmax * cmax / (4.0 * (cmax - 1.0))
+    outside = (denominator <= 1e-8) | (xik > bound) | (xjk > bound)
+    safe = do("where", outside, denominator * 0.0 + 1.0, denominator)
+    c = (2.0 * (xik + xjk) - difference * difference - 1.0) / safe
+    x = (c - cmin) / (cmax - cmin)
+    x = do("where", x < 0.0, x * 0.0, do("where", x > 1.0, x * 0.0 + 1.0, x))
+    value = (1.0 - (1.0 - x) ** 4) ** 2
+    return do("where", outside, value * 0.0 + 1.0, value)
 
 
-def _partials(directions, radial0, radial1, radial2, radial3):
-    """Return ``rho0`` and the three squared angular densities."""
-    rho0 = anp.sum(radial0)
-    mom1 = anp.sum(radial1[:, None] * directions, axis=0)
-    rho1 = anp.sum(mom1**2)
-    outer = directions[:, :, None] * directions[:, None, :]
-    mom2 = anp.sum(radial2[:, None, None] * outer, axis=0)
-    rho2 = anp.sum(mom2**2) - anp.sum(radial2) ** 2 / 3.0
-    cubic = anp.zeros((3, 3, 3))
-    linear = anp.zeros(3)
-    for vector, weight in zip(directions, radial3):
-        linear = linear + weight * vector
-        term = vector[:, None, None] * vector[None, :, None]
-        cubic = cubic + weight * term * vector[None, None, :]
-    rho3 = anp.sum(cubic**2) - 0.6 * anp.sum(linear**2)
-    return rho0, rho1, rho2, rho3
+def _screening(view, nbrs, species, params):
+    """``S_ij`` of every edge (1 when no third atom is near the bond)."""
+    triplets = nbrs.triplets
+    count = int(view.r.shape[0])
+    if triplets is None or int(triplets.center.shape[0]) == 0:
+        return view.r * 0.0 + 1.0
+    first = triplets.edge_first
+    second = triplets.edge_second
+    d_first = view.vectors[first]
+    d_second = view.vectors[second]
+    r1 = do("sum", d_first * d_first, axis=-1)
+    r2 = do("sum", d_second * d_second, axis=-1)
+    gap = d_second - d_first
+    r12 = do("sum", gap * gap, axis=-1)
+    centre = species[triplets.center]
+    s_first = species[triplets.first]
+    s_second = species[triplets.second]
+    cmin, cmax = params["cmin"], params["cmax"]
+    # Bond i->first screened by second, and bond i->second by first.
+    one = _switch(
+        r2 / r1,
+        r12 / r1,
+        cmin[centre, s_first, s_second],
+        cmax[centre, s_first, s_second],
+    )
+    two = _switch(
+        r1 / r2,
+        r12 / r2,
+        cmin[centre, s_second, s_first],
+        cmax[centre, s_second, s_first],
+    )
+    factors = do("concatenate", [one, two], axis=0)
+    edges = do("concatenate", [first, second], axis=0)
+    blocked = factors <= 0.0
+    logs = do("log", do("where", blocked, factors * 0.0 + 1.0, factors))
+    zeros = do("where", blocked, factors * 0.0 + 1.0, factors * 0.0)
+    total = segment_sum(logs, edges, count)
+    hits = segment_sum(zeros, edges, count)
+    return do("where", hits > 0.0, total * 0.0, do("exp", total))
 
 
-class MEAM(Potential):
-    """MEAM from a LAMMPS library and an optional parameter file."""
+class MEAM(Potential[dict[str, Any]]):
+    """MEAM from a LAMMPS library and an optional parameter file.
+
+    Parameters
+    ----------
+    library, meam:
+        Paths of ``library.meam`` and the parameter file (``Cu.meam``).
+    elements:
+        Library names in pair-coeff order, e.g. ``("Cu",)``.
+    """
 
     name = "meam"
+    default_layout = "edges"
     capabilities = Capabilities(
         analytic_forces=False,
         analytic_stress=False,
@@ -144,6 +273,8 @@ class MEAM(Potential):
         backend: str = "numpy",
         dtype: Any = None,
         device: Any = None,
+        builder: str = "scipy",
+        skin: float = 0.5,
         jit: bool = False,
         method: str = "auto",
     ) -> None:
@@ -155,278 +286,187 @@ class MEAM(Potential):
         ]
         if unknown:
             raise KeyError(f"MEAM library has no {unknown}")
-        self._index = {
+        self._slot = {
             self.library[name].atomic_number: slot
             for slot, name in enumerate(self.element_names)
         }
+        self.rc = float(self.file.rc)
+        self.delr = float(self.file.delr)
+        largest = max(
+            [_CMAX, *(float(value) for value in self.file.cmax.values())]
+        )
+        # Screening atoms sit within sqrt(ebound) * r_ij <= that of the
+        # centre, so the table must reach that far.
+        reach = self.rc * math.sqrt(max(1.0, _ebound(largest)))
+        self._choices = tuple(
+            sorted({int(self.library[n].ibar) for n in self.element_names})
+        )
+        self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
         super().__init__(
-            self.file.rc,
+            reach,
             backend=backend,
             dtype=dtype,
             device=device,
-            skin=0.0,
+            builder=builder,
+            skin=skin,
             jit=jit,
             method=method,
+            layout="edges",
         )
 
-    def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        return {}
-
-    def per_atom_energy(self, system, nbrs, params):
-        raise ScopeError(
-            "MEAM per-atom energies are returned by evaluate"
-        )
-
-    def _element(self, slot: int) -> MEAMElement:
-        return self.library[self.element_names[slot]]
+    # -- parameters ---------------------------------------------------------
+    def _element(self, number: int) -> MEAMElement:
+        try:
+            return self.library[self.element_names[self._slot[int(number)]]]
+        except KeyError:
+            raise KeyError(
+                f"Element Z={number} is not in the MEAM elements "
+                f"{self.element_names}"
+            ) from None
 
     def _ts(self, element: MEAMElement) -> np.ndarray:
         values = np.array(element.t, dtype=float)
         if int(self.file.augt1):
-            values = values.copy()
             values[1] = values[1] + 0.6 * values[3]
         return values
 
-    def evaluate(
+    def _reference_density(self, element: MEAMElement) -> float:
+        re = _nearest(element)
+        s1, s2, s3 = _shell_sums(element.lattice)
+        fc = float(_radial_cutoff(np.asarray(re), self.rc, self.delr))
+        w = element.rozero * fc
+        t = self._ts(element)
+        rho0 = element.z * w
+        gamma = (t[1] * s1 + t[2] * s2 + t[3] * s3) * w * w / (rho0 * rho0)
+        ibar = np.asarray(element.ibar)
+        g = float(_g(np.asarray(gamma), ibar, self._choices))
+        return float(rho0 * g)
+
+    def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
+        key = tuple(int(z) for z in elements)
+        cached = self._param_cache.get(key)
+        if cached is not None:
+            return cached
+        found = [self._element(z) for z in key]
+        slots = [self._slot[z] for z in key]
+        sums = np.array([_shell_sums(e.lattice) for e in found])
+        size = len(key)
+        cmin = np.full((size, size, size), _CMIN)
+        cmax = np.full((size, size, size), _CMAX)
+        for a in range(size):
+            for b in range(size):
+                lo, hi = sorted((slots[a], slots[b]))
+                for c in range(size):
+                    cmin[a, b, c] = self.file.cmin.get(
+                        (lo, hi, slots[c]), _CMIN
+                    )
+                    cmax[a, b, c] = self.file.cmax.get(
+                        (lo, hi, slots[c]), _CMAX
+                    )
+        data = {
+            "re": np.array([_nearest(e) for e in found]),
+            "rozero": np.array([e.rozero for e in found]),
+            "beta": np.array([e.beta for e in found], dtype=float),
+            "t": np.array([self._ts(e) for e in found]),
+            "z": np.array([float(e.z) for e in found]),
+            "alpha": np.array([e.alpha for e in found]),
+            "esub": np.array([e.esub for e in found]),
+            "asub": np.array([e.asub for e in found]),
+            "s1": sums[:, 0],
+            "s2": sums[:, 1],
+            "s3": sums[:, 2],
+            "rho_ref": np.array([self._reference_density(e) for e in found]),
+            "cmin": cmin,
+            "cmax": cmax,
+        }
+        params = {name: self._to_backend(value) for name, value in data.items()}
+        params["ibar"] = self._to_backend(
+            np.array([int(e.ibar) for e in found], dtype=np.int64)
+        )
+        self._param_cache[key] = params
+        return params
+
+    # -- neighbour tables ---------------------------------------------------
+    def _extend_neighbors(self, system: System, nbrs: Neighbors) -> Neighbors:
+        pairs = nbrs.pairs.to_backend("numpy")
+        view = pair_view(system, pairs)
+        triplets = build_triplets(
+            pairs, np.asarray(view.r), self.cutoff + self.skin
+        )
+        return dc.replace(
+            nbrs, triplets=triplets.to_backend(self.backend, self.device)
+        )
+
+    # -- kernels --------------------------------------------------------------
+    def analytic(
         self,
-        atoms: Atoms,
-        *,
-        properties: tuple[str, ...] = ("energy",),
-        method: str | None = None,
+        system: System,
+        nbrs: Neighbors,
+        params: dict[str, Any],
+        want: tuple[str, ...],
     ) -> dict[str, Any]:
-        positions = anp.array(np.asarray(atoms.positions, dtype=float))
-        species = np.array([self._index[int(z)] for z in atoms.numbers])
-        cell = anp.array(np.asarray(atoms.cell.array, dtype=float))
-        periodic = anp.array(np.asarray(atoms.pbc, dtype=float))
-        if not np.any(atoms.pbc):
-            cell = None
-            periodic = None
-        atomic = _per_atom(self, positions, species, cell, periodic)
-        out: dict[str, Any] = {"energy": float(anp.sum(atomic))}
-        if "energies" in properties:
-            out["energies"] = np.asarray(atomic, dtype=float)
-        if "forces" in properties:
-            out["forces"] = np.asarray(
-                _forces(self, positions, species, cell, periodic), dtype=float
-            )
-        if "stress" in properties and cell is not None:
-            out["stress"] = _stress(self, atoms, species)
+        """Energies only; forces and stress come from autodiff."""
+        energies = self.per_atom_energy(system, nbrs, params)
+        out: dict[str, Any] = {}
+        if "energy" in want:
+            out["energy"] = graph_sum(energies, system)
+        if "energies" in want:
+            out["energies"] = energies
         return out
 
-    def energies(
-        self, atoms: Atoms, *, method: str | None = None
-    ) -> np.ndarray:
-        return self.evaluate(atoms, properties=("energies",))["energies"]
-
-
-def _background(model: MEAM, element: MEAMElement, rho0, rho1, rho2, rho3):
-    t = model._ts(element)
-    safe = anp.maximum(rho0, 1e-30)
-    gamma = (t[1] * rho1 + t[2] * rho2 + t[3] * rho3) / safe**2
-    return anp.where(rho0 > 0.0, rho0 * _g(gamma, element.ibar), 0.0)
-
-
-def _shell_background(model: MEAM, element: MEAMElement, distance):
-    directions = anp.array(_units(element.lattice))
-    re = _nearest(element)
-    beta = element.beta
-    count = directions.shape[0]
-    radial = []
-    for order in range(4):
-        decay = anp.exp(-beta[order] * (distance / re - 1.0))
-        scale = element.rozero * decay * _cutoff(
-            distance, model.file.rc, model.file.delr
+    def per_atom_energy(
+        self, system: System, nbrs: Neighbors, params: dict[str, Any]
+    ) -> Any:
+        species = system.species
+        view = pair_view(system, nbrs.pairs)
+        r = view.r
+        centre = view.gather_i(species)
+        neighbour = view.gather_j(species)
+        weight = _screening(view, nbrs, species, params) * _radial_cutoff(
+            r, self.rc, self.delr
         )
-        radial.append(scale * anp.ones(count))
-    rho0, rho1, rho2, rho3 = _partials(directions, *radial)
-    return _background(model, element, rho0, rho1, rho2, rho3)
-
-
-def _phi(model: MEAM, element: MEAMElement, distance):
-    re = _nearest(element)
-    rho = _shell_background(model, element, distance)
-    rho_eq = _shell_background(model, element, re)
-    ratio = rho / rho_eq
-    embedding = element.asub * element.esub * ratio * anp.log(ratio)
-    rose = _rose(distance, re, element.alpha, element.esub)
-    return 2.0 / element.z * (rose - embedding)
-
-
-def _c_limits(meam: MEAMFile, si: int, sj: int, sk: int) -> tuple[float, float]:
-    lo, hi = (si, sj) if si <= sj else (sj, si)
-    return (
-        float(meam.cmin.get((lo, hi, sk), 2.0)),
-        float(meam.cmax.get((lo, hi, sk), 2.8)),
-    )
-
-
-def _shifts(cell, rc: float) -> list[np.ndarray]:
-    """Lattice translations that can fall inside a sphere of radius ``rc``."""
-    if cell is None:
-        return [np.zeros(3)]
-    lengths = np.linalg.norm(np.asarray(cell), axis=1)
-    span = int(math.ceil(rc / float(lengths.min()))) + 1
-    shifts = []
-    matrix = np.asarray(cell)
-    for ix in range(-span, span + 1):
-        for iy in range(-span, span + 1):
-            for iz in range(-span, span + 1):
-                shifts.append(ix * matrix[0] + iy * matrix[1] + iz * matrix[2])
-    return shifts
-
-
-def _screen_one(
-    positions, i, j, origin, rij, species, rc, meam: MEAMFile, shifts
-):
-    """Screen the bond from atom ``i`` to ``positions[i] + origin``."""
-    factor = 1.0
-    n = positions.shape[0]
-    bond = origin
-    start = positions[i]
-    end = positions[i] + bond
-    for other in range(n):
-        for shift in shifts:
-            if other == i and float(np.linalg.norm(shift)) < 1e-12:
-                continue
-            point = positions[other] + shift
-            # Skip the bond's own endpoint.
-            gap = _concrete(anp.sqrt(anp.sum((point - end) ** 2)))
-            if other == i and gap < 1e-8:
-                continue
-            v_ik = point - start
-            v_jk = point - end
-            rik = anp.sqrt(anp.sum(v_ik**2))
-            rjk = anp.sqrt(anp.sum(v_jk**2))
-            concrete_ik = _concrete(rik)
-            concrete_jk = _concrete(rjk)
-            if concrete_ik >= rc or concrete_jk >= rc or concrete_ik < 1e-8:
-                continue
-            xik = (rik / rij) ** 2
-            xjk = (rjk / rij) ** 2
-            denom = 1.0 - (xik - xjk) ** 2
-            denom_value = _concrete(denom)
-            # A non-positive denominator means the third atom is outside the
-            # ellipse and does not screen the bond (LAMMPS calc_C).
-            if denom_value <= 1e-8:
-                continue
-            cvalue = (2.0 * (xik + xjk) - (xik - xjk) ** 2 - 1.0) / denom
-            cmin, cmax = _c_limits(
-                meam, int(species[i]), int(species[j]), int(species[other])
-            )
-            number = _concrete(cvalue)
-            if number <= cmin:
-                return 0.0
-            if number >= cmax:
-                continue
-            x = (number - cmin) / (cmax - cmin)
-            factor *= (1.0 - (1.0 - x) ** 4) ** 2
-    return factor
-
-
-def _per_atom(model: MEAM, positions, species, cell, periodic):
-    n = positions.shape[0]
-    rc = model.file.rc
-    shifts = _shifts(None if cell is None else np.asarray(cell), rc)
-    bags: list[list[tuple]] = [[] for _ in range(n)]
-    for i in range(n):
-        for j in range(n):
-            for shift in shifts:
-                if i == j and float(np.linalg.norm(shift)) < 1e-12:
-                    continue
-                delta = positions[j] + shift - positions[i]
-                distance = anp.sqrt(anp.sum(delta**2))
-                concrete = _concrete(distance)
-                if concrete >= rc or concrete < 1e-8:
-                    continue
-                screen = _screen_one(
-                    positions,
-                    i,
-                    j,
-                    delta,
-                    distance,
-                    species,
-                    rc,
-                    model.file,
-                    shifts,
-                )
-                bags[i].append((j, distance, delta / distance, screen))
-    atomic = anp.zeros(n)
-    for i in range(n):
-        element = model._element(int(species[i]))
-        if not bags[i]:
-            continue
-        directions = anp.stack([item[2] for item in bags[i]])
-        radials = []
-        for order in range(4):
-            # Density of the neighbour species.
-            pieces = []
-            for slot, (j, distance, _direction, screen) in enumerate(bags[i]):
-                neighbour = model._element(int(species[j]))
-                re = _nearest(neighbour)
-                decay = anp.exp(
-                    -neighbour.beta[order] * (distance / re - 1.0)
-                )
-                pieces.append(
-                    neighbour.rozero
-                    * decay
-                    * _cutoff(distance, rc, model.file.delr)
-                    * screen
-                )
-            radials.append(anp.stack(pieces))
-        rho0, rho1, rho2, rho3 = _partials(directions, *radials)
-        background = _background(model, element, rho0, rho1, rho2, rho3)
-        reference = _shell_background(model, element, _nearest(element))
-        ratio = background / reference
-        embedding = element.asub * element.esub * ratio * anp.log(
-            anp.maximum(ratio, 1e-30)
+        re = params["re"][neighbour]
+        beta = params["beta"][neighbour]
+        rozero = params["rozero"][neighbour]
+        scaled = r / re - 1.0
+        w = [
+            rozero * do("exp", -beta[..., order] * scaled) * weight
+            for order in range(4)
+        ]
+        unit = view.vectors / r[:, None]
+        outer = unit[:, :, None] * unit[:, None, :]
+        cubic = outer[:, :, :, None] * unit[:, None, None, :]
+        count = int(r.shape[0])
+        rho0 = view.to_atoms(w[0])
+        linear = view.to_atoms(w[1][:, None] * unit)
+        tensor2 = view.to_atoms(
+            do("reshape", w[2][:, None, None] * outer, (count, 9))
         )
-        half = 0.0
-        for j, distance, _direction, screen in bags[i]:
-            half = half + 0.5 * _phi(model, element, distance) * screen
-        atomic = atomic + (embedding + half) * _mask(n, i)
-    return atomic
-
-
-def _mask(n: int, index: int):
-    return anp.array([1.0 if slot == index else 0.0 for slot in range(n)])
-
-
-def _forces(model, positions, species, cell, periodic):
-    if _grad is None:
-        raise RuntimeError("MEAM forces require autograd")
-
-    def total(pos):
-        return anp.sum(_per_atom(model, pos, species, cell, periodic))
-
-    return -_grad(total)(positions)
-
-
-def _stress(model: MEAM, atoms: Atoms, species) -> np.ndarray:
-    cell = np.array(atoms.cell.array, dtype=float)
-    volume = float(atoms.get_volume())
-    step = 1e-6
-    periodic = anp.array(np.asarray(atoms.pbc, dtype=float))
-
-    def energy(configuration: Atoms) -> float:
-        return float(
-            anp.sum(
-                _per_atom(
-                    model,
-                    anp.array(configuration.positions),
-                    species,
-                    anp.array(configuration.cell.array),
-                    periodic,
-                )
-            )
+        trace2 = view.to_atoms(w[2])
+        tensor3 = view.to_atoms(
+            do("reshape", w[3][:, None, None, None] * cubic, (count, 27))
         )
-
-    base = energy(atoms)
-    stress = np.zeros((3, 3))
-    for row in range(3):
-        for col in range(3):
-            deform = np.eye(3)
-            deform[row, col] += step
-            moved = atoms.copy()
-            moved.set_cell(deform @ cell, scale_atoms=True)
-            stress[row, col] = (energy(moved) - base) / step / volume
-    return stress.reshape(1, 3, 3)
+        linear3 = view.to_atoms(w[3][:, None] * unit)
+        rho1 = do("sum", linear * linear, axis=-1)
+        rho2 = do("sum", tensor2 * tensor2, axis=-1) - trace2 * trace2 / 3.0
+        rho3 = do("sum", tensor3 * tensor3, axis=-1) - 0.6 * do(
+            "sum", linear3 * linear3, axis=-1
+        )
+        background = _background(
+            rho0,
+            rho1,
+            rho2,
+            rho3,
+            params["t"][species],
+            params["ibar"][species],
+            self._choices,
+        )
+        embedding = _embedding(
+            background,
+            params["rho_ref"][species],
+            params["asub"][species],
+            params["esub"][species],
+        )
+        phi = _phi(r, centre, params, self.rc, self.delr, self._choices)
+        pair = view.to_atoms(0.5 * phi * weight)
+        return embedding + pair

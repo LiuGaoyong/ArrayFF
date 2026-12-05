@@ -78,7 +78,7 @@ EXPECTED = {
     "models/reaxff/model.py": {"energy_terms", "total_energy"},
     "models/reaxff/terms/angles.py": {"valence_angles"},
     "models/reaxff/terms/torsions.py": {"torsions"},
-    "models/meam/meam.py": {"_rose", "_g"},
+    "models/meam/meam.py": {"_rose", "_g", "per_atom_energy"},
     "models/electrostatics/kernels.py": {"full", "remainder", "_beta"},
 }
 ROOT = pathlib.Path(__file__).parents[1] / "arrayff"

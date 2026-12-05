@@ -8,9 +8,20 @@ from ase.build import bulk
 
 from arrayff.models.electrostatics import QEq
 from arrayff.models import EMT, LennardJones, Morse
-from arrayff.core.dispatch import to_backend
+from arrayff.core.dispatch import do, to_backend
 
 torch = pytest.importorskip("torch")
+
+
+@pytest.mark.parametrize("name", ["ones", "zeros", "eye"])
+def test_creation_follows_like_dtype_and_device(name):
+    """``do`` must keep autoray's dtype/device injection from ``like``."""
+    shape = 3 if name == "eye" else (3,)
+    like = torch.zeros(2, dtype=torch.float64)
+    assert do(name, shape, like=like).dtype == torch.float64
+    if torch.backends.mps.is_available():
+        on_mps = torch.zeros(2, device="mps")
+        assert do(name, shape, like=on_mps).device.type == "mps"
 
 
 def _cu():

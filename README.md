@@ -28,14 +28,15 @@ uv pip install -e ".[jax]"       # JAX backend (with autoray)
 uv pip install -e ".[sklearn]"   # scikit-learn neighbour builder
 uv pip install -e ".[builders]"  # sklearn / vesin / matscipy / pymatgen neighbours
 uv pip install -e ".[uf3]"       # NumPy autodiff for UF3
-uv pip install -e ".[reaxff]"    # NumPy autodiff for ReaxFF (autodiff only)
+uv pip install -e ".[reaxff]"    # NumPy autodiff for ReaxFF and MEAM
 ```
 
 The hard dependencies are NumPy, SciPy (>= 1.6) and ASE. Without autograd
-every NumPy feature works except `method="autodiff"`; torch/JAX arrays and
-`jit=True` on those backends need autoray (pulled in by the `torch`/`jax`
-extras). A missing optional dependency raises `MissingBackendError` with the
-install command.
+every NumPy feature works except `method="autodiff"` (and the models that
+only have autodiff forces: ReaxFF and MEAM). Torch/JAX arrays and `jit=True`
+on those backends need autoray (pulled in by the `torch`/`jax` extras). A
+missing optional dependency raises `MissingBackendError` with the install
+command.
 
 ## Quick start
 
@@ -54,10 +55,11 @@ energy = atoms.get_potential_energy()
 per_atom = atoms.calc.get_property("energies", atoms)
 ```
 
-`build_potential` and `ArrayFFCalculator` take a name or a sum of names.
-Options shared by every component (`backend`, `dtype`, `device`, `jit`,
-`method`, `builder`, `skin`, `max_neighbors`) are passed directly; options of
-one component go in a dict named after it:
+`build_potential` and `ArrayFFCalculator` take a name or a sum of names
+(`lj`, `lj93`, `morse`, `emt`, `eam`, `meam`, `uf2`, `uf3`, `reaxff`, `qeq`,
+`eem`, `pqeq`). Options shared by every component (`backend`, `dtype`,
+`device`, `jit`, `method`, `builder`, `skin`, `max_neighbors`) are passed
+directly; options of one component go in a dict named after it:
 
 ```python
 atoms.calc = ArrayFFCalculator(
@@ -69,33 +71,24 @@ atoms.calc = ArrayFFCalculator(
 ```
 
 Several structures can be evaluated in one call.
-`EMT().evaluate_batch([atoms_a, atoms_b])` returns `energy` with shape
-`(B,)`, `forces` with shape `(N, 3)` and `stress` with shape `(B, 3, 3)`.
+`EMT().evaluate_batch([atoms_a, atoms_b], properties=("energy", "forces",
+"stress"))` returns `energy` with shape `(B,)`, `forces` with shape `(N, 3)`
+and `stress` with shape `(B, 3, 3)`; only `energy` is returned by default.
 
 Backends are selected at construction:
 
 ```python
+from arrayff.models import EMT
+
 calc = EMT(backend="torch")  # or "jax"
 calc = EMT(backend="jax", jit=True)
 calc = EMT(backend="torch", dtype=torch.float32, device="cuda")
 ```
 
-Neighbour tables are built with `scipy.spatial.KDTree` (`builder="scipy"`,
-default). `sklearn` (scikit-learn `NearestNeighbors`, optional extra),
-`vesin`, `matscipy`, `pymatgen` and `ase_kdtree` are alternatives.
-They are built with `cutoff + skin` and reused until an atom has moved more
-than `skin / 2`; the default `skin=0.5` Angstrom suits MD and relaxations, and
-`skin=0.0` rebuilds whenever the positions change.
-
-`LennardJones()` without arguments uses the OpenKIM universal shifted
-parameters (118 elements, cutoff `4*sigma` per pair, Lorentz-Berthelot
-mixing: arithmetic `r0`/cutoff and geometric `epsilon`). The neighbour
-table only reaches the largest cutoff of the elements actually present.
-
 Each potential exposes analytic and autodiff forces/stress:
 
 ```python
-from arrayff.potentials import LennardJones
+from arrayff.models import LennardJones
 
 calc = LennardJones(cutoff=8.0, sigma=3.405, epsilon=0.01032)
 calc.energy_and_forces(atoms)  # method="auto": analytic when the model has it
@@ -103,14 +96,65 @@ calc.energy_and_forces(atoms, method="autodiff")
 calc.stress(atoms, method="analytic")
 ```
 
+`LennardJones()` without arguments uses the OpenKIM universal shifted
+parameters (118 elements, cutoff `4*sigma` per pair, Lorentz-Berthelot
+mixing: arithmetic `r0`/cutoff and geometric `epsilon`). The neighbour
+table only reaches the largest cutoff of the elements actually present.
+
 `jit=True` compiles the array-level kernel with `autoray.autojit` (JAX and
 PyTorch only; NumPy runs eagerly). See
 [Backend and derivative support](#backend-and-derivative-support).
 
-## Charge equilibration and composite potentials
+### Neighbour tables
+
+Tables are built with `scipy.spatial.KDTree` (`builder="scipy"`, default).
+`sklearn` (scikit-learn `NearestNeighbors`, optional extra), `vesin`,
+`matscipy`, `pymatgen` and `ase_kdtree` are alternatives. They are built
+with `cutoff + skin` and reused until an atom has moved more than `skin / 2`,
+measured with the minimum-image convention: wrapping atoms back into the cell
+does not trigger a rebuild, the cached image shifts are corrected in place.
+The default `skin=0.5` Angstrom suits MD, relaxations and Monte Carlo;
+`skin=0.0` rebuilds whenever the positions change.
+
+In an additive composite the short-ranged components share one table built
+at the largest cutoff; each component sees the pairs inside its own cutoff.
+Charge models and ReaxFF keep their own tables.
+
+## Models
+
+### Short-ranged potentials
+
+- **Lennard-Jones, LJ 9-3, Morse**: generic pairwise layer, optional energy
+  shift and smooth switch.
+- **EMT**: matches `ase.calculators.emt` (including `asap_cutoff`).
+- **EAM**: setfl tables with the not-a-knot cubic spline of
+  `ase.calculators.eam` (continuous forces).
+- **MEAM**: LAMMPS `library.meam` plus an optional `.meam` parameter file.
+  Partial densities `rho^(0..3)`, `G(Gamma)` (`ibar` 0/1/3/4/-5), `augt1`,
+  the pair potential of the fcc/bcc reference crystal and elliptical
+  many-body screening (`Cmin`/`Cmax`). Forces and stress are automatic
+  derivatives.
+
+  ```python
+  from arrayff.models import MEAM
+
+  meam = MEAM("library.meam", "Cu.meam", elements=("Cu",))
+  ```
+
+- **UF2 / UF3**: uniform-knot cubic B-splines, LAMMPS `.uf3` files and a
+  JSON form; two-body (`UF2`) or two- plus three-body (`UF3`) terms.
+- **ReaxFF**: LAMMPS `ffield`; bond orders with corrections, bond,
+  lone-pair, over/under-coordination, valence-angle, penalty, coalition,
+  torsion, conjugation, hydrogen-bond, van der Waals and Coulomb terms.
+  Charges from the built-in QEq/EEM solve (`charges="qeq"` / `"eem"`) or
+  from an external charge model (`charges="none"`, e.g. `"reaxff+qeq"`).
+
+All of them provide per-atom energies except ReaxFF.
+
+### Charge models
 
 ```python
-from arrayff.electrostatics import QEq
+from arrayff.models.electrostatics import EEM, PQEq, QEq
 
 qeq = QEq(chi={8: 8.5, 1: 4.5}, J={8: 10.0, 1: 12.0}, shielding=1.0)
 charges = qeq.charges(atoms)  # sum == total charge
@@ -120,19 +164,92 @@ composite = LennardJones(cutoff=8.0, sigma=3.405, epsilon=0.01032) + qeq
 energy, forces = composite.energy_and_forces(atoms)
 ```
 
-QEq supports `charge_response="frozen"` (Hellmann-Feynman, default) and
-`"relaxed"` (differentiate through the charge solve).
+A charge model is assembled from a charge model (`QEqCharges`,
+`EEMCharges`), a Coulomb kernel and a solver:
 
-Two pair kernels are available: `kernel="shielded"` (default,
-`1/sqrt(r^2 + lambda^2)`) and `kernel="gaussian"` (`erf(r/lambda)/r`,
-Gaussian charge clouds). Fully periodic cells are summed with Ewald
-(`ewald_accuracy`, `ewald_cutoff`). With the Gaussian kernel this is exact to
-`ewald_accuracy`; the shielded kernel's `r^-3` remainder is truncated at
-`shielded_cutoff`, which is approximate (QEq emits an `AccuracyWarning`), so
-prefer `kernel="gaussian"` for periodic systems. The real-space sum uses a
-neighbour list, so memory grows linearly with the number of atoms (the
-`N x N` QEq matrix itself is dense). Mixed boundary conditions are not
-supported.
+- **QEq** (Rappe-Goddard, `chi q + 1/2 J q^2`) and **EEM** (Mortier,
+  `chi q + eta q^2`).
+- Kernels: `"shielded"` (default, `1/sqrt(r^2 + lambda^2)`), `"gaussian"`
+  (`erf(r/lambda)/r`), `"point"`, `ReaxFFShieldedKernel` (with the ReaxFF
+  taper) and `PairGaussianKernel` (per-element Gaussian widths).
+- Solvers: direct sums for clusters and tapered kernels, Ewald sums for fully
+  periodic cells (`ewald_accuracy`, `ewald_cutoff`). With Gaussian kernels
+  the Ewald sum is exact to `ewald_accuracy`; the shielded kernel's `r^-3`
+  remainder is truncated at `shielded_cutoff`, which is approximate (an
+  `AccuracyWarning` is emitted), so prefer `kernel="gaussian"` for periodic
+  systems. Mixed boundary conditions are not supported.
+- Charge solve: `solver_method="dense"` (default) factorises the bordered
+  system; `"cg"` runs two Jacobi-preconditioned conjugate-gradient solves
+  warm-started from the previous geometry. Monte Carlo switches charge
+  models to `"cg"`.
+- `charge_response="frozen"` (Hellmann-Feynman, default) or `"relaxed"`
+  (differentiate through the charge solve); both give the same forces.
+
+**PQEq** (Naserifar et al. 2017; Kwon et al. 2018) adds a Gaussian shell
+of charge `-Z` bound to each core by `1/2 K_s |r_s - r_c|^2`. Charges and
+shell displacements are minimised together (charge solve, then a damped
+per-atom Newton step on the shells with a line search); forces use the
+envelope theorem at that minimum, and periodic cells go through the same
+Ewald solver as the core-shell energy. A uniform external `field` is
+supported for clusters.
+
+```python
+pqeq = PQEq(chi={1: 4.5, 8: 8.5}, J={1: 12.0, 8: 10.0},
+            radius={1: 0.35, 8: 0.30}, spring={1: 300.0, 8: 400.0},
+            charge={1: 1.0, 8: 6.0})
+result = pqeq.evaluate(atoms, properties=("energy", "forces", "charges",
+                                          "shell_displacements"))
+```
+
+The built-in table `PQEQ_PARAMETERS` (H, C, N, O, Cu) is used when
+parameters are omitted; its values have not been checked entry by entry
+against the published tables, so pass explicit parameters for production
+work. PQEq runs on NumPy only.
+
+## Monte Carlo
+
+`arrayff.mc` samplers are `ase.optimize.optimize.Dynamics` objects: one
+`step()` is one move, and `run`, `irun`, `attach(fn, interval)`,
+`trajectory=` and `logfile=` work as in `ase.md`. `run()` returns an
+`MCRunResult` with the sampled energies, volumes, atom counts and acceptance
+ratios.
+
+```python
+from arrayff.mc import NPT, NVE, NVT, ForceBiasMove, GrandCanonical, TimeStampedMove
+
+mc = NVT(atoms, "emt", temperature=300.0, max_step=0.05, rng=0,
+         trajectory="mc.traj")
+result = mc.run(5000, n_equil=1000)
+result.mean_energy, result.acceptance
+
+NPT(atoms, "emt", 300.0, pressure=0.0)          # displacement + volume moves
+NVE(atoms, "emt", demon_energy=0.1)             # Creutz demon
+GrandCanonical(atoms, "emt", 300.0, chemical_potential=-3.0, elements=[29])
+
+# force-bias MC (uniform acceptance or Metropolis) and time-stamped MC
+NVT(atoms, "emt", 300.0, moves=[ForceBiasMove(0.05)])
+tf = NVT(atoms, "emt", 300.0, moves=[TimeStampedMove(0.05)]).run(1000)
+tf.time  # simulated time of each sample
+```
+
+- Moves: `DisplacementMove`, `SwapMove`, `VolumeMove`, `InsertDeleteMove`,
+  `ForceBiasMove` and `TimeStampedMove`; several moves are picked by
+  `weight`.
+- `ForceBiasMove(delta, lambda_=0.5)` draws every Cartesian component from
+  `exp(gamma xi)` with `gamma = lambda beta F delta` (Neyts and Bogaerts
+  2013). Uniform acceptance satisfies detailed balance only for small
+  `delta`; `acceptance="metropolis"` adds the forward/reverse proposal ratio.
+  Each step costs one energy+forces evaluation; the forces of an accepted
+  trial are reused for the next proposal.
+- `TimeStampedMove(delta)` (tfMC, Mees et al. 2012) scales the step by
+  `(m_min / m)^(1/4)` and accumulates the mean timestep
+  `delta / 3 * sqrt(pi m_min / (2 kT))`.
+- For one-atom displacements and swaps on potentials with per-atom energies,
+  `LocalEnergy` recomputes only the atoms whose energy changes, on the cached
+  neighbour table. It falls back to a full evaluation when the neighbourhood
+  covers more than half of the system.
+- Observers see the current state through `atoms.calc`: the energy always,
+  the forces only when they are known (force-bias moves).
 
 ## Training (optional)
 
@@ -158,9 +275,14 @@ atoms.calc = model.to_calculator()  # trained parameters back into ASE
 
 Forces are summed per component: components with closed-form forces add
 them directly (they stay differentiable in the parameters, so force matching
-trains them); components without them (ReaxFF) are differentiated with
+trains them); components without them (ReaxFF, MEAM) are differentiated with
 respect to one positions leaf shared by the batch. All modules follow
 `module.to(device, dtype)`.
+
+`PQEqTorch` trains `chi`, `J` and `K_s`. Its charge and shell solve stays in
+NumPy; the energy gradient with respect to the parameters is exact (envelope
+theorem), while gradients of forces with respect to the parameters are not
+provided.
 
 UF2/UF3 coefficients can also be fitted in closed form:
 
@@ -172,51 +294,26 @@ start = UF3(template(["Nb"], 0.001, 8.0, 24, r_cut_3b=4.0, n_intervals_3b=8))
 model = ridge_fit(start, structures, energies, forces, stresses, alpha=1e-8)
 ```
 
-## Tests and benchmarks
-
-```bash
-pytest -q
-pytest -s src/tests-benchmark/bench_potentials.py
-pytest -s src/tests-benchmark/bench_derivatives.py
-```
-
-The benchmark tables compare analytic vs autodiff forces/stress and
-`jit=False/True` across backends.
-
-## Layout
-
-| Package | Contents |
-|---|---|
-| `arrayff.core` | dispatch, autodiff, jit, `System` (one structure or a batch) |
-| `arrayff.neighbors` | neighbour lists, Verlet cache |
-| `arrayff.models` | potentials and charge models |
-| `arrayff.engine` | derivative method, compilation, stress |
-| `arrayff.io` | file formats (EAM setfl, UF3 `.uf3`/JSON, ReaxFF `ffield`) |
-| `arrayff.interfaces` | `ArrayFFCalculator` (ASE), `TorchModel` (PyTorch) |
-| `arrayff.optimize` | ASE optimization, NEB and dimer helpers |
-
-`arrayff.potentials`, `arrayff.electrostatics` and `arrayff.utils` still
-import, and warn that they moved.
-
 ## Status
 
-| Potential | State |
-|---|---|
-| Lennard-Jones (OpenKIM universal shifted), per-atom energies | implemented |
-| Lennard-Jones 9-3, Morse, per-atom energies | implemented |
-| EMT (matches `ase.calculators.emt`, including `asap_cutoff`), per-atom energies | implemented |
-| EAM (setfl tables, cubic-spline interpolation as in `ase.calculators.eam`, continuous forces), per-atom energies | implemented |
-| QEq / EEM (point, Gaussian, shielded or ReaxFF kernel; direct or Ewald solver; frozen/relaxed response) | implemented |
-| UF2 / UF3 (LAMMPS `.uf3` files, matches `pair_style uf3`; ridge fitting) | implemented |
-| ReaxFF (LAMMPS `ffield`, matches `pair_style reaxff` + `fix qeq/reaxff` term by term) | implemented |
-| Additive composites (`"lj+qeq"`, `"reaxff+qeq"`, ...) | implemented |
-| MEAM, PQEq | declared placeholders |
+| Model | Validated against | Notes |
+|---|---|---|
+| Lennard-Jones (OpenKIM universal shifted or explicit), LJ 9-3, Morse | closed form, autodiff | per-atom energies |
+| EMT | `ase.calculators.emt` | per-atom energies |
+| EAM | `ase.calculators.eam` | per-atom energies |
+| MEAM | LAMMPS `pair_style meam` (Cu, Ni; ideal, displaced and rattled cells up to 256 atoms: energy, forces, per-atom energies) | fcc/bcc reference structures only; the second-nearest-neighbour (`nn2`) formulation and other reference lattices are not implemented |
+| UF2 / UF3 | LAMMPS `pair_style uf3` (Nb, NbMo; orthorhombic and triclinic cells: energy, forces, stress) | ridge fitting |
+| ReaxFF | LAMMPS `pair_style reaxff` + `fix qeq/reaxff`, term by term (C/H/O) | no per-atom energies |
+| QEq / EEM | closed-form solve, finite differences, Madelung energy | dense or CG solve |
+| PQEq | finite differences; Gaussian-QEq limit for `K_s -> inf`; induced dipole `alpha E` | built-in parameter table not checked against the papers |
+| Monte Carlo | equipartition, ideal-gas `<V>` and `<N>`, NVE energy conservation, LAMMPS `fix tfmc` (Cu EAM) | |
+| Additive composites (`"lj+qeq"`, `"reaxff+qeq"`, ...) | sum of components | |
 
 ## Backend and derivative support
 
-Every implemented model runs on all three backends and provides energy,
-forces and (for fully periodic cells) stress through both derivative paths.
-Each combination below was checked against the NumPy analytic result.
+Every model runs on the three backends unless noted, and provides energy,
+forces and (for fully periodic cells) stress. Each combination below was
+checked against the NumPy result.
 
 | Model | NumPy | PyTorch | JAX | Analytic forces/stress | Autodiff forces/stress | Trainable torch module |
 |---|---|---|---|---|---|---|
@@ -225,7 +322,9 @@ Each combination below was checked against the NumPy analytic result.
 | `Morse` | yes | yes | yes | yes | yes | `MorseTorch` |
 | `EMT` | yes | yes | yes | yes | yes | `EMTTorch` |
 | `EAM` | yes | yes | yes | yes | yes | `EAMTorch` |
+| `MEAM` | yes | yes | yes | - | yes | `MEAMTorch` (not trainable) |
 | `QEq` / `EEM` (cluster / periodic) | yes | yes | yes | yes, envelope theorem | yes, frozen or relaxed charges | `QEqTorch` / `EEMTorch` |
+| `PQEq` | yes | - | - | yes, envelope theorem | - | `PQEqTorch` |
 | `UF2` / `UF3` | yes | yes | yes | yes | yes | `UF2Torch` / `UF3Torch` |
 | `ReaxFF` | yes | yes | yes | - | yes | `ReaxFFTorch` |
 | `CompositePotential` | yes | yes | yes | sum of components | sum of components | - |
@@ -233,13 +332,11 @@ Each combination below was checked against the NumPy analytic result.
 - `method="auto"` (default) uses closed-form derivatives when the model
   provides them, and automatic differentiation otherwise. `method="analytic"`
   is the closed-form path and raises `ScopeError` when the model has none.
-  For QEq, the
-  analytic forces and stress equal the relaxed-charge result to solver
-  accuracy, because the charge-response term vanishes at the QEq minimum.
+  For QEq, the analytic forces and stress equal the relaxed-charge result to
+  solver accuracy, because the charge-response term vanishes at the minimum.
 - `method="autodiff"` uses autograd for NumPy (optional extra
-  `arrayff[autograd]`), `torch.func` for PyTorch and
-  `jax.grad` for JAX. Stress is the derivative with respect to a homogeneous
-  strain.
+  `arrayff[autograd]`), `torch.func` for PyTorch and `jax.grad` for JAX.
+  Stress is the derivative with respect to a homogeneous strain.
 - `method="finite-difference"` is a diagnostic: forces stay analytic and only
   the stress is obtained by central differences.
 - `float32` and accelerators (`dtype=`, `device=`) are supported on PyTorch;
@@ -255,3 +352,45 @@ gives the same numbers:
 | JAX | compiled (`jax.jit`) | compiled `value_and_grad` | eager |
 
 For QEq, `jit` applies to the analytic path only.
+
+## Tests and benchmarks
+
+```bash
+pytest -q                 # everything
+pytest -q -m "not slow"   # skip JAX compilation and LAMMPS runs
+pytest -q -m slow
+pytest -s src/tests-benchmark/bench_potentials.py
+pytest -s src/tests-benchmark/bench_derivatives.py
+```
+
+The `slow` marker (set in `src/tests/conftest.py`) covers every `[jax]`
+parametrisation and the tests that call `lmp_serial`. CI runs the fast set on
+Python 3.12 and 3.13, the slow set separately, a minimal job with only the
+hard dependencies, `ruff` and `pyright`.
+
+Reference data:
+
+- UF3 and ReaxFF compare against `reference.npz` files in
+  `src/tests/data/uf3/` and `src/tests/data/reaxff/`, produced by the
+  `generate_lammps.py` scripts next to them. Running the tests needs neither
+  LAMMPS nor the `uf3` package.
+- The MEAM and tfMC tests call `lmp_serial` directly and skip when it, or the
+  LAMMPS potential files under `/opt/homebrew/share/lammps/potentials`, are
+  missing. `src/tests/data/meam/generate_lammps.py` can write a reference
+  archive.
+
+## Layout
+
+| Package | Contents |
+|---|---|
+| `arrayff.core` | dispatch, autodiff, jit, `System` (one structure or a batch), B-splines, switching functions |
+| `arrayff.neighbors` | neighbour lists, triplets/quadruplets, Verlet cache |
+| `arrayff.models` | potentials, charge models, registry, composites |
+| `arrayff.engine` | derivative method, compilation, stress |
+| `arrayff.io` | file formats (EAM setfl, MEAM library, UF3 `.uf3`/JSON, ReaxFF `ffield`) |
+| `arrayff.interfaces` | `ArrayFFCalculator` (ASE), `TorchModel` (PyTorch) |
+| `arrayff.mc` | Monte Carlo samplers, moves, local energy updates |
+| `arrayff.optimize` | ASE optimization, NEB and dimer helpers |
+
+`arrayff.potentials`, `arrayff.electrostatics` and `arrayff.utils` still
+import, and warn that they moved.

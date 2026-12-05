@@ -103,6 +103,8 @@ class CompositePotential(PotentialBase):
             for component in self.components
         )
         self._shared: NeighborCache | None = None
+        self._views: dict[int, Neighbors] = {}
+        self._views_version = -1
 
     def __len__(self) -> int:
         return len(self.components)
@@ -143,9 +145,10 @@ class CompositePotential(PotentialBase):
             if "charges" in props and component is self._charge_component:
                 wanted = component_props + ("charges",)
             if table is not None and component in shared:
+                view = self._component_view(component, atoms, table)
                 results.append(
                     _evaluate_with_table(
-                        component, atoms, table, wanted, method
+                        component, atoms, view, wanted, method
                     )
                 )
             else:
@@ -177,6 +180,10 @@ class CompositePotential(PotentialBase):
         return self._charge_component.charges(atoms)
 
     def _shared_table(self, atoms: Atoms, components: list) -> Neighbors:
+        """One numpy pair list at the largest cutoff plus the largest skin.
+
+        A rebuild also drops the per-component views derived from it.
+        """
         cutoff = max(float(component.cutoff) for component in components)
         skin = max(float(component.skin) for component in components)
         builder = components[0].builder
@@ -189,11 +196,45 @@ class CompositePotential(PotentialBase):
             )
             return Neighbors(pairs=pairs)
 
-        return self._shared.get(atoms, cutoff, build, (builder,))
+        table = self._shared.get(atoms, cutoff, build, (builder,))
+        if self._views_version != self._shared.version:
+            # Rebuilt, or image shifts were fixed in place after a wrap.
+            self._views.clear()
+            self._views_version = self._shared.version
+        return table
+
+    def _component_view(
+        self, component: Any, atoms: Atoms, table: Neighbors
+    ) -> Neighbors:
+        """The component's filtered table on its backend, cached.
+
+        The filter keeps every pair within ``cutoff + skin`` of the
+        component, the same Verlet margin its own cache would use, so a
+        view stays valid for as long as the shared table is reused.
+        """
+        key = id(component)
+        cached = self._views.get(key)
+        if cached is not None:
+            return cached
+        reach = float(component.cutoff) + float(component.skin)
+        view = table.within(reach, System.from_atoms(atoms))
+        view = component._extend_neighbors(System.from_atoms(atoms), view)
+        pairs = view.pairs
+        if getattr(component, "layout", "edges") == "padded":
+            pairs = pairs.to_padded(
+                len(atoms), max_neighbors=component.max_neighbors
+            )
+        pairs = pairs.to_backend(
+            component.backend, device=getattr(component, "device", None)
+        )
+        view = dc.replace(view, pairs=pairs)
+        self._views[key] = view
+        return view
 
     def clear_cache(self) -> None:
         if self._shared is not None:
             self._shared.clear()
+        self._views.clear()
         for component in self.components:
             component.clear_cache()
 
@@ -211,21 +252,14 @@ def _shares_neighbor_table(component: PotentialBase) -> bool:
     return hasattr(component, "cutoff") and hasattr(component, "skin")
 
 
-def _evaluate_with_table(component, atoms, table, properties, method):
-    """Run ``component`` on the pairs of ``table`` inside its cutoff."""
+def _evaluate_with_table(component, atoms, view, properties, method):
+    """Run ``component`` on its (already filtered) view of the shared table."""
     system = System.from_atoms(
         atoms,
         component.backend,
         dtype=component.dtype,
         device=getattr(component, "device", None),
     )
-    view = table.within(float(component.cutoff), system)
-    numpy_system = System.from_atoms(atoms)
-    view = component._extend_neighbors(numpy_system, view)
-    if getattr(component, "layout", "edges") == "padded":
-        view = dc.replace(
-            view, pairs=view.pairs.to_padded(len(atoms), max_neighbors=None)
-        )
     resolved = component._resolve_method(method)
     params = component.element_parameters(system.elements)
     result = component._evaluator.compute(

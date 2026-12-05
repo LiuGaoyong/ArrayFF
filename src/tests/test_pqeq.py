@@ -124,27 +124,67 @@ def test_pqeq_torch_parameter_gradient():
     )
     energy = module.energy(atoms)
     energy.backward()
-    assert module.chi_param.grad is not None
-    assert torch.isfinite(module.chi_param.grad).all()
-    assert float(module.chi_param.grad.abs().sum()) > 0.0
+    parameters = (module.chi_param, module.raw_J, module.raw_spring)
+    analytic = [p.grad.detach().clone() for p in parameters]
+    step = 1e-5
+    with torch.no_grad():
+        for parameter, gradient in zip(parameters, analytic):
+            assert float(gradient.abs().sum()) > 0.0
+            for index in range(parameter.numel()):
+                original = float(parameter[index])
+                parameter[index] = original + step
+                high = float(module.energy(atoms))
+                parameter[index] = original - step
+                low = float(module.energy(atoms))
+                parameter[index] = original
+                numeric = (high - low) / (2.0 * step)
+                assert float(gradient[index]) == pytest.approx(
+                    numeric, rel=1e-5, abs=1e-7
+                )
 
 
-def test_periodic_shells_balance_and_stress():
+def _rattled_cell() -> Atoms:
+    """Mixed O/H cell: shells are pulled off their cores by neighbours."""
     crystal = bulk("Cu", "fcc", a=3.6, cubic=True)
     atoms = Atoms(
-        "H4", positions=crystal.positions, cell=crystal.cell, pbc=True
+        "OH2H", positions=crystal.positions, cell=crystal.cell, pbc=True
     )
-    model = PQEq(
-        chi=4.0,
-        J=8.0,
-        radius=0.5,
-        spring=180.0,
-        charge=1.0,
-        solver_method="dense",
-    )
+    atoms.rattle(0.1, seed=2)
+    return atoms
+
+
+def test_periodic_relax_converges_with_balanced_shells():
+    atoms = _rattled_cell()
+    model = PQEq(**_OH, solver_method="dense")
     charges, displacement = model.relax(atoms)
     assert charges.sum() == pytest.approx(0.0, abs=1e-8)
+    assert np.max(np.linalg.norm(displacement, axis=1)) > 1e-4
     gradient, _ = model._shell_step(atoms, displacement, charges)
     assert np.max(np.abs(gradient)) < 1e-8
+
+
+def test_periodic_forces_match_finite_differences():
+    atoms = _rattled_cell()
+    model = PQEq(**_OH, solver_method="dense")
+    forces = model.energy_and_forces(atoms)[1]
+    step = 1e-5
+    numeric = np.zeros_like(forces)
+    for atom in range(len(atoms)):
+        for axis in range(3):
+            plus = atoms.copy()
+            minus = atoms.copy()
+            plus.positions[atom, axis] += step
+            minus.positions[atom, axis] -= step
+            numeric[atom, axis] = -(model.energy(plus) - model.energy(minus))
+            numeric[atom, axis] /= 2.0 * step
+    np.testing.assert_allclose(forces, numeric, atol=1e-6)
+
+
+def test_periodic_stress_matches_finite_differences():
+    atoms = _rattled_cell()
+    model = PQEq(**_OH, solver_method="dense")
     stress = model.evaluate(atoms, properties=("stress",))["stress"]
-    assert stress.shape == (1, 3, 3)
+    numeric = model.stress(atoms, method="finite-difference")
+    np.testing.assert_allclose(
+        np.reshape(stress, (3, 3)), np.reshape(numeric, (3, 3)), atol=1e-5
+    )

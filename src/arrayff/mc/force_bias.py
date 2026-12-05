@@ -117,6 +117,10 @@ class ForceBiasMove(Move):
         self.lambda_ = float(lambda_)
         self.acceptance = acceptance
 
+    #: The sampler evaluates energy and forces of the trial together and
+    #: keeps the forces for the next proposal.
+    needs_forces = True
+
     @property
     def uniform_acceptance(self) -> bool:
         return self.acceptance == "uniform"
@@ -162,7 +166,7 @@ class ForceBiasMove(Move):
     def log_bias(self, trial: Any, ensemble: Any) -> float:
         if self.acceptance == "uniform":
             return 0.0
-        forces = ensemble._forces()
+        forces = ensemble._trial_forces()
         gamma_new = self._gamma(forces, float(ensemble.beta), trial["delta"])
         forward = log_proposal(trial["xi"], trial["gamma"])
         reverse = log_proposal(-trial["xi"], gamma_new)

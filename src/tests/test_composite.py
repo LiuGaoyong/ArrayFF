@@ -73,6 +73,54 @@ def test_shared_neighbor_table_matches_separate_evaluations():
     assert composite._shared is not None
 
 
+def _shared_case(**options):
+    from ase.build import bulk
+
+    from arrayff.models import EMT
+
+    atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.05, seed=1)
+    parts = (
+        LennardJones(cutoff=5.0, sigma=2.4, epsilon=0.1, **options),
+        EMT(**options),
+    )
+    return atoms, parts
+
+
+@pytest.mark.parametrize("layout", ["edges", "padded"])
+def test_shared_table_on_torch_backend(layout):
+    pytest.importorskip("torch")
+    atoms, parts = _shared_case(backend="torch")
+    parts[0].layout = layout
+    composite = parts[0] + parts[1]
+    energy, forces = composite.energy_and_forces(atoms)
+    _, reference = _shared_case()
+    ref_e = sum(part.energy(atoms) for part in reference)
+    ref_f = sum(part.energy_and_forces(atoms)[1] for part in reference)
+    assert energy == pytest.approx(ref_e, rel=1e-10)
+    np.testing.assert_allclose(forces, ref_f, atol=1e-8)
+
+
+def test_shared_views_follow_wraps_and_rebuilds():
+    atoms, parts = _shared_case()
+    composite = parts[0] + parts[1]
+    composite.energy(atoms)
+    view = composite._views[id(parts[0])]
+    composite.energy(atoms)
+    assert composite._views[id(parts[0])] is view  # reused, not refiltered
+    for moved in (
+        # A wrap fixes the shared shifts in place: views must be refreshed.
+        lambda a: (a.positions.__setitem__(0, a.positions[0] + a.cell[0])),
+        # A real move beyond skin/2 rebuilds the shared table.
+        lambda a: a.positions.__setitem__((1, 0), a.positions[1, 0] + 0.6),
+    ):
+        moved(atoms)
+        atoms.wrap()
+        _, fresh = _shared_case()
+        expected = sum(part.energy(atoms) for part in fresh)
+        assert composite.energy(atoms) == pytest.approx(expected, rel=1e-12)
+
+
 def test_composite_flatten_and_sum():
     lj = _lj()
     qeq = QEq(chi=4.5, J=12.0)

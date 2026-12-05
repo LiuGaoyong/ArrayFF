@@ -49,6 +49,7 @@ dev = [
     "jupyterlab",
     "chemiscope",
     # "playwright>=1.52", # chemiscope [headless]
+    "vesin",
     "autograd>=1.6",
     "autoray>=0.6",
     "nglview",
@@ -98,6 +99,9 @@ filterwarnings = [
 ]
 addopts = "--maxfail=1 -rf" # exit after 1 failures, report fail info
 testpaths = ["src/tests"]
+markers = [
+    "slow: JAX compilation or external LAMMPS runs (deselect with -m 'not slow')",
+]
 
 # ruff config
 [tool.ruff]

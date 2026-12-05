@@ -170,6 +170,15 @@ def do(fn: str, *args: Any, like: str | None = None, **kwargs: Any) -> Any:
         # Autograd table/index arrays are plain numpy arrays; force the
         # dispatch backend when the first argument is one of those tables.
         like = "autograd"
+    if ar is not None:
+        # Let autoray's own ``do`` handle dispatch: for creation functions
+        # (``ones``/``zeros``/``eye``/...) it copies dtype and device from
+        # a non-string ``like`` array, which a raw cached implementation
+        # would silently ignore (e.g. always returning float32 on torch).
+        return ar.do(fn, *args, like=like, **kwargs)
+    # No autoray: resolve + cache the implementation ourselves. This path
+    # only ever sees the numpy/autograd backends (see get_function), so
+    # there is no dtype/device-from-``like`` behavior to preserve.
     backend = like if isinstance(like, str) else _dispatch_backend(args, like)
     impl = _DO_CACHE.get((backend, fn))
     if impl is None:

@@ -88,7 +88,7 @@ def _cg(
 def _kernel_derivatives(
     beta: float, distance: float
 ) -> tuple[float, float, float]:
-    """``K``, ``dK/dr`` and ``d²K/dr²`` of ``erf(beta r) / r``."""
+    """``K``, ``dK/dr`` and ``d²K/dr²`` of ``erf(beta r) / r`` (scalar)."""
     if distance < 1e-8:
         contact = 2.0 * beta / _SQRT_PI
         second = -4.0 * beta**3 / (3.0 * _SQRT_PI)
@@ -100,6 +100,34 @@ def _kernel_derivatives(
     second = -2.0 * beta**2 * gauss - 2.0 * gauss / distance**2
     second += 2.0 * erf / distance**3
     return erf / distance, first, second
+
+
+def _kernel_derivatives_array(
+    beta: np.ndarray, distance: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized ``K``, ``dK/dr`` and ``d²K/dr²`` of ``erf(beta r) / r``.
+
+    Per-atom array version of :func:`_kernel_derivatives`; ``distance < 1e-8``
+    is handled with the same small-argument limit, via ``np.where`` so the
+    division by zero never happens.
+    """
+    from scipy.special import erf as scipy_erf
+
+    near = distance < 1e-8
+    safe = np.where(near, 1.0, distance)
+    argument = beta * safe
+    erf = scipy_erf(argument)
+    gauss = 2.0 * beta / _SQRT_PI * np.exp(-(argument**2))
+    first = gauss / safe - erf / safe**2
+    second = (
+        -2.0 * beta**2 * gauss - 2.0 * gauss / safe**2 + 2.0 * erf / safe**3
+    )
+    contact = 2.0 * beta / _SQRT_PI
+    second_contact = -4.0 * beta**3 / (3.0 * _SQRT_PI)
+    value = np.where(near, contact, erf / safe)
+    first = np.where(near, 0.0, first)
+    second = np.where(near, second_contact, second)
+    return value, first, second
 
 
 class PQEq(Potential[dict[str, Any]]):
@@ -141,7 +169,7 @@ class PQEq(Potential[dict[str, Any]]):
         field: tuple[float, float, float] | None = None,
         solver_method: str = "cg",
         tol: float = 1e-10,
-        max_iter: int = 40,
+        max_iter: int = 100,
         ewald_accuracy: float = 1e-8,
         ewald_cutoff: float = 8.0,
         backend: str = "numpy",
@@ -225,8 +253,13 @@ class PQEq(Potential[dict[str, Any]]):
         numbers = np.concatenate([atoms.numbers, atoms.numbers])
         return positions, numbers
 
-    def _matrix(self, atoms: Atoms, displacement: np.ndarray) -> np.ndarray:
-        """Coulomb matrix of the 2N core and shell sites, in units of ``ke``."""
+    def _ghost(self, atoms: Atoms, displacement: np.ndarray):
+        """The 2N core and shell sites as a system for the Coulomb solver.
+
+        The minimum-image pair of an atom's own core and shell is removed;
+        :meth:`_intra` adds its coupling back.  Periodic images of the own
+        shell keep the full kernel.
+        """
         n = len(atoms)
         positions, numbers = self._sites(atoms, displacement)
         ghost = Atoms(
@@ -254,35 +287,93 @@ class PQEq(Potential[dict[str, Any]]):
             )
         else:
             pairs = NeighborEdgeList.from_ase(ghost, cutoff)
-        # The on-atom core–shell pair is added as K(r) - K(0) below.
-        keep = np.ones(len(pairs), dtype=bool)
-        intra = {i: n + i for i in range(n)}
-        intra.update({n + i: i for i in range(n)})
-        for edge, (src, dst) in enumerate(zip(pairs.source, pairs.target)):
-            if intra.get(int(src)) == int(dst):
-                keep[edge] = False
-        if not np.all(keep):
+        source = np.asarray(pairs.source)
+        target = np.asarray(pairs.target)
+        shift = np.stack(
+            [
+                np.asarray(pairs.shift_x),
+                np.asarray(pairs.shift_y),
+                np.asarray(pairs.shift_z),
+            ],
+            axis=1,
+        )
+        partner = np.concatenate([np.arange(n) + n, np.arange(n)])
+        own = (partner[source] == target) & np.all(shift == 0, axis=1)
+        if np.any(own):
+            keep = ~own
             pairs = NeighborEdgeList(
-                source=np.asarray(pairs.source)[keep],
-                target=np.asarray(pairs.target)[keep],
+                source=source[keep],
+                target=target[keep],
                 shift_x=np.asarray(pairs.shift_x)[keep],
                 shift_y=np.asarray(pairs.shift_y)[keep],
                 shift_z=np.asarray(pairs.shift_z)[keep],
             )
         nbrs = Neighbors(pairs=pairs, reciprocal=reciprocal)
+        return system, nbrs, kernel, params, solver
+
+    def _intra(
+        self, atoms: Atoms, displacement: np.ndarray, nbrs: Neighbors
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Own core–shell kernel ``f(u)`` and its first two derivatives.
+
+        ``f = K(u) - K(0)``.  In a periodic cell the Ewald reciprocal sum
+        already contains ``erf(alpha u) / u`` for this pair, so it is
+        subtracted to keep the total coupling at ``K(u) - K(0)``.
+
+        Vectorized over atoms (no Python loop): the own-pair ``beta`` is
+        ``_pair_beta(a, a) == sqrt(a / 2)``, so it is derived once for the
+        whole array and the per-atom kernel derivatives are one batched call.
+        """
+        data = self._element_data(np.asarray(atoms.numbers))
+        alpha = data["alpha"][data["species"]]
+        beta = np.sqrt(alpha / 2.0)
+        distance = np.linalg.norm(displacement, axis=1)
+        value, first, second = _kernel_derivatives_array(beta, distance)
+        value = value - 2.0 * beta / _SQRT_PI
+        if nbrs.reciprocal is not None:
+            ewald = np.full_like(beta, float(nbrs.reciprocal.alpha))
+            w, e1, e2 = _kernel_derivatives_array(ewald, distance)
+            value, first, second = value - w, first - e1, second - e2
+        return value, first, second
+
+    def _matrix(self, atoms: Atoms, displacement: np.ndarray) -> np.ndarray:
+        """Coulomb matrix of the 2N core and shell sites, in units of ``ke``."""
+        n = len(atoms)
+        system, nbrs, kernel, params, solver = self._ghost(atoms, displacement)
         matrix = np.asarray(
             to_numpy(solver.matrix(system, nbrs, kernel, params)), dtype=float
         )
-        params_atom = self._element_data(np.asarray(atoms.numbers))
-        for i, alpha in enumerate(params_atom["alpha"][params_atom["species"]]):
-            contact = 2.0 * _pair_beta(float(alpha), float(alpha)) / _SQRT_PI
-            distance = float(np.linalg.norm(displacement[i]))
-            value = _kernel_derivatives(
-                _pair_beta(float(alpha), float(alpha)), distance
-            )[0]
-            matrix[i, n + i] += value - contact
-            matrix[n + i, i] += value - contact
+        value, _, _ = self._intra(atoms, displacement, nbrs)
+        index = np.arange(n)
+        matrix[index, n + index] += value
+        matrix[n + index, index] += value
         return matrix
+
+    def _site_charges(self, atoms: Atoms, charges: np.ndarray) -> np.ndarray:
+        data = self._element_data(np.asarray(atoms.numbers))
+        zeta = data["Z"][data["species"]]
+        return np.concatenate([charges + zeta, -zeta])
+
+    def _site_forces(
+        self, atoms: Atoms, displacement: np.ndarray, charges: np.ndarray
+    ) -> tuple[np.ndarray, Neighbors]:
+        """Coulomb force on every site at fixed charges (own pair excluded).
+
+        Uses the solver's own real-space and lattice derivatives, so the
+        force is the exact gradient of the energy built by :meth:`_matrix`.
+        """
+        system, nbrs, kernel, params, solver = self._ghost(atoms, displacement)
+        sites = self._site_charges(atoms, charges)
+        view, _phi, dphi = solver.real_space(system, nbrs, kernel, params)
+        product = view.gather_i(sites) * view.gather_j(sites)
+        coefficient = self.ke * product * dphi / view.r
+        forces = np.asarray(to_numpy(view.forces(coefficient)), dtype=float)
+        lattice, _ = solver.lattice_derivatives(
+            sites, system, nbrs, want_forces=True, want_stress=False
+        )
+        if lattice is not None:
+            forces = forces + self.ke * np.asarray(to_numpy(lattice))
+        return forces, nbrs
 
     def _radius_table(self, atoms: Atoms) -> dict[int, float]:
         numbers = np.unique(np.asarray(atoms.numbers))
@@ -327,95 +418,103 @@ class PQEq(Potential[dict[str, Any]]):
         chi = params["chi"][species] + shift
         return self._equilibrate(hardness + self.ke * coulomb[:n, :n], chi)
 
+    def _gradients(
+        self,
+        atoms: Atoms,
+        displacement: np.ndarray,
+        charges: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Energy gradients at fixed charges.
+
+        Returns ``(dE/dr_shell, F_core, own-pair second derivative)``.  The
+        Coulomb part comes from the solver's site forces, so it is the exact
+        gradient of the energy assembled by :meth:`_matrix`; the own core-
+        shell coupling, the spring and the field are added explicitly.
+        """
+        n = len(atoms)
+        data = self._element_data(np.asarray(atoms.numbers))
+        species = data["species"]
+        spring = data["spring"][species]
+        zeta = data["Z"][species]
+        core_q = charges + zeta
+        shell_q = -zeta
+        sites, nbrs = self._site_forces(atoms, displacement, charges)
+        _value, first, second = self._intra(atoms, displacement, nbrs)
+        distance = np.linalg.norm(displacement, axis=1)
+        safe = np.where(distance > 1e-12, distance, 1.0)
+        unit = np.where(
+            distance[:, None] > 1e-12, displacement / safe[:, None], 0.0
+        )
+        # Own pair energy ke q_c q_s f(|u|), u = r_shell - r_core.
+        own = (self.ke * core_q * shell_q * first)[:, None] * unit
+        shell_gradient = -sites[n:] + spring[:, None] * displacement + own
+        core_force = sites[:n] + spring[:, None] * displacement + own
+        if self.field is not None:
+            # E_field = -q r . E.
+            shell_gradient = shell_gradient - shell_q[:, None] * self.field
+            core_force = core_force + core_q[:, None] * self.field
+        curvature = self.ke * core_q * shell_q * second
+        return shell_gradient, core_force, curvature
+
     def _shell_step(
         self,
         atoms: Atoms,
         displacement: np.ndarray,
         charges: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Shell energy gradient and Hessian, per atom."""
-        n = len(atoms)
-        params = self._element_data(np.asarray(atoms.numbers))
-        species = params["species"]
-        alpha = params["alpha"][species]
-        spring = params["spring"][species]
-        zeta = params["Z"][species]
-        core_q = charges + zeta
-        shell_q = -zeta
-        gradient = spring[:, None] * displacement
-        hessian = np.zeros((n, 3, 3))
-        for i in range(n):
-            hessian[i] = spring[i] * np.eye(3)
-        cores = np.asarray(atoms.positions, dtype=float)
-        shells = cores + displacement
-        positions = np.vstack([cores, shells])
-        site_q = np.concatenate([core_q, shell_q])
-        site_alpha = np.concatenate([alpha, alpha])
-        periodic = bool(np.asarray(atoms.pbc).any())
-        cell = np.asarray(atoms.cell.array, dtype=float)
-        pbc = np.asarray(atoms.pbc, dtype=bool)
-        for i in range(n):
-            for site in range(2 * n):
-                if site == n + i:
-                    continue
-                vector = shells[i] - positions[site]
-                if periodic and site != i:
-                    from ase.geometry import find_mic
+        """Shell gradient and a per-atom 3x3 Newton preconditioner.
 
-                    vector, _ = find_mic(vector, cell, pbc)
-                    vector = np.asarray(vector, dtype=float).reshape(3)
-                distance = float(np.linalg.norm(vector))
-                beta = _pair_beta(float(alpha[i]), float(site_alpha[site]))
-                value, first, second = _kernel_derivatives(beta, distance)
-                if site == i:
-                    contact = 2.0 * beta / _SQRT_PI
-                    value = value - contact
-                coefficient = self.ke * shell_q[i] * site_q[site]
-                self._accumulate(
-                    gradient,
-                    hessian,
-                    i,
-                    vector,
-                    distance,
-                    first,
-                    second,
-                    coefficient,
-                )
-        if self.field is not None:
-            # E = -q r·E, so dE/dr_s = -q_shell E.
-            gradient -= shell_q[:, None] * self.field
+        The preconditioner is the spring plus the own core-shell curvature,
+        the dominant (and positive) part of the shell Hessian.
+        """
+        data = self._element_data(np.asarray(atoms.numbers))
+        spring = data["spring"][data["species"]]
+        gradient, _, curvature = self._gradients(atoms, displacement, charges)
+        stiffness = np.maximum(spring + curvature, 0.1 * spring)
+        hessian = stiffness[:, None, None] * np.eye(3)[None]
         return gradient, hessian
 
-    @staticmethod
-    def _accumulate(
-        gradient, hessian, index, vector, distance, first, second, coefficient
-    ) -> None:
-        if distance < 1e-8:
-            hessian[index] += coefficient * second * np.eye(3)
-            return
-        unit = vector / distance
-        gradient[index] += coefficient * first * unit
-        outer = np.outer(unit, unit)
-        radial = second * outer
-        angular = first / distance * (np.eye(3) - outer)
-        hessian[index] += coefficient * (radial + angular)
+    def _relaxed_energy(self, atoms: Atoms, displacement: np.ndarray):
+        coulomb = self._matrix(atoms, displacement)
+        charges = self._charges(atoms, displacement, coulomb)
+        energy = self._energy_from(atoms, charges, displacement, coulomb)
+        return energy, charges
 
     def relax(self, atoms: Atoms) -> tuple[np.ndarray, np.ndarray]:
-        """Return ``(charges, shell displacements)`` at the joint minimum."""
+        """Return ``(charges, shell displacements)`` at the joint minimum.
+
+        Each iteration solves the charges at fixed shells, then takes a
+        preconditioned Newton step on the shells with a backtracking line
+        search on the charge-relaxed energy.
+        """
         if self.field is not None and np.asarray(atoms.pbc).any():
             raise ValueError("an external field is only supported for clusters")
         displacement = np.zeros((len(atoms), 3))
-        charges = np.zeros(len(atoms))
+        energy, charges = self._relaxed_energy(atoms, displacement)
+        gradient = np.zeros_like(displacement)
+        self.iterations = 0
         for _ in range(self.max_iter):
-            coulomb = self._matrix(atoms, displacement)
-            charges = self._charges(atoms, displacement, coulomb)
             gradient, hessian = self._shell_step(atoms, displacement, charges)
             if float(np.max(np.abs(gradient))) < self.tol:
                 break
-            step = np.zeros_like(displacement)
-            for i in range(len(atoms)):
-                step[i] = np.linalg.solve(hessian[i], gradient[i])
-            displacement = displacement - step
+            step = np.linalg.solve(hessian, gradient[..., None])[..., 0]
+            slope = -float(np.sum(gradient * step))
+            # Below this the energy change is lost in float64 rounding and
+            # the Armijo test is meaningless; take the full Newton step.
+            resolvable = -slope > 1e-12 * max(1.0, abs(energy))
+            scale = 1.0
+            for _ in range(30):
+                trial = displacement - scale * step
+                trial_energy, trial_charges = self._relaxed_energy(
+                    atoms, trial
+                )
+                if not resolvable:
+                    break
+                if trial_energy <= energy + 1e-4 * scale * slope:
+                    break
+                scale *= 0.5
+            displacement, energy, charges = trial, trial_energy, trial_charges
+            self.iterations += 1
         else:
             raise RuntimeError(
                 f"PQEq did not converge in {self.max_iter} iterations "
@@ -457,47 +556,17 @@ class PQEq(Potential[dict[str, Any]]):
         charges: np.ndarray,
         displacement: np.ndarray,
     ) -> np.ndarray:
-        """Envelope force on the cores (shell forces vanish at the minimum)."""
-        n = len(atoms)
-        params = self._element_data(np.asarray(atoms.numbers))
-        species = params["species"]
-        alpha = params["alpha"][species]
-        spring = params["spring"][species]
-        zeta = params["Z"][species]
-        core_q = charges + zeta
-        shell_q = -zeta
-        forces = np.zeros((n, 3))
-        # Spring pulls the core toward the shell: F = K_s u.
-        forces += spring[:, None] * displacement
-        cores = np.asarray(atoms.positions, dtype=float)
-        shells = cores + displacement
-        positions = np.vstack([cores, shells])
-        site_q = np.concatenate([core_q, shell_q])
-        site_alpha = np.concatenate([alpha, alpha])
-        periodic = bool(np.asarray(atoms.pbc).any())
-        cell = np.asarray(atoms.cell.array, dtype=float)
-        pbc = np.asarray(atoms.pbc, dtype=bool)
-        for i in range(n):
-            for site in range(2 * n):
-                if site == i:
-                    continue
-                vector = cores[i] - positions[site]
-                own_shell = site == n + i
-                if periodic and not own_shell:
-                    from ase.geometry import find_mic
+        """Envelope force on the cores (shell forces vanish at the minimum).
 
-                    vector, _ = find_mic(vector, cell, pbc)
-                    vector = np.asarray(vector, dtype=float).reshape(3)
-                distance = float(np.linalg.norm(vector))
-                if distance < 1e-12:
-                    continue
-                beta = _pair_beta(float(alpha[i]), float(site_alpha[site]))
-                _value, first, _second = _kernel_derivatives(beta, distance)
-                coefficient = self.ke * core_q[i] * site_q[site]
-                forces[i] -= coefficient * first * vector / distance
-        if self.field is not None:
-            forces += core_q[:, None] * self.field
-        return forces
+        The force with the shells relaxed is ``-dE/dr_core`` at fixed shell
+        positions.  Subtracting the residual shell gradient gives the
+        derivative at fixed displacement instead; both agree at the minimum,
+        and the second form stays consistent with :meth:`_stress`.
+        """
+        shell_gradient, core_force, _ = self._gradients(
+            atoms, displacement, charges
+        )
+        return core_force - shell_gradient
 
     def _stress(
         self, atoms: Atoms, charges: np.ndarray, displacement: np.ndarray

@@ -202,6 +202,58 @@ def test_observer_and_trajectory(tmp_path):
     assert last == pytest.approx(result.current_energy)
 
 
+class _Counting(Harmonic):
+    """Harmonic trap that counts potential evaluations."""
+
+    def __init__(self) -> None:
+        super().__init__(k=1.0)
+        self.calls = 0
+
+    def evaluate(self, atoms, *, properties=("energy",), method=None):
+        self.calls += 1
+        return super().evaluate(atoms, properties=properties, method=method)
+
+
+@pytest.mark.parametrize("acceptance", ["uniform", "metropolis"])
+def test_force_bias_evaluates_once_per_step(acceptance):
+    from arrayff.mc import ForceBiasMove
+
+    potential = _Counting()
+    mc = NVT(
+        _trap_atoms(1),
+        potential,
+        300.0,
+        moves=[ForceBiasMove(0.05, acceptance=acceptance)],
+        rng=3,
+    )
+    mc.run(1)  # first step also computes the initial forces
+    start = potential.calls
+    steps = 50
+    mc.run(steps)
+    # One energy+forces call per step: accepted trials hand their forces to
+    # the next proposal, rejected ones leave the cached forces valid.
+    assert potential.calls - start == steps
+
+
+def test_observer_forces_are_real_or_absent():
+    from ase.calculators.calculator import PropertyNotImplementedError
+
+    from arrayff.mc import ForceBiasMove
+
+    atoms = _trap_atoms(1)
+    atoms.positions[0] = [0.3, 0.0, 0.0]
+    plain = NVT(atoms, Harmonic(k=1.0), 300.0, max_step=0.1, rng=1)
+    plain.run(3)
+    with pytest.raises(PropertyNotImplementedError):
+        plain.atoms.get_forces()
+    biased = NVT(
+        atoms, Harmonic(k=1.0), 300.0, moves=[ForceBiasMove(0.05)], rng=1
+    )
+    biased.run(3)
+    expected = -1.0 * biased.atoms.positions
+    np.testing.assert_allclose(biased.atoms.get_forces(), expected)
+
+
 def test_tfmc_matches_lammps_eam(tmp_path):
     """Equilibrium energy of Cu under tfMC agrees with LAMMPS fix tfmc."""
     import shutil
@@ -304,6 +356,14 @@ def test_local_energy_matches_full_delta():
         (EAM(eam), alloy),
         (UF3(uf3), niobium),
     ]
+    library = "/opt/homebrew/share/lammps/potentials/library.meam"
+    if Path(library).exists():
+        from arrayff.models.meam import MEAM
+
+        meam = "/opt/homebrew/share/lammps/potentials/Cu.meam"
+        large = bulk("Cu", "fcc", a=3.62, cubic=True).repeat((3, 3, 3))
+        large.rattle(0.05, seed=4)
+        cases.append((MEAM(library, meam, ("Cu",)), large))
     for potential, atoms in cases:
         _assert_local_matches(potential, atoms, DisplacementMove(0.15))
         if len(set(atoms.numbers)) > 1:

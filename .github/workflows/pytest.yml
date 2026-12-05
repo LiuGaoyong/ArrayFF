@@ -38,7 +38,19 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-      - run: uv run --python ${{ matrix.python-version }} pytest -n auto
+      - run: uv run --python ${{ matrix.python-version }} pytest -n auto -m "not slow"
+        shell: bash
+
+  slow:
+    # JAX compilation and LAMMPS comparisons.  LAMMPS tests skip when
+    # lmp_serial is not on the runner.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv run --python 3.12 pytest -n auto -m slow
         shell: bash
 
   minimal:

@@ -1,8 +1,8 @@
 """Torch wrapper for MEAM.
 
-The energy and force evaluation stays in the numpy/autograd kernel.  The
-module exists so ``build_potential("meam", backend="torch")`` has a module
-to place on a device; parameters are read from the library file.
+The kernel runs on the torch backend, so energies stay attached to torch
+graphs and the module follows ``.to(device)``.  Parameters are read from
+the library file and are not trainable.
 """
 
 from __future__ import annotations
@@ -31,5 +31,12 @@ class MEAMTorch(MEAM, TorchPotential):
         import torch
 
         nn.Module.__init__(self)
-        MEAM.__init__(self, library, meam, elements, backend="numpy")
+        MEAM.__init__(
+            self,
+            library,
+            meam,
+            elements,
+            backend="torch",
+            dtype=torch.float64,
+        )
         self._init_placement(torch.float64, device)

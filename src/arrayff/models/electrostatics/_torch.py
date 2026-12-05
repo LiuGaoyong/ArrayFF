@@ -160,58 +160,59 @@ class EEMTorch(_ChargeTorch, EEM):
 
 
 class _PQEqParameterEnergy(torch.autograd.Function):
-    """Numpy PQEq energy with finite-difference gradients of the parameters."""
+    """Numpy PQEq energy with exact parameter gradients.
+
+    The energy is minimised over the charges (with the total-charge
+    constraint) and the shell displacements, so by the envelope theorem its
+    parameter derivatives are the explicit partials at the minimum::
+
+        dE/dchi_e = sum_{a in e} q_a
+        dE/dJ_e   = sum_{a in e} q_a^2 / 2
+        dE/dK_e   = sum_{a in e} |u_a|^2 / 2
+
+    ``J`` and ``K_s`` are stored as logarithms, which adds a factor of the
+    parameter itself.  One relaxation per forward pass, none in backward.
+    """
 
     @staticmethod
     def forward(ctx, chi, raw_j, raw_spring, model, atoms):
-        ctx.model = model
-        ctx.atoms = atoms
-        ctx.save_for_backward(chi, raw_j, raw_spring)
         model._install(chi, raw_j, raw_spring)
-        energy = PQEq.evaluate(model, atoms, properties=("energy",))["energy"]
-        return chi.new_tensor(float(energy))
+        result = PQEq.evaluate(
+            model,
+            atoms,
+            properties=("energy", "charges", "shell_displacements"),
+        )
+        slot = {z: k for k, z in enumerate(model.elements)}
+        owner = np.array([slot[int(z)] for z in atoms.numbers])
+        size = len(model.elements)
+        charges = np.asarray(result["charges"], dtype=float)
+        squared = np.sum(
+            np.asarray(result["shell_displacements"], dtype=float) ** 2,
+            axis=1,
+        )
+        sums = [
+            np.bincount(owner, weights=values, minlength=size)
+            for values in (charges, 0.5 * charges**2, 0.5 * squared)
+        ]
+        d_chi, d_j, d_spring = (chi.new_tensor(values) for values in sums)
+        ctx.save_for_backward(
+            d_chi, d_j * torch.exp(raw_j), d_spring * torch.exp(raw_spring)
+        )
+        return chi.new_tensor(float(result["energy"]))
 
     @staticmethod
     def backward(ctx, grad):
-        chi, raw_j, raw_spring = ctx.saved_tensors
-        step = 1e-5
-
-        grads = []
-        saved = (chi, raw_j, raw_spring)
-        for slot in range(3):
-            tensor = saved[slot]
-            gradient = torch.zeros_like(tensor)
-            flat = tensor.detach()
-            for index in range(flat.numel()):
-                plus = flat.clone()
-                minus = flat.clone()
-                plus.view(-1)[index] += step
-                minus.view(-1)[index] -= step
-                high = _pqeq_energy(
-                    ctx.model, ctx.atoms, saved, slot, plus
-                )
-                low = _pqeq_energy(
-                    ctx.model, ctx.atoms, saved, slot, minus
-                )
-                gradient.view(-1)[index] = (high - low) / (2.0 * step)
-            grads.append(gradient * grad)
-        return grads[0], grads[1], grads[2], None, None
-
-
-def _pqeq_energy(model, atoms, saved, slot, replacement):
-    values = [tensor.detach() for tensor in saved]
-    values[slot] = replacement
-    model._install(values[0], values[1], values[2])
-    energy = PQEq.evaluate(model, atoms, properties=("energy",))["energy"]
-    return float(energy)
+        d_chi, d_raw_j, d_raw_spring = ctx.saved_tensors
+        return grad * d_chi, grad * d_raw_j, grad * d_raw_spring, None, None
 
 
 class PQEqTorch(PQEq, TorchPotential):
     """PQEq with trainable ``chi``, ``J`` and ``K_s``.
 
-    The charge and shell solve stays in numpy.  Gradients of the energy with
-    respect to the three parameter vectors are finite differences, so an
-    optimiser can move them.  ``radius`` and the core charge stay fixed.
+    The charge and shell solve stays in numpy.  The energy's gradients with
+    respect to the three parameter vectors are exact (envelope theorem, see
+    :class:`_PQEqParameterEnergy`).  ``radius`` and the core charge stay
+    fixed.
     """
 
     def __init__(

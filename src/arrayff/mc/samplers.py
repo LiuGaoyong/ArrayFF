@@ -104,6 +104,8 @@ class MonteCarlo(Dynamics):
         self.attempted: dict[str, int] = {move.name: 0 for move in self.moves}
         self._local = LocalEnergy(self._potential)
         self._used_local = False
+        self._current_forces: np.ndarray | None = None
+        self._pending_forces: np.ndarray | None = None
         self.time = 0.0
         self._last_move = "-"
         self._n_equil = 0
@@ -138,18 +140,37 @@ class MonteCarlo(Dynamics):
         raise NotImplementedError
 
     def _forces(self) -> np.ndarray:
-        """Forces of the current configuration.
+        """Forces of the current (accepted) configuration.
 
-        Does not touch ``self.energy``: the caller may be scoring a trial
-        that is about to be rejected.
+        Cached: after an accepted force-bias move the trial forces become
+        the current ones, so a chain of such moves needs one potential
+        evaluation per step.
         """
-        result = self._potential.evaluate(
-            self.atoms, properties=("forces",)
-        )
-        return np.asarray(result["forces"], dtype=float)
+        if self._current_forces is None:
+            result = self._potential.evaluate(
+                self.atoms, properties=("forces",)
+            )
+            self._current_forces = np.asarray(result["forces"], dtype=float)
+        return self._current_forces
+
+    def _trial_forces(self) -> np.ndarray:
+        """Forces of the applied trial (set by :meth:`_energy_change`)."""
+        if self._pending_forces is None:
+            raise RuntimeError("trial forces are only known during a step")
+        return self._pending_forces
 
     def _energy_change(self, move: Any, trial: Any) -> float:
         """Energy difference of a trial that is already applied."""
+        self._pending_forces = None
+        if getattr(move, "needs_forces", False):
+            # One evaluation gives the energy and the forces the next
+            # proposal (or the reverse-move weight) needs.
+            self._used_local = False
+            result = self._potential.evaluate(
+                self.atoms, properties=("energy", "forces")
+            )
+            self._pending_forces = np.asarray(result["forces"], dtype=float)
+            return float(result["energy"]) - self.energy
         if self._local.applies(move):
             self._local.ensure(self.atoms)
             delta = self._local.try_delta(self.atoms, move, trial)
@@ -172,6 +193,9 @@ class MonteCarlo(Dynamics):
             if self._accept(move, trial, delta):
                 self.energy += delta
                 self.accepted[move.name] += 1
+                # Forces of the new state: known for force-bias moves,
+                # unknown (recomputed on demand) otherwise.
+                self._current_forces = self._pending_forces
                 if self._used_local:
                     self._local.commit()
                 else:
@@ -179,6 +203,7 @@ class MonteCarlo(Dynamics):
             else:
                 move.revert(self.atoms, trial)
                 self._local.discard()
+            self._pending_forces = None
         self._record()
 
     def _record(self) -> None:
@@ -197,12 +222,16 @@ class MonteCarlo(Dynamics):
             self._records["atoms"].append(self.atoms.copy())
 
     def _sync_calc(self) -> None:
-        """Expose the current energy through ``atoms.calc`` (for observers)."""
-        self.atoms.calc = SinglePointCalculator(
-            self.atoms,
-            energy=self.energy,
-            forces=np.zeros((len(self.atoms), 3)),
-        )
+        """Expose the current state through ``atoms.calc`` (for observers).
+
+        Forces are attached only when they are known for this exact state;
+        otherwise ``get_forces()`` raises instead of returning zeros.
+        """
+        results: dict[str, Any] = {"energy": self.energy}
+        forces = self._current_forces
+        if forces is not None and len(forces) == len(self.atoms):
+            results["forces"] = forces.copy()
+        self.atoms.calc = SinglePointCalculator(self.atoms, **results)
 
     def todict(self) -> dict[str, Any]:
         return {

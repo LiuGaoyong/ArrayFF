@@ -1,0 +1,33 @@
+"""Shared pytest configuration.
+
+Tests are marked ``slow`` centrally so that the default CI job can run
+``-m "not slow"`` and a separate job runs only the slow ones:
+
+* every ``[jax]`` parametrisation (JAX compilation dominates their run time);
+* tests that drive an external LAMMPS binary.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+#: Tests that call ``lmp_serial`` (matched by node id substring).
+_LAMMPS = (
+    "test_mc.py::test_tfmc_matches_lammps_eam",
+    "test_meam.py::test_copper_",
+    "test_meam.py::test_rattled_",
+    "test_meam.py::test_nickel_",
+    "test_meam.py::test_large_rattled_cell_matches_lammps",
+)
+
+
+def pytest_collection_modifyitems(config, items):
+    slow = pytest.mark.slow
+    for item in items:
+        callspec = getattr(item, "callspec", None)
+        params = callspec.params.values() if callspec is not None else ()
+        if any(value == "jax" for value in params):
+            item.add_marker(slow)
+            continue
+        if any(name in item.nodeid for name in _LAMMPS):
+            item.add_marker(slow)
