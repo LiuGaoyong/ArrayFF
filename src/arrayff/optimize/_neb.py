@@ -20,7 +20,7 @@ class NEBResult(OptimizationResult):
     nimages: int
 
     @property
-    def latest(self) -> list[Atoms]:  # type: ignore[override]
+    def latest(self) -> list[Atoms]:
         """The last recorded images (check ``converged`` separately)."""
         return self.lst[-abs(self.nimages) :]
 

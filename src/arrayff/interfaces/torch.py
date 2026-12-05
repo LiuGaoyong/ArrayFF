@@ -1,0 +1,429 @@
+"""Trainable torch models built from a potential spec.
+
+::
+
+    model = TorchModel(
+        "lj+qeq",
+        species=[8, 1],
+        qeq={"chi": {8: 8.5, 1: 4.5}, "J": {8: 10.0, 1: 12.0}},
+    )
+    out = model([atoms_a, atoms_b], forces=True)   # energy (B,), forces (N, 3)
+
+Every component uses its trainable torch module when the registry has one
+(``LJTorch``, ``QEqTorch``, ...); components listed in ``frozen`` (or
+without a torch module) run as plain potentials on the torch backend.
+
+Forces are summed component by component: components with closed-form
+forces contribute their analytic forces (which stay differentiable with
+respect to the parameters, so force matching trains them), and only the
+components without them are differentiated with respect to one positions
+leaf shared by the whole batch.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+from typing import Any
+
+import numpy as np
+import torch
+from ase import Atoms
+from torch import nn
+
+from arrayff.models._torch import sync_placement
+from arrayff.models.registry import (
+    SHARED_OPTIONS,
+    has_torch,
+    parse_spec,
+    resolve,
+    route_kwargs,
+)
+
+__all__ = ["TorchCompileWarning", "TorchModel"]
+
+
+class TorchCompileWarning(UserWarning):
+    """``torch.compile`` failed; the kernel named in the message runs
+    eagerly.  Silence it with ``warnings.filterwarnings``."""
+
+
+class TorchModel(nn.Module):
+    """Sum of trainable (and frozen) potentials as one ``nn.Module``.
+
+    Parameters
+    ----------
+    spec:
+        Potential spec such as ``"lj"`` or ``"emt+qeq"``.
+    species:
+        Atomic numbers to train for; passed to every component that takes
+        it.
+    dtype, device:
+        Placement of all components; ``model.to(...)`` moves them later.
+    frozen:
+        Component names that run as plain potentials (not trained) even if
+        they have a torch module.
+    compile:
+        Run each component's ``analytic`` and ``total_energy`` kernels
+        through ``torch.compile`` (``dynamic=True``; a dictionary is passed
+        on as options).  The first call of a kernel runs eagerly; the second
+        compiles it, which can take tens of seconds.  When compiling or
+        running a compiled kernel
+        fails, that kernel runs eagerly from then on and a
+        :class:`TorchCompileWarning` names it.  Stress by autodiff always
+        runs eagerly.
+    **kwargs:
+        Shared options and ``name={...}`` component options, as for
+        :func:`arrayff.models.registry.build_potential`.
+    """
+
+    def __init__(
+        self,
+        spec: str,
+        *,
+        species: Sequence[int] | None = None,
+        dtype: torch.dtype = torch.float64,
+        device: Any = None,
+        frozen: Sequence[str] = (),
+        compile: bool | dict[str, Any] = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__()
+        self.spec = spec
+        self.compile_options: dict[str, Any] | None = None
+        if compile is not False:
+            extra = compile if isinstance(compile, dict) else {}
+            self.compile_options = {"dynamic": True, **extra}
+        self._kernels: dict[tuple[int, str], Any] = {}
+        self.names = parse_spec(spec)
+        frozen_names = set(parse_spec("+".join(frozen))) if frozen else set()
+        if not frozen_names <= set(self.names):
+            raise ValueError(
+                f"frozen components {sorted(frozen_names - set(self.names))} "
+                f"are not part of {spec!r}"
+            )
+        classes = {
+            name: resolve(
+                name,
+                "torch"
+                if name not in frozen_names and has_torch(name)
+                else "target",
+            )
+            for name in self.names
+        }
+        options = dict(kwargs, dtype=dtype, backend="torch")
+        if species is not None:
+            options["species"] = list(species)
+        routed = route_kwargs(
+            self.names,
+            options,
+            classes=classes,
+            shared=SHARED_OPTIONS + ("species",),
+        )
+        self.trainable = nn.ModuleDict()
+        self._frozen: dict[str, Any] = {}
+        for name in self.names:
+            component = classes[name](**routed[name])
+            if isinstance(component, nn.Module):
+                self.trainable[name] = component
+            else:
+                self._frozen[name] = component
+        self.register_buffer(
+            "_placement", torch.zeros(0, dtype=dtype), persistent=False
+        )
+        if device is not None:
+            self.to(device)
+
+    def _apply(self, fn, *args, **kwargs):
+        module = super()._apply(fn, *args, **kwargs)
+        for component in self._frozen.values():
+            sync_placement(component, self._placement)
+        return module
+
+    # -- components ------------------------------------------------------------
+    def component(self, name: str) -> Any:
+        """The component registered under ``name``."""
+        if name in self.trainable:
+            return self.trainable[name]
+        return self._frozen[name]
+
+    @property
+    def components(self) -> list[Any]:
+        return [self.component(name) for name in self.names]
+
+    def cache_structures(self, size: int) -> None:
+        """Keep the neighbour tables of up to ``size`` structures.
+
+        Training visits the same structures every epoch; with this on,
+        their tables (and many-body extras such as the ReaxFF topology)
+        are built once instead of on every step.  A table is reused only
+        for bitwise identical geometry and species.  ``size=0`` restores
+        the single-entry Verlet cache of each component.
+        """
+        for component in self.components:
+            cache = getattr(component, "_neighbors", None)
+            if cache is not None:
+                cache.memoize(size)
+
+    @staticmethod
+    def _contexts(
+        component: Any, structures: list[Atoms], offsets: np.ndarray
+    ) -> Iterator[tuple[Any, Any, Any, int, int]]:
+        """Yield ``(system, nbrs, params, first_atom, end_atom)`` chunks."""
+        if len(structures) == 1:
+            system, nbrs, params = component._context(structures[0])
+            yield system, nbrs, params, 0, int(offsets[1])
+        elif component.capabilities.batched:
+            system, nbrs, params = component._batch_context(structures)
+            yield system, nbrs, params, 0, int(offsets[-1])
+        else:
+            for index, atoms in enumerate(structures):
+                system, nbrs, params = component._context(atoms)
+                yield (
+                    system,
+                    nbrs,
+                    params,
+                    int(offsets[index]),
+                    int(offsets[index + 1]),
+                )
+
+    @staticmethod
+    def _analytic(component: Any, forces: bool, stress: bool) -> bool:
+        caps = component.capabilities
+        if forces and not caps.analytic_forces:
+            return False
+        if stress and not caps.analytic_stress:
+            return False
+        return True
+
+    def _kernel(self, component: Any, method: str) -> Any:
+        """``component.<method>``, compiled when ``compile`` is on."""
+        eager = getattr(component, method)
+        if self.compile_options is None:
+            return eager
+        key = (id(component), method)
+        kernel = self._kernels.get(key)
+        if kernel is None:
+            kernel = self._compiled(component, method, eager)
+            self._kernels[key] = kernel
+        return kernel
+
+    def _compiled(self, component: Any, method: str, eager: Any) -> Any:
+        label = f"{type(component).__name__}.{method}"
+
+        def fall_back(exc: BaseException) -> None:
+            import warnings
+
+            warnings.warn(
+                f"torch.compile of {label} failed ({type(exc).__name__}: "
+                f"{exc}); running it eagerly",
+                TorchCompileWarning,
+                stacklevel=4,
+            )
+            self._kernels[(id(component), method)] = eager
+
+        try:
+            compiled = torch.compile(eager, **(self.compile_options or {}))
+        except Exception as exc:  # noqa: BLE001 - any failure falls back
+            fall_back(exc)
+            return eager
+
+        warmed = False
+
+        def run(*args: Any) -> Any:
+            nonlocal warmed
+            if self._kernels.get((id(component), method)) is eager:
+                return eager(*args)
+            if not warmed:
+                # One eager call first: it resolves the torch functions
+                # used by ``do`` and fills lazily built tables, both of
+                # which import modules or mutate state that Dynamo would
+                # otherwise break the graph on.
+                warmed = True
+                return eager(*args)
+            try:
+                return compiled(*args)
+            except Exception as exc:  # noqa: BLE001
+                fall_back(exc)
+                return eager(*args)
+
+        return run
+
+    # -- evaluation ------------------------------------------------------------
+    def forward(
+        self,
+        atoms: Atoms | Sequence[Atoms],
+        *,
+        forces: bool = True,
+        stress: bool = False,
+        charges: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Energies ``(B,)``, forces ``(N, 3)``, stress ``(B, 3, 3)``.
+
+        ``atoms`` is one structure (``B = 1``) or a sequence of structures;
+        forces of all structures are concatenated in order.  ``charges``
+        returns the ``(N,)`` charges of the charge model.
+        """
+        structures = [atoms] if isinstance(atoms, Atoms) else list(atoms)
+        if not structures:
+            raise ValueError("TorchModel needs at least one structure")
+        # Components may share parameter tables across the structures of
+        # this call (see ReaxFFTorch._shared_tables); a new token per call,
+        # cleared on return, keeps a table from outliving its graph.
+        self._forward_count = getattr(self, "_forward_count", 0) + 1
+        for component in self.trainable.values():
+            component._forward_token = (id(self), self._forward_count)
+        try:
+            return self._forward(structures, forces, stress, charges)
+        finally:
+            for component in self.trainable.values():
+                component._forward_token = None
+                component._tables_cache = None
+
+    def _forward(
+        self,
+        structures: list[Atoms],
+        forces: bool,
+        stress: bool,
+        charges: bool,
+    ) -> dict[str, torch.Tensor]:
+        if stress and any(a.cell.rank != 3 for a in structures):
+            raise ValueError("stress requires a fully periodic cell")
+        offsets = np.concatenate(([0], np.cumsum([len(a) for a in structures])))
+        positions = torch.as_tensor(
+            np.concatenate([np.asarray(a.positions) for a in structures]),
+            dtype=self._placement.dtype,
+            device=self._placement.device,
+        )
+        components = self.components
+        needs_leaf = (forces or stress) and not all(
+            self._analytic(c, forces, stress) for c in components
+        )
+        leaf = positions.requires_grad_(True) if needs_leaf else positions
+
+        want = ("energy",) + ("forces",) * forces + ("stress",) * stress
+        energy_terms, force_terms, stress_terms = [], [], []
+        charge_parts: list[torch.Tensor] = []
+        strained: list[list[tuple[Any, Any, torch.Tensor]]] = []
+        autodiff_total = None
+        for component in components:
+            analytic = self._analytic(component, forces, stress)
+            produces = component.capabilities.produces_charges and charges
+            e_parts, f_parts, s_parts = [], [], []
+            strain_parts: list[tuple[Any, Any, torch.Tensor]] = []
+            for system, nbrs, params, start, stop in self._contexts(
+                component, structures, offsets
+            ):
+                if analytic:
+                    wanted = want + ("charges",) * produces
+                    out = self._kernel(component, "analytic")(
+                        system, nbrs, params, wanted
+                    )
+                    e_parts.append(out["energy"])
+                    if forces:
+                        f_parts.append(out["forces"])
+                    if stress:
+                        s_parts.append(out["stress"])
+                    if produces:
+                        charge_parts.append(out["charges"])
+                    continue
+                system = system.replace(positions=leaf[start:stop])
+                if stress:
+                    # Strain is a second leaf so that the single backward
+                    # pass below yields forces and stress together.
+                    strain = torch.zeros(
+                        (system.n_graphs, 6),
+                        dtype=leaf.dtype,
+                        device=leaf.device,
+                        requires_grad=True,
+                    )
+                    energy = component._evaluator.strained_energy(
+                        system, nbrs, params
+                    )(system.positions, strain)
+                    strain_parts.append((component, system, strain))
+                else:
+                    energy = self._kernel(component, "total_energy")(
+                        system, nbrs, params
+                    )
+                e_parts.append(energy)
+                autodiff_total = (
+                    energy.sum()
+                    if autodiff_total is None
+                    else autodiff_total + energy.sum()
+                )
+                if produces:
+                    charge_parts.append(
+                        component.analytic(system, nbrs, params, ("charges",))[
+                            "charges"
+                        ]
+                    )
+            energy_terms.append(torch.cat(e_parts))
+            if f_parts:
+                force_terms.append(torch.cat(f_parts))
+            if s_parts:
+                stress_terms.append(torch.cat(s_parts))
+            if strain_parts:
+                strained.append(strain_parts)
+
+        result: dict[str, torch.Tensor] = {"energy": sum(energy_terms)}
+        position_gradient = None
+        if autodiff_total is not None and (forces or strained):
+            # One backward pass for every autodiff force and stress term.
+            strains = [s for parts in strained for _, _, s in parts]
+            inputs = ([leaf] if forces else []) + strains
+            gradients = list(
+                torch.autograd.grad(
+                    autodiff_total,
+                    inputs,
+                    create_graph=self.training,
+                    retain_graph=True,
+                )
+            )
+            if forces:
+                position_gradient = gradients.pop(0)
+            for parts in strained:
+                sigma = [
+                    component._evaluator._sigma(system, gradients.pop(0))
+                    for component, system, _ in parts
+                ]
+                stress_terms.append(torch.cat(sigma))
+        if forces:
+            total = (
+                sum(force_terms) if force_terms else torch.zeros_like(positions)
+            )
+            if position_gradient is not None:
+                total = total - position_gradient
+            result["forces"] = total
+        if stress:
+            result["stress"] = sum(stress_terms)
+        if charges:
+            if not charge_parts:
+                raise ValueError(f"{self.spec!r} has no charge model")
+            result["charges"] = torch.cat(charge_parts)
+        return result
+
+    # -- export ----------------------------------------------------------------
+    def to_potential(self) -> Any:
+        """The current model as an arrayff potential (torch backend)."""
+        parts = []
+        for component in self.components:
+            if hasattr(component, "as_potential"):
+                parts.append(
+                    component.as_potential(
+                        backend="torch",
+                        dtype=self._placement.dtype,
+                        device=self._placement.device,
+                    )
+                )
+            else:
+                parts.append(component)
+        if len(parts) == 1:
+            return parts[0]
+        from arrayff.models.composite import CompositePotential
+
+        return CompositePotential(parts)
+
+    def to_calculator(self, **kwargs: Any) -> Any:
+        """An ASE calculator evaluating the current parameters."""
+        from arrayff.interfaces.ase import ArrayFFCalculator
+
+        return ArrayFFCalculator(self.to_potential(), **kwargs)

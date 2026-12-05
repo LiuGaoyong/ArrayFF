@@ -118,10 +118,14 @@ def spline_rows(
     coefficients = _prepare(coefficients, x, infer_backend(x))
     k, f = _segment(x, coefficients.shape[1], x0, dx)
     s = f * dx
-    c0 = coefficients[rows, k, 0]
-    c1 = coefficients[rows, k, 1]
-    c2 = coefficients[rows, k, 2]
-    c3 = coefficients[rows, k, 3]
+    # One flat offset, then four 1-D gathers: much cheaper than four
+    # multi-axis gathers (or one (..., 4) gather) and the same values.
+    flat = do("reshape", coefficients, (-1,))
+    base = (rows * coefficients.shape[1] + k) * 4
+    c0 = flat[base]
+    c1 = flat[base + 1]
+    c2 = flat[base + 2]
+    c3 = flat[base + 3]
     value = ((c0 * s + c1) * s + c2) * s + c3
     if not with_slope:
         return value

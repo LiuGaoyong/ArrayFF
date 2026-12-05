@@ -21,7 +21,11 @@ from arrayff.neighbors._list import NeighborListBackendType, neighbor_list
 from arrayff.core.backend import infer_backend
 from arrayff.core.dispatch import device_of, do, to_backend, to_numpy
 
-__all__ = ["NeighborPaddedTable", "NeighborEdgeList"]
+__all__ = [
+    "NeighborPaddedTable",
+    "NeighborEdgeList",
+    "NeighborMaskedEdgeList",
+]
 
 
 @dc.dataclass(frozen=True)
@@ -240,6 +244,26 @@ class NeighborEdgeList(NeighborListABC):
         mask[rows, cols] = True
         table = NeighborPaddedTable(index=index, shift=table_shift, mask=mask)
         return table.to_backend(backend, device=device)
+
+
+@dc.dataclass(frozen=True)
+class NeighborMaskedEdgeList(NeighborEdgeList):
+    """Edge list padded to a fixed length; ``mask`` marks the real edges.
+
+    Compiled kernels are specialised on array shapes, so the evaluator pads
+    the edge list of a jit call to a bucketed length: a Verlet rebuild then
+    keeps the shapes and reuses the compiled kernel.  Padding edges join
+    atom 0 to itself with a zero shift and are ignored through ``mask``.
+    """
+
+    mask: np.ndarray
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        assert self.mask.shape == (len(self),), (
+            f"The shape of mask must be {(len(self),)}, "
+            f"but got {self.mask.shape}."
+        )
 
 
 @dc.dataclass(frozen=True)

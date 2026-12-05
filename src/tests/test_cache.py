@@ -31,6 +31,25 @@ def test_table_is_rebuilt_after_displacement():
     assert second is not first
 
 
+def test_wrapping_does_not_rebuild_the_table():
+    """A wrap keeps the table object and still returns the right energy."""
+    atoms = _atoms()
+    atoms.rattle(0.02, seed=1)
+    calc = EMT()
+    reference = calc.energy_and_forces(atoms)
+    first = calc._table(atoms)
+    atoms.positions[0] += atoms.cell.array[0]
+    atoms.positions[3, 0] += 0.05
+    atoms.wrap()
+    assert calc._table(atoms) is first
+    cached = calc.energy_and_forces(atoms)
+    calc.clear_cache()
+    fresh = calc.energy_and_forces(atoms)
+    assert cached[0] == pytest.approx(fresh[0], abs=1e-10)
+    np.testing.assert_allclose(cached[1], fresh[1], atol=1e-10)
+    assert cached[0] != pytest.approx(reference[0], abs=1e-6)
+
+
 def test_default_skin_reuses_table():
     atoms = _atoms()
     calc = EMT()

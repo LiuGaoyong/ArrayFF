@@ -19,8 +19,12 @@ class EAMTorch(EAM, TorchPotential):
     def __init__(
         self,
         potential: str,
+        cutoff: float | None = None,
         *,
         max_neighbors: int | None = None,
+        builder: str = "scipy",
+        skin: float = 0.5,
+        layout: str | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -28,8 +32,12 @@ class EAMTorch(EAM, TorchPotential):
         EAM.__init__(
             self,
             potential,
+            cutoff,
             backend="torch",
             dtype=dtype,
             max_neighbors=max_neighbors,
+            builder=builder,
+            skin=skin,
+            layout=layout,
         )
         self._init_placement(dtype, device)

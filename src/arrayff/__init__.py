@@ -37,6 +37,7 @@ __all__ = [
     "CompositePotential",
     "LennardJones",
     "QEq",
+    "TorchModel",
     "__version__",
     "available_potentials",
     "build_potential",
@@ -52,6 +53,10 @@ def __getattr__(name: str) -> Any:
         from arrayff.interfaces.ase import ArrayFFCalculator
 
         return ArrayFFCalculator
+    if name == "TorchModel":
+        from arrayff.interfaces.torch import TorchModel
+
+        return TorchModel
     if name in _LEGACY_PACKAGES:
         return importlib.import_module(f"arrayff.{name}")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

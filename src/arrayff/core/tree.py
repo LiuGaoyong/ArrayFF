@@ -54,9 +54,13 @@ class TreeDef:
 
     node: tuple
     n_leaves: int
+    #: Hashable form of ``node``, built by :func:`flatten` in the same walk.
+    hashed: Any = dc.field(default=None, compare=False)
 
     @property
     def key(self) -> Any:
+        if self.hashed is not None:
+            return self.hashed
         return _hashable(self.node)
 
     def unflatten(self, leaves: tuple[Any, ...] | list[Any]) -> Any:
@@ -64,27 +68,61 @@ class TreeDef:
         return _build(self.node, iterator)
 
 
-def _walk(value: Any, leaves: list[Any]) -> tuple:
+_LEAF = ("leaf",)
+_NONE = ("none",)
+#: ``(name, static)`` of the fields of every dataclass seen so far.
+_FIELDS: dict[type, tuple[tuple[str, bool], ...]] = {}
+
+
+def _fields(cls: type) -> tuple[tuple[str, bool], ...]:
+    fields = _FIELDS.get(cls)
+    if fields is None:
+        fields = tuple(
+            (field.name, bool(field.metadata.get("static")))
+            for field in dc.fields(cls)
+        )
+        _FIELDS[cls] = fields
+    return fields
+
+
+def _walk(value: Any, leaves: list[Any]) -> tuple[tuple, Any]:
+    """Return ``(node, hashable node)`` of ``value``; collect its leaves."""
     if value is None:
-        return ("none",)
+        return _NONE, _NONE
+    cls = type(value)
     if dc.is_dataclass(value) and not isinstance(value, type):
-        parts = []
-        for field in dc.fields(value):
-            item = getattr(value, field.name)
-            if field.metadata.get("static"):
-                parts.append((field.name, ("static", item)))
+        parts, hashed = [], []
+        for name, static in _fields(cls):
+            item = getattr(value, name)
+            if static:
+                parts.append((name, ("static", item)))
+                hashed.append((name, ("static", _hashable(item))))
             else:
-                parts.append((field.name, _walk(item, leaves)))
-        return ("dataclass", type(value), tuple(parts))
+                node, key = _walk(item, leaves)
+                parts.append((name, node))
+                hashed.append((name, key))
+        return ("dataclass", cls, tuple(parts)), (
+            "dataclass",
+            cls,
+            tuple(hashed),
+        )
     if isinstance(value, dict):
         keys = tuple(sorted(value))
-        return ("dict", keys, tuple(_walk(value[k], leaves) for k in keys))
+        children = [_walk(value[k], leaves) for k in keys]
+        return (
+            ("dict", keys, tuple(c[0] for c in children)),
+            ("dict", keys, tuple(c[1] for c in children)),
+        )
     if isinstance(value, (tuple, list)) and not hasattr(value, "_fields"):
-        return ("seq", type(value), tuple(_walk(v, leaves) for v in value))
+        children = [_walk(v, leaves) for v in value]
+        return (
+            ("seq", cls, tuple(c[0] for c in children)),
+            ("seq", cls, tuple(c[1] for c in children)),
+        )
     if _is_leaf(value):
         leaves.append(value)
-        return ("leaf",)
-    return ("static", value)
+        return _LEAF, _LEAF
+    return ("static", value), ("static", _hashable(value))
 
 
 def _build(node: tuple, leaves: Any) -> Any:
@@ -106,14 +144,31 @@ def _build(node: tuple, leaves: Any) -> Any:
 def flatten(value: Any) -> tuple[list[Any], TreeDef]:
     """Return ``(leaves, treedef)`` of ``value``."""
     leaves: list[Any] = []
-    node = _walk(value, leaves)
-    return leaves, TreeDef(node, len(leaves))
+    node, hashed = _walk(value, leaves)
+    return leaves, TreeDef(node, len(leaves), hashed)
+
+
+#: ``str(dtype)`` is slow for numpy dtypes; dtypes are few and hashable.
+_DTYPE_NAMES: dict[Any, str] = {}
+
+
+def _dtype_name(dtype: Any) -> str:
+    try:
+        name = _DTYPE_NAMES.get(dtype)
+    except TypeError:  # pragma: no cover - unhashable dtype object
+        return str(dtype)
+    if name is None:
+        name = _DTYPE_NAMES[dtype] = str(dtype)
+    return name
 
 
 def signature(leaves: list[Any] | tuple[Any, ...]) -> tuple:
     """Shape/dtype key of ``leaves`` without copying device data to host."""
     return tuple(
-        (tuple(getattr(a, "shape", ())), str(getattr(a, "dtype", type(a))))
+        (
+            tuple(getattr(a, "shape", ())),
+            _dtype_name(getattr(a, "dtype", type(a))),
+        )
         for a in leaves
     )
 

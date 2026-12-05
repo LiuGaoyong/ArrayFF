@@ -10,6 +10,7 @@ dispatched by a small built-in resolver that looks functions up in
 from __future__ import annotations
 
 import importlib
+import sys
 from typing import Any
 
 import numpy as np
@@ -43,6 +44,9 @@ _FALLBACK_SPECIAL = {
 def register_function(backend: str, name: str, fn: Any) -> None:
     """Register ``fn`` as ``name`` for ``backend`` (also with autoray)."""
     _FUNCTIONS[backend, name] = fn
+    _DO_CACHE.pop((backend, name), None)
+    if backend == "torch":
+        _TORCH_FUNCS.pop(name, None)
     if ar is not None:
         ar.register_function(backend, name, fn)
 
@@ -145,6 +149,28 @@ def _is_plain(value: Any) -> bool:
     return isinstance(value, (np.ndarray, int, float, bool, str, type(None)))
 
 
+#: ``(backend, name) -> implementation``.  Cleared when a function is
+#: registered, so a lookup happens once per operation instead of on every call.
+_DO_CACHE: dict[tuple[str, str], Any] = {}
+#: ``name -> implementation`` for the torch fast path of :func:`do`.
+_TORCH_FUNCS: dict[str, Any] = {}
+_TORCH_TENSOR: Any = None
+
+
+def _torch_tensor() -> Any:
+    """``torch.Tensor`` once torch has been imported, else ``None``.
+
+    arrayff never imports torch itself; without it no tensor can exist.
+    """
+    global _TORCH_TENSOR
+    if _TORCH_TENSOR is None:
+        torch = sys.modules.get("torch")
+        if torch is None or not hasattr(torch, "Tensor"):
+            return None
+        _TORCH_TENSOR = torch.Tensor
+    return _TORCH_TENSOR
+
+
 def do(fn: str, *args: Any, like: str | None = None, **kwargs: Any) -> Any:
     """Dispatch ``fn`` to the backend of the given arrays.
 
@@ -155,6 +181,40 @@ def do(fn: str, *args: Any, like: str | None = None, **kwargs: Any) -> Any:
     like:
         Force a backend instead of inferring it from ``args``.
     """
+    if (
+        like is None
+        and args
+        and type(args[0]) is np.ndarray
+        and all(_is_plain(arg) for arg in args)
+    ):
+        # NumPy fast path: kernels issue hundreds of small calls per
+        # evaluation, and autoray's inference plus the autograd probe cost
+        # more than the operation itself on small arrays.
+        impl = _DO_CACHE.get(("numpy", fn))
+        if impl is None:
+            register_autograd_alias()
+            impl = get_function("numpy", fn)
+            _DO_CACHE["numpy", fn] = impl
+        return impl(*args, **kwargs)
+    if like is None and args:
+        tensor = _torch_tensor()
+        if tensor is not None:
+            # Torch fast path.  Besides skipping autoray's inference, it
+            # keeps ``torch.compile`` from breaking the graph inside
+            # ``do``: string operations in the backend probes cannot be
+            # traced, and every break became a separately guarded frame.
+            first = args[0]
+            if type(first) is str and len(args) > 1:  # einsum subscripts
+                first = args[1]
+            if type(first) in (list, tuple) and first:  # stack, concatenate
+                first = first[0]
+            if isinstance(first, tensor):
+                impl = _TORCH_FUNCS.get(fn)
+                if impl is None:
+                    register_autograd_alias()  # torch scipy.special names
+                    impl = get_function("torch", fn)
+                    _TORCH_FUNCS[fn] = impl
+                return impl(*args, **kwargs)
     register_autograd_alias()
     if (
         like is None
@@ -165,8 +225,20 @@ def do(fn: str, *args: Any, like: str | None = None, **kwargs: Any) -> Any:
         # dispatch backend when the first argument is one of those tables.
         like = "autograd"
     if ar is not None:
+        # Let autoray's own ``do`` handle dispatch: for creation functions
+        # (``ones``/``zeros``/``eye``/...) it copies dtype and device from
+        # a non-string ``like`` array, which a raw cached implementation
+        # would silently ignore (e.g. always returning float32 on torch).
         return ar.do(fn, *args, like=like, **kwargs)
-    return get_function(_dispatch_backend(args, like), fn)(*args, **kwargs)
+    # No autoray: resolve + cache the implementation ourselves. This path
+    # only ever sees the numpy/autograd backends (see get_function), so
+    # there is no dtype/device-from-``like`` behavior to preserve.
+    backend = like if isinstance(like, str) else _dispatch_backend(args, like)
+    impl = _DO_CACHE.get((backend, fn))
+    if impl is None:
+        impl = get_function(backend, fn)
+        _DO_CACHE[backend, fn] = impl
+    return impl(*args, **kwargs)
 
 
 def require_same_backend(*arrays: Any) -> str:
@@ -222,7 +294,7 @@ def to_backend(
     if backend == "autograd":
         import autograd.numpy as anp
 
-        return anp.asarray(array)
+        return anp.asarray(array)  # type: ignore
     raise ValueError(f"Unknown backend: {backend!r}")
 
 
@@ -234,7 +306,9 @@ def device_of(array: Any) -> Any:
 
 
 def _numpy_segment_sum(
-    data: np.ndarray, segment_ids: np.ndarray, num_segments: int
+    data: np.ndarray,
+    segment_ids: np.ndarray,
+    num_segments: int,
 ) -> np.ndarray:
     data = np.asarray(data)
     segment_ids = np.asarray(segment_ids)
@@ -244,23 +318,85 @@ def _numpy_segment_sum(
         return out
     # ``bincount`` is an order of magnitude faster than ``np.add.at``.
     flat = data.reshape(len(data), -1)
-    columns = [
-        np.bincount(segment_ids, weights=flat[:, k], minlength=num_segments)
-        for k in range(flat.shape[1])
-    ]
-    out = np.stack(columns, axis=-1) if columns else np.zeros((num_segments, 0))
+    if flat.shape[1] == 1:
+        out = np.bincount(
+            segment_ids, weights=flat[:, 0], minlength=num_segments
+        )
+    else:
+        # Contiguous columns: bincount on a strided view copies each one.
+        columns = np.ascontiguousarray(flat.T)
+        out = np.empty((flat.shape[1], num_segments))
+        for k, column in enumerate(columns):
+            out[k] = np.bincount(
+                segment_ids, weights=column, minlength=num_segments
+            )
+        out = out.T
     return out.reshape((num_segments,) + data.shape[1:]).astype(
         data.dtype, copy=False
     )
 
 
 _AUTOGRAD_SEGMENT_SUM: Any = None
+_AUTOGRAD_GATHER_VJP = False
+
+
+def _register_autograd_gather_vjp() -> None:
+    """Replace autograd's ``x[idx]`` backward by :func:`_numpy_segment_sum`.
+
+    autograd scatters the gradient of an integer gather with ``np.add.at``,
+    which is an order of magnitude slower than ``bincount``.  Gathers along
+    the first axis with a 1-D integer index take the fast route; any other
+    index keeps autograd's own ``untake``.  Registered once, process wide.
+    """
+    global _AUTOGRAD_GATHER_VJP
+    if _AUTOGRAD_GATHER_VJP:
+        return
+    _AUTOGRAD_GATHER_VJP = True
+    from autograd.core import primitive_vjps
+    from autograd.extend import SparseObject, defvjp, vspace
+    from autograd.numpy.numpy_boxes import ArrayBox
+    from autograd.numpy.numpy_vjps import untake
+
+    getitem = ArrayBox.__getitem__
+    if getitem not in primitive_vjps:  # unexpected autograd layout
+        return
+
+    def gather_vjp(ans: Any, array: Any, index: Any) -> Any:
+        space = vspace(array)
+        fast = (
+            isinstance(index, np.ndarray)
+            and index.ndim == 1
+            and index.dtype.kind in "iu"
+            and np.dtype(space.dtype).kind == "f"
+            and len(space.shape) >= 1
+            and (index.size == 0 or int(index.min()) >= 0)
+        )
+        if not fast:
+            return lambda g: untake(g, index, space)
+        rows = int(space.shape[0])
+
+        def vjp(g: Any) -> Any:
+            if type(g) is not np.ndarray:
+                # A traced cotangent (grad of grad): keep autograd's own
+                # differentiable scatter.
+                return untake(g, index, space)
+
+            def add(target: np.ndarray) -> np.ndarray:
+                target += _numpy_segment_sum(np.asarray(g), index, rows)
+                return target
+
+            return SparseObject(space, add)
+
+        return vjp
+
+    defvjp(getitem, gather_vjp)
 
 
 def _autograd_segment_sum(
     data: Any, segment_ids: np.ndarray, num_segments: int
 ) -> Any:
     global _AUTOGRAD_SEGMENT_SUM
+    _register_autograd_gather_vjp()
     if _AUTOGRAD_SEGMENT_SUM is None:
         from autograd.extend import defvjp, primitive
 

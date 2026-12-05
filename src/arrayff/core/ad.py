@@ -109,11 +109,11 @@ def _register_autograd() -> None:
 
     @primitive
     def _stop_gradient(x):
-        return anp.asarray(x)
+        return anp.asarray(x)  # type: ignore
 
     defvjp(
         _stop_gradient,
-        lambda ans, x: lambda g: anp.zeros_like(x),
+        lambda ans, x: lambda g: anp.zeros_like(x),  # type: ignore
     )
 
     def jvp(fn: Callable) -> Callable:
@@ -125,7 +125,8 @@ def _register_autograd() -> None:
         return apply
 
     def vjp(fn: Callable) -> Callable:
-        transformed = autograd.make_vjp(fn)
+        # autograd's decorator hides the signature (pyright: NoReturn).
+        transformed: Callable[..., Any] = autograd.make_vjp(fn)
 
         def apply(primals: tuple) -> tuple:
             pullback, value = transformed(primals[0])
