@@ -146,6 +146,7 @@ class EMT(Potential[dict[str, Any]]):
     """
 
     name = "emt"
+    pads_pairs = True
 
     def __init__(
         self,

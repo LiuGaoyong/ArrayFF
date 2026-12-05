@@ -409,6 +409,44 @@ def test_analytic_forces_parameter_gradients_match_autodiff():
         )
 
 
+def test_pruned_triplets_stay_exact_while_the_table_is_reused():
+    """Triplets dropped at build time stay irrelevant within the skin."""
+    import dataclasses as dc
+
+    import arrayff.models.meam.meam as meam
+
+    atoms = bulk("Cu", "fcc", a=3.615, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.3, seed=7)
+    pruned = MEAM(LIBRARY, CU, ("Cu",))
+    full = MEAM(LIBRARY, CU, ("Cu",))
+    full._extend_neighbors = lambda system, nbrs: dc.replace(
+        nbrs,
+        triplets=meam.build_triplets(
+            nbrs.pairs,
+            np.asarray(meam.pair_view(system, nbrs.pairs).r),
+            full.cutoff + full.skin,
+        ),
+    )
+    props = ("energy", "forces", "stress", "energies")
+    pruned.evaluate(atoms, properties=props)
+    kept = len(pruned._table(atoms).triplets)
+    assert kept < len(full._table(atoms).triplets)
+    version = pruned._neighbors.version
+    start = atoms.positions.copy()
+    rng = np.random.default_rng(11)
+    for _ in range(3):
+        step = rng.normal(size=start.shape)
+        step *= 0.49 * pruned.skin / np.linalg.norm(step, axis=1)[:, None]
+        atoms.positions = start + step
+        mine = pruned.evaluate(atoms, properties=props)
+        reference = full.evaluate(atoms, properties=props)
+        for name in props:
+            np.testing.assert_allclose(
+                mine[name], reference[name], rtol=0.0, atol=1e-12
+            )
+    assert pruned._neighbors.version == version
+
+
 def test_meam_writers_round_trip(tmp_path):
     if not Path(LIBRARY).exists():
         pytest.skip("MEAM library is not installed")
@@ -475,3 +513,48 @@ def test_meam_torch_as_parameters_round_trip():
     atoms = _rattled()
     energy = float(module(atoms).detach())
     assert copy.energy(atoms) == pytest.approx(energy, rel=1e-12)
+
+
+def test_prune_without_ellipse_keeps_the_rc_triplets():
+    """``bound=inf`` short-circuit keeps what the general test keeps."""
+    import arrayff.models.meam.meam as meam
+    from arrayff.core.system import System
+
+    atoms = bulk("Cu", "fcc", a=3.615, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.3, seed=3)
+    model = MEAM(LIBRARY, CU, ("Cu",))
+    pairs = model._build_table(atoms, model.cutoff + model.skin)
+    view = meam.pair_view(System.from_atoms(atoms), pairs)
+    triplets = meam.build_triplets(
+        pairs, np.asarray(view.r), model.cutoff + model.skin
+    )
+    vectors = np.asarray(view.vectors)
+    for margin in (0.0, model.skin):
+        fast = meam._prune_triplets(
+            triplets, vectors, model.rc, np.inf, margin
+        )
+        general = meam._prune_triplets(
+            triplets, vectors, model.rc, 1e300, margin
+        )
+        np.testing.assert_array_equal(fast.center, general.center)
+        np.testing.assert_array_equal(fast.edge_first, general.edge_first)
+        np.testing.assert_array_equal(fast.edge_second, general.edge_second)
+
+
+def test_triplets_are_built_lazily_on_the_pair_table():
+    """Pairs-only access skips triplets; ``_table`` adds them once."""
+    atoms = bulk("Cu", "fcc", a=3.615, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.05, seed=5)
+    model = MEAM(LIBRARY, CU, ("Cu",))
+    pairs = model._verlet_pairs(atoms)
+    assert pairs.triplets is None
+    full = model._table(atoms)
+    assert full.pairs is pairs.pairs and full.triplets is not None
+    atoms.positions[0] += 0.01
+    assert model._table(atoms) is full
+    reference = MEAM(LIBRARY, CU, ("Cu",))
+    assert model.energy(atoms) == pytest.approx(
+        reference.energy(atoms), rel=0.0, abs=1e-12
+    )
+    model.clear_cache()
+    assert model._table(atoms) is not full

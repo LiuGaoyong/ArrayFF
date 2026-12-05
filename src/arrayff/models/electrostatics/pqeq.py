@@ -417,36 +417,8 @@ class PQEq(Potential[dict[str, Any]]):
         cutoff are removed.
         """
         n = len(atoms)
-        numbers = np.asarray(atoms.numbers)
-        ghost = Atoms(
-            numbers=np.concatenate([numbers, numbers]),
-            positions=positions,
-            cell=atoms.cell,
-            pbc=atoms.pbc,
-        )
-
-        def build(radius: float) -> NeighborEdgeList:
-            if cutoff is None:
-                source, target = np.nonzero(~np.eye(2 * n, dtype=bool))
-                zeros = np.zeros(len(source), dtype=np.int64)
-                return NeighborEdgeList(
-                    source=source.astype(np.int64),
-                    target=target.astype(np.int64),
-                    shift_x=zeros,
-                    shift_y=zeros.copy(),
-                    shift_z=zeros.copy(),
-                )
-            return NeighborEdgeList.from_ase(ghost, radius)
-
-        # Cache key: geometry (cell/pbc/2n) plus the cutoff and solver name;
-        # the cutoff only depends on the (fixed) element radii, not on the
-        # displacement, so repeated calls with the same shell positions hit
-        # the cache exactly (skin=0.0 default) instead of rebuilding.
-        pairs = self._site_neighbors.get(
-            ghost,
-            np.inf if cutoff is None else cutoff,
-            build,
-            (solver_name,),
+        pairs, ghost = self._cached_site_pairs(
+            atoms, positions, cutoff, solver_name
         )
         source = np.asarray(pairs.source)
         target = np.asarray(pairs.target)
@@ -480,6 +452,48 @@ class PQEq(Potential[dict[str, Any]]):
             )
             vectors = vectors[keep]
         return pairs, vectors, ghost
+
+    def _cached_site_pairs(
+        self,
+        atoms: Atoms,
+        positions: np.ndarray,
+        cutoff: float | None,
+        solver_name: str,
+    ) -> tuple[NeighborEdgeList, Atoms]:
+        """Unfiltered 2N-site table from the Verlet cache, and the sites."""
+        n = len(atoms)
+        numbers = np.asarray(atoms.numbers)
+        ghost = Atoms(
+            numbers=np.concatenate([numbers, numbers]),
+            positions=positions,
+            cell=atoms.cell,
+            pbc=atoms.pbc,
+        )
+
+        def build(radius: float) -> NeighborEdgeList:
+            if cutoff is None:
+                source, target = np.nonzero(~np.eye(2 * n, dtype=bool))
+                zeros = np.zeros(len(source), dtype=np.int64)
+                return NeighborEdgeList(
+                    source=source.astype(np.int64),
+                    target=target.astype(np.int64),
+                    shift_x=zeros,
+                    shift_y=zeros.copy(),
+                    shift_z=zeros.copy(),
+                )
+            return NeighborEdgeList.from_ase(ghost, radius)
+
+        # Cache key: geometry (cell/pbc/2n) plus the cutoff and solver name;
+        # the cutoff only depends on the (fixed) element radii, not on the
+        # displacement, so repeated calls with the same shell positions hit
+        # the cache exactly (skin=0.0 default) instead of rebuilding.
+        pairs = self._site_neighbors.get(
+            ghost,
+            np.inf if cutoff is None else cutoff,
+            build,
+            (solver_name,),
+        )
+        return pairs, ghost
 
     def _site_table(self, atoms: Atoms, displacement: np.ndarray) -> Neighbors:
         """The 2N-site pair table of :meth:`_ghost`, moved to the backend.
@@ -771,6 +785,50 @@ class PQEq(Potential[dict[str, Any]]):
             frame["constraint"] = _cg(matrix, -ones, diag, None)
         return frame
 
+    def _shell_pairs(
+        self, frame: dict[str, Any], positions: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """``(source, target, vectors)`` of the filtered pairs with a shell.
+
+        The same pairs, in the same order, as :meth:`_site_pairs` followed
+        by keeping the rows that touch a shell.  The rows, their indices
+        and their lattice offsets are kept in ``frame`` until the Verlet
+        cache hands out another table, so a trial only forms the vectors
+        and applies the cutoff.
+        """
+        atoms = frame["atoms"]
+        n = frame["n"]
+        cutoff = frame["cutoff"]
+        pairs, _ = self._cached_site_pairs(
+            atoms, positions, cutoff, frame["solver"].name
+        )
+        tag = (id(pairs), self._site_neighbors.version)
+        rows = frame.get("shell_rows")
+        if rows is None or rows[0] != tag:
+            source = np.asarray(pairs.source)
+            target = np.asarray(pairs.target)
+            shift = np.stack(
+                [
+                    np.asarray(pairs.shift_x),
+                    np.asarray(pairs.shift_y),
+                    np.asarray(pairs.shift_z),
+                ],
+                axis=1,
+            )
+            partner = np.concatenate([np.arange(n) + n, np.arange(n)])
+            own = (partner[source] == target) & np.all(shift == 0, axis=1)
+            touch = ((source >= n) | (target >= n)) & ~own
+            offset = shift[touch] @ np.asarray(atoms.cell.array, dtype=float)
+            rows = (tag, source[touch], target[touch], offset)
+            frame["shell_rows"] = rows
+        _, source, target, offset = rows
+        vectors = positions[target] - positions[source] + offset
+        if cutoff is not None and self.site_skin > 0.0:
+            keep = np.einsum("ij,ij->i", vectors, vectors) <= cutoff**2
+            if not keep.all():
+                return source[keep], target[keep], vectors[keep]
+        return source, target, vectors
+
     def _relax_trial(
         self, frame: dict[str, Any], displacement: np.ndarray
     ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
@@ -787,13 +845,8 @@ class PQEq(Potential[dict[str, Any]]):
         solver = frame["solver"]
         cores = frame["cores"]
         shells = cores + displacement
-        pairs, vectors, _ = self._site_pairs(
-            atoms, np.vstack([cores, shells]), frame["cutoff"], solver.name
-        )
-        source = np.asarray(pairs.source)
-        target = np.asarray(pairs.target)
-        touch = (source >= n) | (target >= n)
-        source, target, vectors = source[touch], target[touch], vectors[touch]
+        positions = np.vstack([cores, shells])
+        source, target, vectors = self._shell_pairs(frame, positions)
         distance = np.linalg.norm(vectors, axis=1)
         phi, dphi = solver.pair_terms(
             distance,

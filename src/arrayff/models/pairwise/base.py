@@ -46,6 +46,7 @@ class PairwisePotential(Potential[PairParameters]):
 
     form: PairForm
     default_layout = "edges"
+    pads_pairs = True
 
     def __init__(
         self,

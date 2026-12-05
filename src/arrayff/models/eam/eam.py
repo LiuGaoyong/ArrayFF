@@ -32,6 +32,7 @@ class EAM(Potential[dict[str, Any]]):
     """Tabulated EAM potential read from an ``setfl`` file."""
 
     name = "eam"
+    pads_pairs = True
 
     def __init__(
         self,

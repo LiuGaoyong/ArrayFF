@@ -65,8 +65,9 @@ class TorchModel(nn.Module):
     compile:
         Run each component's ``analytic`` and ``total_energy`` kernels
         through ``torch.compile`` (``dynamic=True``; a dictionary is passed
-        on as options).  The first call of a kernel compiles it, which can
-        take tens of seconds.  When compiling or running a compiled kernel
+        on as options).  The first call of a kernel runs eagerly; the second
+        compiles it, which can take tens of seconds.  When compiling or
+        running a compiled kernel
         fails, that kernel runs eagerly from then on and a
         :class:`TorchCompileWarning` names it.  Stress by autodiff always
         runs eagerly.
@@ -226,8 +227,18 @@ class TorchModel(nn.Module):
             fall_back(exc)
             return eager
 
+        warmed = False
+
         def run(*args: Any) -> Any:
+            nonlocal warmed
             if self._kernels.get((id(component), method)) is eager:
+                return eager(*args)
+            if not warmed:
+                # One eager call first: it resolves the torch functions
+                # used by ``do`` and fills lazily built tables, both of
+                # which import modules or mutate state that Dynamo would
+                # otherwise break the graph on.
+                warmed = True
                 return eager(*args)
             try:
                 return compiled(*args)

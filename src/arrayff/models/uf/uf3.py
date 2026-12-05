@@ -57,6 +57,7 @@ class UF3(Potential[dict[str, Any]]):
     name = "uf3"
     bodies: ClassVar[int] = 3
     default_layout = "edges"
+    pads_pairs = True
     capabilities = Capabilities(
         analytic_forces=True, analytic_stress=True, per_atom_energy=True
     )

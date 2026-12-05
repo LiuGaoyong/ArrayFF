@@ -147,6 +147,8 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         registered too but do not require gradients.
     """
 
+    _override: torch.Tensor
+
     def __init__(
         self,
         ffield: str | pathlib.Path | ReaxFFParameters,

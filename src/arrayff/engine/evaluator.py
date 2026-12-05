@@ -29,8 +29,13 @@ from arrayff.core.jit import FAILED, KernelCache, autojit
 from arrayff.core.stress import strain_basis
 from arrayff.core.system import System, graph_volume
 from arrayff.core.tree import flatten, signature
+from arrayff.neighbors._table import (
+    NeighborEdgeList,
+    NeighborMaskedEdgeList,
+    NeighborPaddedTable,
+)
 
-__all__ = ["Capabilities", "Evaluator", "PROPERTIES"]
+__all__ = ["Capabilities", "Evaluator", "PROPERTIES", "edge_capacity"]
 
 #: Properties an :class:`Evaluator` can compute.
 PROPERTIES = ("energy", "forces", "stress", "energies", "charges")
@@ -63,6 +68,41 @@ class Capabilities:
         return props
 
 
+#: Smallest padded edge-list length / padded-table width of a jit call.
+_MIN_EDGES = 64
+_MIN_WIDTH = 8
+
+
+def edge_capacity(
+    count: int, previous: int = 0, minimum: int = _MIN_EDGES
+) -> int:
+    """Bucketed edge-list length (or padded-table width) for ``count``.
+
+    Lengths are multiples of 1/8 of the power of two below ``count`` (at
+    most 25% padding, at least ``minimum``).  ``previous`` is kept while
+    it still holds ``count`` and wastes at most 25% over the bucket, so a
+    count that jitters around a bucket edge does not recompile.
+    """
+    count = int(count)
+    if count <= minimum:
+        bucket = minimum
+    else:
+        step = max(1, (1 << (count.bit_length() - 1)) // 8)
+        bucket = -(-count // step) * step
+    if count <= previous <= bucket + bucket // 4:
+        return previous
+    return bucket
+
+
+def _pads_edges(model: Any) -> bool:
+    """Whether the model's kernels ignore masked pairs (``pads_pairs``).
+
+    Models with many-body tables indexed into the pair list (MEAM, ReaxFF)
+    and charge models leave it ``False``.
+    """
+    return bool(getattr(model, "pads_pairs", False))
+
+
 class Evaluator:
     """Evaluate a model with analytic or automatic derivatives.
 
@@ -91,6 +131,10 @@ class Evaluator:
         self.jit = bool(jit)
         self._to_backend = to_backend or (lambda v: v)
         self._cache = KernelCache()
+        self._pad_edges: bool | None = None
+        #: ``(table, padded table)`` of the last compiled call.
+        self._padded: tuple[Any, Any] | None = None
+        self._edge_capacity = 0
 
     @property
     def compiles(self) -> bool:
@@ -99,6 +143,74 @@ class Evaluator:
 
     def clear(self) -> None:
         self._cache.clear()
+        self._padded = None
+        self._edge_capacity = 0
+
+    # -- static shapes for compiled calls -----------------------------------
+    def _jit_nbrs(self, nbrs: Any) -> Any:
+        """``nbrs`` with its edge list padded to a bucketed length.
+
+        Only pair-type models (see :func:`_pads_edges`) with no many-body
+        tables are padded; anything else is returned unchanged.  The
+        caller's ``nbrs`` is never modified.
+        """
+        if self._pad_edges is None:
+            self._pad_edges = _pads_edges(self.model)
+        if not self._pad_edges or not dc.is_dataclass(nbrs):
+            return nbrs
+        pairs = getattr(nbrs, "pairs", None)
+        if type(pairs) not in (NeighborEdgeList, NeighborPaddedTable):
+            return nbrs
+        if any(
+            getattr(nbrs, name, None) is not None
+            for name in ("triplets", "quadruplets", "reciprocal", "extras")
+        ):
+            return nbrs
+        # numpy tables may have their shifts fixed in place after a wrap
+        # (NeighborCache), so only device tables are memoised by identity.
+        reuse = not isinstance(pairs._first_array(), np.ndarray)
+        if reuse and self._padded is not None and self._padded[0] is pairs:
+            return dc.replace(nbrs, pairs=self._padded[1])  # type: ignore
+        padded = self._pad_table(pairs)
+        self._padded = (pairs, padded) if reuse else None
+        return dc.replace(nbrs, pairs=padded)  # type: ignore
+
+    def _pad_table(self, pairs: Any) -> Any:
+        if isinstance(pairs, NeighborPaddedTable):
+            return self._pad_width(pairs)
+        count = len(pairs)
+        capacity = edge_capacity(count, self._edge_capacity)
+        self._edge_capacity = capacity
+        extra = capacity - count
+        host = pairs.to_backend("numpy")
+        fields: dict[str, np.ndarray] = {}
+        for name in ("source", "target", "shift_x", "shift_y", "shift_z"):
+            array = np.asarray(getattr(host, name))
+            fields[name] = np.concatenate(
+                [array, np.zeros(extra, dtype=array.dtype)]
+            )
+        mask = np.concatenate([np.ones(count, bool), np.zeros(extra, bool)])
+        table = NeighborMaskedEdgeList(mask=mask, **fields)
+        return table.to_backend(self.backend, device=device_of(pairs.source))
+
+    def _pad_width(self, pairs: NeighborPaddedTable) -> NeighborPaddedTable:
+        """Widen a padded table to a bucketed width (masked columns)."""
+        if getattr(self.model, "max_neighbors", None) is not None:
+            return pairs  # the user fixed the width already
+        width = pairs.max_neighbors
+        capacity = edge_capacity(width, self._edge_capacity, _MIN_WIDTH)
+        self._edge_capacity = capacity
+        extra = capacity - width
+        if extra == 0:
+            return pairs
+        host = pairs.to_backend("numpy")
+        pad = ((0, 0), (0, extra))
+        table = NeighborPaddedTable(
+            index=np.pad(np.asarray(host.index), pad),
+            shift=np.pad(np.asarray(host.shift), pad + ((0, 0),)),
+            mask=np.pad(np.asarray(host.mask, dtype=bool), pad),
+        )
+        return table.to_backend(self.backend, device=device_of(pairs.index))
 
     # -- planning -------------------------------------------------------------
     def split(
@@ -196,7 +308,7 @@ class Evaluator:
     def _jit_analytic(
         self, system: System, nbrs: Any, params: Any, want: tuple[str, ...]
     ) -> dict[str, Any] | None:
-        leaves, treedef = flatten((system, nbrs, params))
+        leaves, treedef = flatten((system, self._jit_nbrs(nbrs), params))
         leaves = [self._jit_arg(leaf) for leaf in leaves]
         key = ("analytic", want, treedef.key, signature(leaves))
         compiled = self._cache.get(key)
@@ -285,7 +397,7 @@ class Evaluator:
     def _jit_energy_forces(
         self, system: System, nbrs: Any, params: Any, want: tuple[str, ...]
     ) -> dict[str, Any] | None:
-        leaves, treedef = flatten((system, nbrs, params))
+        leaves, treedef = flatten((system, self._jit_nbrs(nbrs), params))
         if leaves[0] is not system.positions:  # pragma: no cover - invariant
             return None
         leaves = [self._jit_arg(leaf) for leaf in leaves]
@@ -342,7 +454,7 @@ class Evaluator:
         zero strain its gradient is ``V sigma``.  ``None`` falls back to
         the separate force and stress passes.
         """
-        leaves, treedef = flatten((system, nbrs, params))
+        leaves, treedef = flatten((system, self._jit_nbrs(nbrs), params))
         if leaves[0] is not system.positions:  # pragma: no cover - invariant
             return None
         leaves = [self._jit_arg(leaf) for leaf in leaves]

@@ -298,18 +298,14 @@ def _angle_backward(
         g_tot_i,
         g_tot_k,
     ) = grads
-    adjoint.add(
-        "bo", adjoint.to_bonds(g_boa_ij, a) + adjoint.to_bonds(g_boa_jk, b)
-    )
+    adjoint.scatter("bo", g_boa_ij, a)
+    adjoint.scatter("bo", g_boa_jk, b)
 
     # theta = arccos(cos) of the two bond vectors.
     cos, d_first, d_second = cos_gradient(state.vectors[a], state.vectors[b])
     g_cos = -g_theta / do("sqrt", 1.0 - cos * cos)
-    adjoint.add(
-        "bond_vec",
-        adjoint.to_bonds(g_cos[:, None] * d_first, a)
-        + adjoint.to_bonds(g_cos[:, None] * d_second, b),
-    )
+    adjoint.scatter("bond_vec", g_cos[:, None] * d_first, a)
+    adjoint.scatter("bond_vec", g_cos[:, None] * d_second, b)
 
     # SBO2 of the centre: SBO = sum BO_pi + (1 - prod) (-Delta_boc - p8 adj).
     low, mid, p_val9 = sbo2_slope
@@ -341,10 +337,7 @@ def _angle_backward(
             -g_sbo * (1.0 - prod_sbo) * p_val8,
         ),
     )
-    adjoint.add(
-        "total",
-        adjoint.to_atoms(g_dboc + g_delta + g_dval, j)
-        - g_sbo * (1.0 - prod_sbo)
-        + adjoint.to_atoms(g_tot_i, angles.first)
-        + adjoint.to_atoms(g_tot_k, angles.second),
-    )
+    adjoint.add("total", -g_sbo * (1.0 - prod_sbo))
+    adjoint.scatter("total", g_dboc + g_delta + g_dval, j)
+    adjoint.scatter("total", g_tot_i, angles.first)
+    adjoint.scatter("total", g_tot_k, angles.second)

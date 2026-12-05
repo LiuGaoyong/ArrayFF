@@ -221,7 +221,13 @@ class LocalEnergy:
         runs unless the potential's own cache rebuilds.
         """
         potential = self.potential
-        table = potential._table(atoms)
+        # Only the pairs are read here: skip whole-system many-body tables
+        # when the potential can build them lazily (MEAM).
+        pairs_only = getattr(potential, "_verlet_pairs", None)
+        table = (
+            pairs_only(atoms) if pairs_only is not None
+            else potential._table(atoms)
+        )
         source, target, order, start, pairs = self._flat_edges(
             table, len(atoms)
         )
@@ -238,6 +244,12 @@ class LocalEnergy:
             return self._full(atoms)
         remap = np.full(len(atoms), -1, dtype=np.int64)
         remap[nodes] = np.arange(len(nodes))
+        cluster = atoms[nodes]
+        if isinstance(pairs, NeighborPaddedTable) and (
+            potential.layout == "padded"
+        ):
+            sub = self._padded_rows(pairs, affected, nodes, remap, start)
+            return self._cluster_energies(cluster, sub, affected, remap)
         # Shifts are read now: they may be rewritten in place after a wrap.
         original = order[rows]
         if isinstance(pairs, NeighborPaddedTable):
@@ -261,13 +273,60 @@ class LocalEnergy:
             shift_y=shift[:, 1].copy(),
             shift_z=shift[:, 2].copy(),
         )
-        cluster = atoms[nodes]
         if potential.layout == "padded":
             sub = sub.to_padded(len(nodes), max_neighbors=None)
-        sub = sub.to_backend(potential.backend, device=potential.device)
-        nbrs = potential._extend_neighbors(
-            System.from_atoms(cluster), Neighbors(pairs=sub)
+        return self._cluster_energies(cluster, sub, affected, remap)
+
+    @staticmethod
+    def _padded_rows(
+        pairs: NeighborPaddedTable,
+        affected: np.ndarray,
+        nodes: np.ndarray,
+        remap: np.ndarray,
+        start: np.ndarray,
+    ) -> NeighborPaddedTable:
+        """Cluster padded table copied straight from the affected rows.
+
+        Equal, entry for entry, to ``to_padded`` of the cluster edge list:
+        a padded row keeps its real entries left-packed in edge order, and
+        only affected atoms own edges, so every other row stays empty.
+        """
+        counts = start[affected + 1] - start[affected]
+        width = int(counts.max(initial=0))
+        size = len(nodes)
+        index = np.zeros((size, width), dtype=np.int64)
+        shift = np.zeros((size, width, 3), dtype=np.int64)
+        mask = np.zeros((size, width), dtype=bool)
+        if width == 0:
+            return NeighborPaddedTable(index=index, shift=shift, mask=mask)
+        keep = np.asarray(pairs.mask, dtype=bool)[affected, :width]
+        local = remap[affected]
+        index[local] = np.where(
+            keep, remap[np.asarray(pairs.index)[affected, :width]], 0
         )
+        # Shifts are read now: they may be rewritten in place after a wrap.
+        shift[local] = np.where(
+            keep[..., None], np.asarray(pairs.shift)[affected, :width], 0
+        )
+        mask[local] = keep
+        return NeighborPaddedTable(index=index, shift=shift, mask=mask)
+
+    def _cluster_energies(
+        self,
+        cluster: Atoms,
+        sub: NeighborEdgeList | NeighborPaddedTable,
+        affected: np.ndarray,
+        remap: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Energies of ``affected`` from the cluster table ``sub``."""
+        potential = self.potential
+        sub = sub.to_backend(potential.backend, device=potential.device)
+        # The cluster table is evaluated once, so many-body tables may drop
+        # the Verlet margin when the potential supports it (MEAM).
+        extend = getattr(potential, "_extend_once", None)
+        if extend is None:
+            extend = potential._extend_neighbors
+        nbrs = extend(System.from_atoms(cluster), Neighbors(pairs=sub))
         system = System.from_atoms(
             cluster,
             potential.backend,

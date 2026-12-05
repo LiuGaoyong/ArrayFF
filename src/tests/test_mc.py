@@ -387,3 +387,76 @@ def _assert_local_matches(potential, atoms, move) -> None:
         assert delta == pytest.approx(after - before, abs=1e-10)
         local.commit()
         atoms = trial_atoms
+
+
+def test_local_cluster_paths_match_full_delta():
+    """Cluster updates on a large cell (padded rows, MEAM margin-free)."""
+    from ase.build import bulk
+
+    from arrayff.mc import DisplacementMove, LocalEnergy
+    from arrayff.models import EMT
+    from arrayff.models.eam.eam import EAM
+
+    eam = (DATA / "eam" / "CuNi.eam.alloy").as_posix()
+    # Large enough that the cluster stays below ``max_fraction``.
+    atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((8, 8, 8))
+    atoms.rattle(0.05, seed=3)
+    cases = [EMT(), EAM(eam)]
+    library = (DATA / "meam" / "library.meam").as_posix()
+    if Path(library).exists():
+        from arrayff.models.meam import MEAM
+
+        meam = (DATA / "meam" / "Cu.meam").as_posix()
+        cases.append(MEAM(library, meam, ("Cu",)))
+    for potential in cases:
+        used = []
+        cluster = LocalEnergy._cluster_energies
+
+        def spy(self, *args, _cluster=cluster, _used=used):
+            _used.append(len(args[0]))
+            return _cluster(self, *args)
+
+        LocalEnergy._cluster_energies = spy  # type: ignore[method-assign]
+        try:
+            _assert_local_matches(potential, atoms, DisplacementMove(0.15))
+        finally:
+            LocalEnergy._cluster_energies = cluster  # type: ignore
+        assert used and max(used) < len(atoms)
+
+
+def test_padded_rows_match_to_padded():
+    """The direct padded cluster table equals ``to_padded`` of its edges."""
+    from ase.build import bulk
+
+    from arrayff.mc import LocalEnergy
+    from arrayff.models import EMT
+    from arrayff.neighbors._table import NeighborEdgeList
+
+    atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((4, 4, 4))
+    atoms.rattle(0.05, seed=2)
+    potential = EMT()
+    local = LocalEnergy(potential)
+    table = potential._table(atoms)
+    source, target, order, start, pairs = local._flat_edges(
+        table, len(atoms)
+    )
+    affected = np.unique(np.append(target[start[5] : start[6]], 5))
+    rows = np.concatenate(
+        [np.arange(start[a], start[a + 1]) for a in affected]
+    )
+    nodes = np.union1d(affected, target[rows])
+    remap = np.full(len(atoms), -1, dtype=np.int64)
+    remap[nodes] = np.arange(len(nodes))
+    flat = np.flatnonzero(np.asarray(pairs.mask, dtype=bool))
+    shift = np.asarray(pairs.shift).reshape(-1, 3)[flat[order[rows]]]
+    expected = NeighborEdgeList(
+        source=remap[source[rows]],
+        target=remap[target[rows]],
+        shift_x=shift[:, 0].copy(),
+        shift_y=shift[:, 1].copy(),
+        shift_z=shift[:, 2].copy(),
+    ).to_padded(len(nodes))
+    got = LocalEnergy._padded_rows(pairs, affected, nodes, remap, start)
+    np.testing.assert_array_equal(got.index, expected.index)
+    np.testing.assert_array_equal(got.shift, expected.shift)
+    np.testing.assert_array_equal(got.mask, expected.mask)

@@ -64,6 +64,19 @@ hands them to the `Evaluator`; it differentiates `total_energy` for whatever
   listed in `_LAMMPS` in `src/tests/conftest.py` so they are marked `slow`.
 - Do not commit, push or rewrite git history unless the user explicitly
   asks for it.
+- `NeighborCache` (`src/arrayff/neighbors/cache.py`) has two guarantees
+  that other caches rely on; keep both when changing it:
+  - a table is reused only while every atom has moved at most `skin / 2`
+    from the positions it was built (or last wrap-fixed) at. MEAM prunes
+    triplets with the skin as margin (`_prune_triplets` in
+    `models/meam/meam.py`), so a reused table must never outlive that;
+  - `version` is incremented on every rebuild, every in-place wrap fix
+    and every memo miss. PQEq (`_shell_pairs` in
+    `models/electrostatics/pqeq.py`) and `CompositePotential` key their
+    derived tables on it.
+  `CompositePotential` shares one table across components, so it reuses
+  it within the smallest component skin.
+- Reply to the user in Chinese (简体中文) by default.
 - README.md describes only what is implemented and tested. Known limits go
   to its "Limitations" section; do not document plans.
 

@@ -180,12 +180,15 @@ class CompositePotential(PotentialBase):
         return self._charge_component.charges(atoms)
 
     def _shared_table(self, atoms: Atoms, components: list) -> Neighbors:
-        """One numpy pair list at the largest cutoff plus the largest skin.
+        """One numpy pair list at the largest cutoff plus the smallest skin.
 
-        A rebuild also drops the per-component views derived from it.
+        The table is reused while atoms move less than half the smallest
+        skin: every component view (and the many-body tables a component
+        builds from it with its own skin as margin) stays valid only that
+        long.  A rebuild also drops the per-component views derived from it.
         """
         cutoff = max(float(component.cutoff) for component in components)
-        skin = max(float(component.skin) for component in components)
+        skin = min(float(component.skin) for component in components)
         builder = components[0].builder
         if self._shared is None or self._shared.skin != skin:
             self._shared = NeighborCache(skin)

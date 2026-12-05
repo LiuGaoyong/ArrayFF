@@ -15,6 +15,7 @@ from arrayff.models.pairwise.lj import (
     LennardJones,
 )
 from arrayff.models.pairwise.lj93 import LennardJones93
+from arrayff.models.pairwise.forms import PairForm
 from arrayff.models.pairwise.morse import Morse
 from arrayff.models.pairwise.params import PairParameters
 
@@ -36,6 +37,9 @@ class PairwiseTorch(TorchPotential):
 
     potential_cls: type
     potential_kwargs: dict[str, Any] = {}
+    # Set by ``potential_cls.__init__``; declared here because pyright
+    # otherwise resolves it through ``nn.Module.__getattr__``.
+    form: PairForm
 
     def __init__(
         self,
@@ -157,6 +161,8 @@ class LJTorch(LennardJones, TorchPotential):
     Parameters are stored in log space so an optimizer can never drive them
     negative; the initial values reproduce the OpenKIM universal model.
     """
+
+    cutoff_table: torch.Tensor
 
     def __init__(
         self,

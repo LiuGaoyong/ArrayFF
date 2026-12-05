@@ -157,3 +157,35 @@ def test_calculator_drives_composite():
     assert np.isfinite(energy)
     assert atoms.calc.results["charges"].shape == (3,)
     assert atoms.get_forces().shape == (3, 3)
+
+
+def test_shared_table_with_mixed_skins_stays_exact():
+    """The shared table follows the smallest skin of the components.
+
+    With the largest skin, MEAM (skin 0.2) kept pruned triplets after moves
+    far beyond its own skin and its energy went wrong by ~100 eV.
+    """
+    from ase.build import bulk
+
+    from arrayff.models.meam import MEAM
+    from arrayff.models.pairwise.lj import LennardJones
+
+    data = "src/tests/data/meam/"
+    lib, cu = data + "library.meam", data + "Cu.meam"
+    props = ("energy", "forces", "stress")
+    atoms = bulk("Cu", "fcc", a=3.4, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.35, seed=1)
+    both = MEAM(lib, cu, ("Cu",), skin=0.2) + LennardJones(
+        epsilon=0.0, sigma=2.3, cutoff=3.0, skin=2.0
+    )
+    both.evaluate(atoms, properties=props)
+    start = atoms.positions.copy()
+    rng = np.random.default_rng(5)
+    for _ in range(3):
+        step = rng.normal(size=start.shape)
+        step *= 0.99 / np.linalg.norm(step, axis=1)[:, None]
+        atoms.positions = start + step
+        got = both.evaluate(atoms, properties=props)
+        ref = MEAM(lib, cu, ("Cu",), skin=0.0).evaluate(atoms, properties=props)
+        for name in props:
+            np.testing.assert_allclose(got[name], ref[name], atol=1e-10)

@@ -48,10 +48,7 @@ def lone_pair(
             0.0,
         )
         adjoint.add("bo", d_vov3)
-        adjoint.add(
-            "total",
-            adjoint.to_atoms(-d_vov3 * (1.0 + 0.16 * di**3), source),
-        )
+        adjoint.scatter("total", -d_vov3 * (1.0 + 0.16 * di**3), source)
     return energy + correction
 
 
@@ -118,9 +115,13 @@ def coordination(
         )
         adjoint.add("bo_pi", g_s2_bond * neighbour)
         adjoint.add("bo_pi2", g_s2_bond * neighbour)
-        adjoint.add("total", g_corr + adjoint.to_atoms(g_s2_bond * pis, target))
-        g_lpt = g_lpt + adjoint.to_atoms(
-            -g_s2_bond * dfvl[source] * pis, target
+        adjoint.add("total", g_corr)
+        adjoint.scatter("total", g_s2_bond * pis, target)
+        heavy = atom["heavy"][species]
+        adjoint.add("delta_lp", do("where", heavy, 0.0, g_lpt))
+        adjoint.scatter(
+            "delta_lp",
+            do("where", heavy[target], 0.0, -g_s2_bond * dfvl[source] * pis),
+            target,
         )
-        adjoint.add("delta_lp", do("where", atom["heavy"][species], 0.0, g_lpt))
     return do("sum", over + under)

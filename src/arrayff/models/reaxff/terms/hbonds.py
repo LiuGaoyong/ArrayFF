@@ -58,14 +58,14 @@ def hydrogen_bonds(
             return do("where", active, value, 0.0)
 
         g_bo = masked(p_hb1 * p_hb2 * exp_bo * exp_r * sin4)
-        adjoint.add("bo", adjoint.to_bonds(g_bo, bond))
+        adjoint.scatter("bo", g_bo, bond)
         g_r = masked(energy * (-p_hb3) * (1.0 / r0 - r0 / (r_jk * r_jk)))
-        adjoint.add("edge_r", adjoint.to_edges(g_r, edge))
+        adjoint.scatter("edge_r", g_r, edge)
         _, d_first, d_second = cos_gradient(d_ji, d_jk, limit=1.0)
         g_cos = masked(
             p_hb1 * (1.0 - exp_bo) * exp_r * (-0.5) * (1.0 - cos)
         )
         g_cos = g_cos[:, None]
-        adjoint.add("bond_vec", adjoint.to_bonds(g_cos * d_first, bond))
-        adjoint.add("edge_vec", adjoint.to_edges(g_cos * d_second, edge))
+        adjoint.scatter("bond_vec", g_cos * d_first, bond)
+        adjoint.scatter("edge_vec", g_cos * d_second, edge)
     return do("sum", do("where", active, energy, 0.0))

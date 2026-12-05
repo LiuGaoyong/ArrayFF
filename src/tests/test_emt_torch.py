@@ -252,6 +252,7 @@ def test_compile_runtime_failure_falls_back(monkeypatch):
     monkeypatch.setattr(torch, "compile", failing)
     model = TorchModel("emt", compile={"mode": "default"})
     assert model.compile_options == {"dynamic": True, "mode": "default"}
+    model(_alloy())  # the first call of each kernel runs eagerly
     with pytest.warns(TorchCompileWarning, match="backend crashed"):
         out = model(_alloy())
     eager = TorchModel("emt")(_alloy())

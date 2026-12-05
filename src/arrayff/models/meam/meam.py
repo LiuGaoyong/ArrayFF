@@ -26,6 +26,7 @@ import math
 from typing import Any
 
 import numpy as np
+from ase import Atoms
 
 from arrayff.core.dispatch import do, segment_sum
 from arrayff.core.system import System, graph_sum, graph_volume
@@ -35,7 +36,7 @@ from arrayff.io.meam_library import (
     read_meam_file,
 )
 from arrayff.models.base import Capabilities, Potential
-from arrayff.neighbors._manybody import build_triplets
+from arrayff.neighbors._manybody import TripletList, build_triplets
 from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import pair_view
 
@@ -95,6 +96,67 @@ def _shell_sums(lattice: str) -> tuple[float, float, float]:
 
 def _ebound(cmax: float) -> float:
     return cmax * cmax / (4.0 * (cmax - 1.0))
+
+
+def _prune_triplets(
+    triplets: TripletList,
+    vectors: np.ndarray,
+    rc: float,
+    bound: float,
+    margin: float,
+) -> TripletList:
+    """Drop the triplets whose ``s_ijk`` cannot matter (numpy, build time).
+
+    A triplet carries the bond ``i -> first`` screened by ``second`` and
+    the bond ``i -> second`` screened by ``first``.  One direction is dead
+    while its bond is at least ``rc`` long (``fc = dfc = 0`` multiply every
+    use of that ``S_ij``) or a screening distance squared exceeds
+    ``bound * r_ij^2`` (``s_ijk = 1``, all slopes 0, see
+    :func:`_switch_terms`).  A triplet goes when both directions are dead
+    for every distance within ``margin`` (the Verlet skin) of today's, so
+    the pruned table stays exact while the neighbour cache reuses it.
+    """
+    if len(triplets) == 0:
+        return triplets
+    first = np.asarray(triplets.edge_first)
+    second = np.asarray(triplets.edge_second)
+    # Relative slack for rounding (also in float32 kernels); errs on keep.
+    slack = 1e-4
+    length = np.sqrt(np.einsum("ij,ij->i", vectors, vectors))
+    # Per edge: can it be a bond inside rc, and the distance beyond which
+    # a third atom is outside its ellipse (``far`` is ``d > reach``).
+    near = length - margin < rc * (1.0 + slack)
+    if math.isinf(bound):
+        # No ellipse test: only ``rc`` decides, so skip the gap distances.
+        index = np.flatnonzero(near[first] | near[second])
+        if len(index) == len(first):
+            return triplets
+        return _take_triplets(triplets, index)
+    reach = margin + math.sqrt(bound * (1.0 + slack)) * (length + margin)
+    reach2 = reach * reach
+    one = near[first] & (length[second] <= reach[first])
+    two = near[second] & (length[first] <= reach[second])
+    index = np.flatnonzero(one | two)
+    a, b = first[index], second[index]
+    gap = vectors[b] - vectors[a]
+    across = np.einsum("ij,ij->i", gap, gap)
+    alive = (one[index] & (across <= reach2[a])) | (
+        two[index] & (across <= reach2[b])
+    )
+    index = index[alive]
+    if len(index) == len(first):
+        return triplets
+    return _take_triplets(triplets, index)
+
+
+def _take_triplets(triplets: TripletList, index: np.ndarray) -> TripletList:
+    """The triplets at positions ``index`` (numpy)."""
+    values = {}
+    for field in dc.fields(triplets):
+        value = getattr(triplets, field.name)
+        if value is not None:
+            values[field.name] = np.take(np.asarray(value), index)
+    return TripletList(**values)
 
 
 # -- kernels (backend agnostic, ``do`` only) ---------------------------------
@@ -573,6 +635,12 @@ class MEAM(Potential[dict[str, Any]]):
         # Screening atoms sit within sqrt(ebound) * r_ij <= that of the
         # centre, so the table must reach that far.
         reach = self.rc * math.sqrt(max(1.0, _ebound(largest)))
+        #: Prune triplets on the ellipse too (``False``: on ``rc`` alone,
+        #: for trainable Cmin / Cmax), see :func:`_prune_triplets`.
+        self._prune_ellipse = True
+        #: Pair table the cached triplet tables were built for, see _table.
+        self._triplets_for: Neighbors | None = None
+        self._extended: Neighbors | None = None
         self._choices = tuple(
             sorted({int(self.library[n].ibar) for n in self.element_names})
         )
@@ -650,11 +718,78 @@ class MEAM(Potential[dict[str, Any]]):
         return params
 
     # -- neighbour tables ---------------------------------------------------
+    def _verlet_pairs(self, atoms: Atoms) -> Neighbors:
+        """The cached Verlet pair table, without triplets.
+
+        Monte Carlo cluster updates only read the pairs, so a rebuild there
+        does not pay for the triplets of the whole system.  In memo mode
+        (training) the full tables are memoised per structure instead.
+        """
+        if self._neighbors.memoizing:
+            return super()._table(atoms)
+        return self._neighbors.get(
+            atoms,
+            self._cutoff_for(atoms),
+            lambda radius: Neighbors(pairs=self._build_table(atoms, radius)),
+            self._table_options(),
+        )
+
+    def _table(self, atoms: Atoms) -> Neighbors:
+        """Pairs from :meth:`_verlet_pairs` plus triplets built on demand.
+
+        The triplets are tied to the pair table object: they are rebuilt
+        with it and kept while the cache reuses it (an in-place wrap fix
+        only rewrites image shifts, which triplets do not store).
+        """
+        if self._neighbors.memoizing:
+            return super()._table(atoms)
+        nbrs = self._verlet_pairs(atoms)
+        if self._triplets_for is not nbrs or self._extended is None:
+            # Prune at the cache's reference positions (those of the build,
+            # or of the last wrap fix, which match the current shifts):
+            # every later geometry stays within ``skin / 2`` of them.
+            reference = atoms.copy()
+            anchor = self._neighbors._positions
+            if anchor is not None:
+                reference.positions = anchor
+            self._extended = self._extend_neighbors(
+                System.from_atoms(reference), nbrs
+            )
+            self._triplets_for = nbrs
+        return self._extended
+
+    def clear_cache(self) -> None:
+        super().clear_cache()
+        self._triplets_for = None
+        self._extended = None
+
     def _extend_neighbors(self, system: System, nbrs: Neighbors) -> Neighbors:
+        return self._with_triplets(system, nbrs, self.skin)
+
+    def _extend_once(self, system: System, nbrs: Neighbors) -> Neighbors:
+        """:meth:`_extend_neighbors` for a table evaluated exactly once.
+
+        Prunes without the Verlet margin: valid only for today's positions.
+        """
+        return self._with_triplets(system, nbrs, 0.0)
+
+    def _with_triplets(
+        self, system: System, nbrs: Neighbors, margin: float
+    ) -> Neighbors:
         pairs = nbrs.pairs.to_backend("numpy")
         view = pair_view(system, pairs)
         triplets = build_triplets(
             pairs, np.asarray(view.r), self.cutoff + self.skin
+        )
+        # Read the file now: callers may swap ``self.file`` after __init__.
+        bound = math.inf
+        if self._prune_ellipse:
+            bound = max(
+                _ebound(float(value))
+                for value in (_CMAX, *self.file.cmax.values())
+            )
+        triplets = _prune_triplets(
+            triplets, np.asarray(view.vectors), self.rc, bound, margin
         )
         return dc.replace(
             nbrs, triplets=triplets.to_backend(self.backend, self.device)

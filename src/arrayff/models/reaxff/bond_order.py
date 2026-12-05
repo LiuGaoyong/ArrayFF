@@ -87,14 +87,59 @@ class Adjoint:
         "edge_r",
     )
 
+    #: Rows of each channel: ``"bonds"``, ``"atoms"`` or ``"edges"``.
+    SIZES = {
+        "bo": "bonds",
+        "bo_s": "bonds",
+        "bo_pi": "bonds",
+        "bo_pi2": "bonds",
+        "total": "atoms",
+        "delta_lp": "atoms",
+        "nlp": "atoms",
+        "bond_vec": "bonds",
+        "edge_vec": "edges",
+        "edge_r": "edges",
+    }
+
     def __init__(self, n_atoms: int, n_bonds: int, n_edges: int) -> None:
         self.n_atoms = n_atoms
         self.n_bonds = n_bonds
         self.n_edges = n_edges
         self.parts: dict[str, list[Any]] = {name: [] for name in self.CHANNELS}
+        #: ``(values, index)`` summed onto the channel rows by :meth:`sum`.
+        self.pending: dict[str, list[tuple[Any, Any]]] = {
+            name: [] for name in self.CHANNELS
+        }
 
     def add(self, channel: str, value: Any) -> None:
         self.parts[channel].append(value)
+
+    def scatter(self, channel: str, values: Any, index: Any) -> None:
+        """Add ``values`` summed onto the rows ``index`` of ``channel``.
+
+        Every scatter of a channel is concatenated into one segment sum
+        when the channel is read, instead of one sum per term.
+        """
+        self.pending[channel].append((values, index))
+
+    def rows(self, channel: str) -> int:
+        size = self.SIZES[channel]
+        if size == "atoms":
+            return self.n_atoms
+        if size == "bonds":
+            return self.n_bonds
+        return self.n_edges
+
+    def scattered(self, channel: str) -> tuple[Any, Any] | None:
+        """Concatenated ``(values, index)`` of the pending scatters."""
+        pending = self.pending[channel]
+        if not pending:
+            return None
+        if len(pending) == 1:
+            return pending[0]
+        values = do("concatenate", [v for v, _ in pending], axis=0)
+        index = do("concatenate", [i for _, i in pending], axis=0)
+        return values, index
 
     def to_bonds(self, values: Any, index: Any) -> Any:
         """Sum ``values`` of angles / torsions onto the bonds ``index``."""
@@ -108,7 +153,11 @@ class Adjoint:
 
     def sum(self, channel: str, like: Any) -> Any:
         """Sum of ``channel`` (zeros shaped like ``like`` when empty)."""
-        values = self.parts[channel]
+        values = list(self.parts[channel])
+        scattered = self.scattered(channel)
+        if scattered is not None:
+            data, index = scattered
+            values.append(segment_sum(data, index, self.rows(channel)))
         if not values:
             return do("zeros_like", like)
         total = values[0]
@@ -334,8 +383,10 @@ def bond_order_backward(
     g_dbj = g_x5 * p_boc3
 
     # deltap and deltap_boc are both sum(BO') minus a constant.
-    g_total_p = segment_sum(g_dpi + g_dbi, source, n) + segment_sum(
-        g_dpj + g_dbj, target, n
+    g_total_p = segment_sum(
+        do("concatenate", [g_dpi + g_dbi, g_dpj + g_dbj], axis=0),
+        do("concatenate", [source, target], axis=0),
+        n,
     )
     g_bo_p = g_bo_p + g_total_p[source]
 

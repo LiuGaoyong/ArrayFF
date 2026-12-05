@@ -558,8 +558,11 @@ class ReaxFF(Potential[dict[str, Any]]):
                 total = sum(terms.values())
                 out["energy"] = do("reshape", KCAL * total, (1,))
             if "forces" in want:
-                out["forces"] = view.to_atoms(gradient) - segment_sum(
-                    gradient, view.neighbour, view.n_atoms
+                # One sum: +g on the centre, -g on the neighbour.
+                out["forces"] = segment_sum(
+                    do("concatenate", [gradient, -gradient], axis=0),
+                    do("concatenate", [view.centre, view.neighbour], axis=0),
+                    view.n_atoms,
                 )
             if "stress" in want:
                 virial = do(

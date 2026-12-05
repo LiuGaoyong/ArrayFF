@@ -69,9 +69,6 @@ def bond_energy(
             return do("where", stabilised, value, 0.0)
 
         adjoint.add("bo", masked(d_bo))
-        adjoint.add(
-            "total",
-            adjoint.to_atoms(masked(d_tot_s + d_delta), source)
-            + adjoint.to_atoms(masked(d_tot_t + d_delta), target),
-        )
+        adjoint.scatter("total", masked(d_tot_s + d_delta), source)
+        adjoint.scatter("total", masked(d_tot_t + d_delta), target)
     return 0.5 * do("sum", energy)

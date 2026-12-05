@@ -585,6 +585,28 @@ def test_relax_trial_matches_full_rebuild():
             np.testing.assert_allclose(hessian, ref_hessian, rtol=1e-12)
 
 
+def test_relax_trial_rows_follow_table_rebuild():
+    """The shell rows cached in the frame are dropped when the Verlet table
+    is rebuilt (a shell moved more than ``site_skin / 2``)."""
+    atoms = _rattled_cell()
+    model = PQEq(**_OH)
+    frame = model._relax_frame(atoms)
+    rng = np.random.default_rng(7)
+    small = 0.02 * rng.normal(size=(len(atoms), 3))
+    large = small + np.array([0.4, 0.0, 0.0])
+    for u in (small, large, small):
+        version = model._site_neighbors.version
+        energy, charges, gradient, _ = model._relax_trial(frame, u)
+        moved = model._site_neighbors.version != version
+        ref_energy, ref_charges = model._relaxed_energy(atoms, u)
+        ref_gradient, _ = model._shell_step(atoms, u, ref_charges)
+        assert energy == pytest.approx(ref_energy, abs=1e-11)
+        np.testing.assert_allclose(charges, ref_charges, atol=1e-11)
+        np.testing.assert_allclose(gradient, ref_gradient, atol=1e-10)
+        if u is large:
+            assert moved
+
+
 def test_kernel_derivatives_small_distance_series():
     """Near ``r = 0`` the derivatives follow the series of erf(x)/x."""
     from arrayff.models.electrostatics.pqeq import _kernel_derivatives_array

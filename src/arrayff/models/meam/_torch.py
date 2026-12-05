@@ -84,6 +84,9 @@ class MEAMTorch(MEAM, TorchPotential):
             self, library, meam, elements, backend="torch", dtype=dtype
         )
         self.trainable_groups = tuple(trainable)
+        if {"cmin", "cmax"} & set(self.trainable_groups):
+            # Trained bounds move the ellipse: prune on ``rc`` alone.
+            self._prune_ellipse = False
         found = [self.library[name] for name in self.element_names]
         size = len(found)
         values: dict[str, np.ndarray] = {

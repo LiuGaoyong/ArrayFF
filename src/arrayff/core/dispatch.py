@@ -10,6 +10,7 @@ dispatched by a small built-in resolver that looks functions up in
 from __future__ import annotations
 
 import importlib
+import sys
 from typing import Any
 
 import numpy as np
@@ -44,6 +45,8 @@ def register_function(backend: str, name: str, fn: Any) -> None:
     """Register ``fn`` as ``name`` for ``backend`` (also with autoray)."""
     _FUNCTIONS[backend, name] = fn
     _DO_CACHE.pop((backend, name), None)
+    if backend == "torch":
+        _TORCH_FUNCS.pop(name, None)
     if ar is not None:
         ar.register_function(backend, name, fn)
 
@@ -149,6 +152,23 @@ def _is_plain(value: Any) -> bool:
 #: ``(backend, name) -> implementation``.  Cleared when a function is
 #: registered, so a lookup happens once per operation instead of on every call.
 _DO_CACHE: dict[tuple[str, str], Any] = {}
+#: ``name -> implementation`` for the torch fast path of :func:`do`.
+_TORCH_FUNCS: dict[str, Any] = {}
+_TORCH_TENSOR: Any = None
+
+
+def _torch_tensor() -> Any:
+    """``torch.Tensor`` once torch has been imported, else ``None``.
+
+    arrayff never imports torch itself; without it no tensor can exist.
+    """
+    global _TORCH_TENSOR
+    if _TORCH_TENSOR is None:
+        torch = sys.modules.get("torch")
+        if torch is None or not hasattr(torch, "Tensor"):
+            return None
+        _TORCH_TENSOR = torch.Tensor
+    return _TORCH_TENSOR
 
 
 def do(fn: str, *args: Any, like: str | None = None, **kwargs: Any) -> Any:
@@ -176,6 +196,25 @@ def do(fn: str, *args: Any, like: str | None = None, **kwargs: Any) -> Any:
             impl = get_function("numpy", fn)
             _DO_CACHE["numpy", fn] = impl
         return impl(*args, **kwargs)
+    if like is None and args:
+        tensor = _torch_tensor()
+        if tensor is not None:
+            # Torch fast path.  Besides skipping autoray's inference, it
+            # keeps ``torch.compile`` from breaking the graph inside
+            # ``do``: string operations in the backend probes cannot be
+            # traced, and every break became a separately guarded frame.
+            first = args[0]
+            if type(first) is str and len(args) > 1:  # einsum subscripts
+                first = args[1]
+            if type(first) in (list, tuple) and first:  # stack, concatenate
+                first = first[0]
+            if isinstance(first, tensor):
+                impl = _TORCH_FUNCS.get(fn)
+                if impl is None:
+                    register_autograd_alias()  # torch scipy.special names
+                    impl = get_function("torch", fn)
+                    _TORCH_FUNCS[fn] = impl
+                return impl(*args, **kwargs)
     register_autograd_alias()
     if (
         like is None
@@ -255,7 +294,7 @@ def to_backend(
     if backend == "autograd":
         import autograd.numpy as anp
 
-        return anp.asarray(array)
+        return anp.asarray(array)  # type: ignore
     raise ValueError(f"Unknown backend: {backend!r}")
 
 
@@ -267,7 +306,9 @@ def device_of(array: Any) -> Any:
 
 
 def _numpy_segment_sum(
-    data: np.ndarray, segment_ids: np.ndarray, num_segments: int
+    data: np.ndarray,
+    segment_ids: np.ndarray,
+    num_segments: int,
 ) -> np.ndarray:
     data = np.asarray(data)
     segment_ids = np.asarray(segment_ids)
@@ -277,11 +318,19 @@ def _numpy_segment_sum(
         return out
     # ``bincount`` is an order of magnitude faster than ``np.add.at``.
     flat = data.reshape(len(data), -1)
-    columns = [
-        np.bincount(segment_ids, weights=flat[:, k], minlength=num_segments)
-        for k in range(flat.shape[1])
-    ]
-    out = np.stack(columns, axis=-1) if columns else np.zeros((num_segments, 0))
+    if flat.shape[1] == 1:
+        out = np.bincount(
+            segment_ids, weights=flat[:, 0], minlength=num_segments
+        )
+    else:
+        # Contiguous columns: bincount on a strided view copies each one.
+        columns = np.ascontiguousarray(flat.T)
+        out = np.empty((flat.shape[1], num_segments))
+        for k, column in enumerate(columns):
+            out[k] = np.bincount(
+                segment_ids, weights=column, minlength=num_segments
+            )
+        out = out.T
     return out.reshape((num_segments,) + data.shape[1:]).astype(
         data.dtype, copy=False
     )
@@ -327,6 +376,11 @@ def _register_autograd_gather_vjp() -> None:
         rows = int(space.shape[0])
 
         def vjp(g: Any) -> Any:
+            if type(g) is not np.ndarray:
+                # A traced cotangent (grad of grad): keep autograd's own
+                # differentiable scatter.
+                return untake(g, index, space)
+
             def add(target: np.ndarray) -> np.ndarray:
                 target += _numpy_segment_sum(np.asarray(g), index, rows)
                 return target

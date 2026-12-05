@@ -119,11 +119,16 @@ def pair_view(system: System, table: Any) -> PairView:
     vectors = positions[target] - positions[source]
     if len(source) > 0:
         vectors = vectors + lattice_shift(table.shift, system, source)
-    r = do("sqrt", do("sum", vectors * vectors, axis=-1))
+    squared = do("sum", vectors * vectors, axis=-1)
+    # Padding edges (masked edge list of a jit call) have zero length; as
+    # for a padded table, 1.0 keeps sqrt and its derivative finite.
+    mask = getattr(table, "mask", None)
+    if mask is not None:
+        squared = do("where", mask, squared, 1.0)
     return PairView(
         vectors=vectors,
-        r=r,
-        mask=None,
+        r=do("sqrt", squared),
+        mask=mask,
         centre=source,
         neighbour=target,
         n_atoms=n_atoms,

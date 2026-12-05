@@ -1,9 +1,9 @@
-# ArrayFF
+#  ArrayFF
 
-[![Conda Version](https://img.shields.io/conda/vn/conda-forge/arrayff.svg)](https://anaconda.org/conda-forge/arrayff)
-[![Conda Downloads](https://img.shields.io/conda/dn/conda-forge/arrayff.svg)](https://anaconda.org/conda-forge/arrayff)
-[![Pypi version](https://img.shields.io/pypi/v/arrayff)](https://pypi.org/project/arrayff/)
-[![PyPI Downloads](https://static.pepy.tech/badge/arrayff)](https://pepy.tech/projects/arrayff)
+![Conda Version](https://img.shields.io/conda/vn/conda-forge/arrayff.svg)
+![Conda Downloads](https://img.shields.io/conda/dn/conda-forge/arrayff.svg)
+![Pypi version](https://img.shields.io/pypi/v/arrayff)
+![PyPI Downloads](https://static.pepy.tech/badge/arrayff)
 
 The Force Field Library Based on Multiple Array Backends like NumPy, PyTorch
 and JAX.
@@ -71,8 +71,7 @@ atoms.calc = ArrayFFCalculator(
 ```
 
 Several structures can be evaluated in one call.
-`EMT().evaluate_batch([atoms_a, atoms_b], properties=("energy", "forces",
-"stress"))` returns `energy` with shape `(B,)`, `forces` with shape `(N, 3)`
+`EMT().evaluate_batch([atoms_a, atoms_b], properties=("energy", "forces", "stress"))` returns `energy` with shape `(B,)`, `forces` with shape `(N, 3)`
 and `stress` with shape `(B, 3, 3)`; only `energy` is returned by default.
 
 Backends are selected at construction:
@@ -125,36 +124,34 @@ Charge models and ReaxFF keep their own tables.
 ### Short-ranged potentials
 
 - **Lennard-Jones, LJ 9-3, Morse**: generic pairwise layer, optional energy
-  shift and smooth switch.
+shift and smooth switch.
 - **EMT**: matches `ase.calculators.emt` (including `asap_cutoff`).
 - **EAM**: setfl tables with the not-a-knot cubic spline of
-  `ase.calculators.eam` (continuous forces).
+`ase.calculators.eam` (continuous forces).
 - **MEAM**: LAMMPS `library.meam` plus an optional `.meam` parameter file.
-  Partial densities `rho^(0..3)`, `G(Gamma)` (`ibar` 0/1/3/4/-5), `augt1`,
-  the pair potential of the fcc/bcc reference crystal and elliptical
-  many-body screening (`Cmin`/`Cmax`). Forces and stress are closed form
-  (chain rule through `rho_l`, the pair potential and the screening
-  triplets) and agree with `method="autodiff"` to 1e-14. On a 256-atom Cu
-  cell energy+forces cost 1.4-1.5x the energy alone (2.3x with autodiff).
-
+Partial densities `rho^(0..3)`, `G(Gamma)` (`ibar` 0/1/3/4/-5), `augt1`,
+the pair potential of the fcc/bcc reference crystal and elliptical
+many-body screening (`Cmin`/`Cmax`). Forces and stress are closed form
+(chain rule through `rho_l`, the pair potential and the screening
+triplets) and agree with `method="autodiff"` to 1e-14. On a 256-atom Cu
+cell energy+forces cost 1.4-1.5x the energy alone (2.3x with autodiff).
   ```python
   from arrayff.models import MEAM
 
   meam = MEAM("library.meam", "Cu.meam", elements=("Cu",))
   ```
-
 - **UF2 / UF3**: uniform-knot cubic B-splines, LAMMPS `.uf3` files and a
-  JSON form; two-body (`UF2`) or two- plus three-body (`UF3`) terms.
+JSON form; two-body (`UF2`) or two- plus three-body (`UF3`) terms.
 - **ReaxFF**: LAMMPS `ffield`; bond orders with corrections, bond,
-  lone-pair, over/under-coordination, valence-angle, penalty, coalition,
-  torsion, conjugation, hydrogen-bond, van der Waals and Coulomb terms.
-  Charges from the built-in QEq/EEM solve (`charges="qeq"` / `"eem"`) or
-  from an external charge model (`charges="none"`, e.g. `"reaxff+qeq"`).
-  Forces and stress are closed form (every term's derivative by the bond
-  orders, `Delta` and the geometry, carried back through the bond order
-  corrections as in LAMMPS), at fixed charges; they agree with
-  `method="autodiff"` to 1e-12 and with LAMMPS to 1e-9. On ethanol energy+
-  forces take 1.8 ms on NumPy (2.0x the energy alone; autodiff 7 ms).
+lone-pair, over/under-coordination, valence-angle, penalty, coalition,
+torsion, conjugation, hydrogen-bond, van der Waals and Coulomb terms.
+Charges from the built-in QEq/EEM solve (`charges="qeq"` / `"eem"`) or
+from an external charge model (`charges="none"`, e.g. `"reaxff+qeq"`).
+Forces and stress are closed form (every term's derivative by the bond
+orders, `Delta` and the geometry, carried back through the bond order
+corrections as in LAMMPS), at fixed charges; they agree with
+`method="autodiff"` to 1e-12 and with LAMMPS to 1e-9. On ethanol energy+
+forces take 1.8 ms on NumPy (2.0x the energy alone; autodiff 7 ms).
 
 All of them provide per-atom energies except ReaxFF.
 
@@ -175,22 +172,22 @@ A charge model is assembled from a charge model (`QEqCharges`,
 `EEMCharges`), a Coulomb kernel and a solver:
 
 - **QEq** (Rappe-Goddard, `chi q + 1/2 J q^2`) and **EEM** (Mortier,
-  `chi q + eta q^2`).
+`chi q + eta q^2`).
 - Kernels: `"shielded"` (default, `1/sqrt(r^2 + lambda^2)`), `"gaussian"`
-  (`erf(r/lambda)/r`), `"point"`, `ReaxFFShieldedKernel` (with the ReaxFF
-  taper) and `PairGaussianKernel` (per-element Gaussian widths).
+(`erf(r/lambda)/r`), `"point"`, `ReaxFFShieldedKernel` (with the ReaxFF
+taper) and `PairGaussianKernel` (per-element Gaussian widths).
 - Solvers: direct sums for clusters and tapered kernels, Ewald sums for fully
-  periodic cells (`ewald_accuracy`, `ewald_cutoff`). With Gaussian kernels
-  the Ewald sum is exact to `ewald_accuracy`; the shielded kernel's `r^-3`
-  remainder is truncated at `shielded_cutoff`, which is approximate (an
-  `AccuracyWarning` is emitted), so prefer `kernel="gaussian"` for periodic
-  systems. Mixed boundary conditions are not supported.
+periodic cells (`ewald_accuracy`, `ewald_cutoff`). With Gaussian kernels
+the Ewald sum is exact to `ewald_accuracy`; the shielded kernel's `r^-3`
+remainder is truncated at `shielded_cutoff`, which is approximate (an
+`AccuracyWarning` is emitted), so prefer `kernel="gaussian"` for periodic
+systems. Mixed boundary conditions are not supported.
 - Charge solve: `solver_method="dense"` (default) factorises the bordered
-  system; `"cg"` runs two Jacobi-preconditioned conjugate-gradient solves
-  warm-started from the previous geometry. Monte Carlo switches charge
-  models to `"cg"`.
+system; `"cg"` runs two Jacobi-preconditioned conjugate-gradient solves
+warm-started from the previous geometry. Monte Carlo switches charge
+models to `"cg"`.
 - `charge_response="frozen"` (Hellmann-Feynman, default) or `"relaxed"`
-  (differentiate through the charge solve); both give the same forces.
+(differentiate through the charge solve); both give the same forces.
 
 **PQEq** (Naserifar et al. 2017; Kwon et al. 2018) adds a Gaussian shell
 of charge `-Z` bound to each core by `1/2 K_s |r_s - r_c|^2`. Charges and
@@ -227,8 +224,8 @@ stress are exact (envelope theorem) and agree with the analytic ones to
 lattice and the core-core block of the Coulomb matrix once and updates
 only the shell columns at each line-search point; the set-up is kept
 while the cell and the parameters are unchanged. On a 16-atom periodic
-cell the relaxation takes about 21 ms and energy, forces and stress
-together 26 ms on NumPy.
+cell the relaxation takes about 17 ms and energy, forces and stress
+together about 22-28 ms on NumPy (see Performance).
 
 ## Monte Carlo
 
@@ -257,23 +254,23 @@ tf.time  # simulated time of each sample
 ```
 
 - Moves: `DisplacementMove`, `SwapMove`, `VolumeMove`, `InsertDeleteMove`,
-  `ForceBiasMove` and `TimeStampedMove`; several moves are picked by
-  `weight`.
+`ForceBiasMove` and `TimeStampedMove`; several moves are picked by
+`weight`.
 - `ForceBiasMove(delta, lambda_=0.5)` draws every Cartesian component from
-  `exp(gamma xi)` with `gamma = lambda beta F delta` (Neyts and Bogaerts
-  2013). Uniform acceptance satisfies detailed balance only for small
-  `delta`; `acceptance="metropolis"` adds the forward/reverse proposal ratio.
-  Each step costs one energy+forces evaluation; the forces of an accepted
-  trial are reused for the next proposal.
+`exp(gamma xi)` with `gamma = lambda beta F delta` (Neyts and Bogaerts
+2013). Uniform acceptance satisfies detailed balance only for small
+`delta`; `acceptance="metropolis"` adds the forward/reverse proposal ratio.
+Each step costs one energy+forces evaluation; the forces of an accepted
+trial are reused for the next proposal.
 - `TimeStampedMove(delta)` (tfMC, Mees et al. 2012) scales the step by
-  `(m_min / m)^(1/4)` and accumulates the mean timestep
-  `delta / 3 * sqrt(pi m_min / (2 kT))`.
+`(m_min / m)^(1/4)` and accumulates the mean timestep
+`delta / 3 * sqrt(pi m_min / (2 kT))`.
 - For one-atom displacements and swaps on potentials with per-atom energies,
-  `LocalEnergy` recomputes only the atoms whose energy changes, on the cached
-  neighbour table. It falls back to a full evaluation when the neighbourhood
-  covers more than half of the system.
+`LocalEnergy` recomputes only the atoms whose energy changes, on the cached
+neighbour table. It falls back to a full evaluation when the neighbourhood
+covers more than half of the system.
 - Observers see the current state through `atoms.calc`: the energy always,
-  the forces only when they are known (force-bias moves).
+the forces only when they are known (force-bias moves).
 
 ## Training (optional)
 
@@ -307,46 +304,55 @@ All modules follow `module.to(device, dtype)`.
 Notes on the trainable modules:
 
 - `PQEqTorch` trains `chi`, `J`, `K_s` and the Gaussian `radius`. The
-  energy gradient with respect to them is exact (envelope theorem). With
-  `implicit=True` (default) the forces and stress are also differentiable
-  through the relaxed charges and shells: the sensitivity
-  `d(q, u)/d(theta)` is solved from the bordered Hessian system (total
-  charge fixed), which matches central differences that re-relax at every
-  step. `implicit_solver="auto"` (default) builds the dense `4N x 4N`
-  Hessian while `4N <= implicit_dense_max_size` (default 128, the measured
-  crossover on CPU float64) and above that solves with MINRES on
-  Hessian-vector products, one column per parameter (the projected Hessian
-  is indefinite, so CG does not apply); `"dense"` or `"minres"` forces one
-  of them. With `implicit=False` the force gradients with
-  respect to these parameters are zero (forces do not depend on them at
-  fixed `q`, `u`); `arrayff train` warns in that case when the force
-  weight is positive.
+energy gradient with respect to them is exact (envelope theorem). With
+`implicit=True` (default) the forces and stress are also differentiable
+through the relaxed charges and shells: the sensitivity
+`d(q, u)/d(theta)` is solved from the bordered Hessian system (total
+charge fixed), which matches central differences that re-relax at every
+step. `implicit_solver="auto"` (default) builds the dense `4N x 4N`
+Hessian while `4N <= implicit_dense_max_size` (default 128, the measured
+crossover on CPU float64) and above that solves with MINRES on
+Hessian-vector products, one column per parameter (the projected Hessian
+is indefinite, so CG does not apply); `"dense"` or `"minres"` forces one
+of them. With `implicit=False` the force gradients with
+respect to these parameters are zero (forces do not depend on them at
+fixed `q`, `u`); `arrayff train` warns in that case when the force
+weight is positive.
 - `MEAMTorch(library, meam, elements, trainable=...)` trains, per element,
-  `alpha`, `beta` (4), `t1..t3`, `esub`, `asub`, `re` and `rozero`, and the
-  screening bounds `Cmin`/`Cmax`; `ibar`, `Z` and the reference lattice stay
-  fixed. The reference density is recomputed from the parameters. Energy
-  and force gradients with respect to them match finite differences.
-  `as_parameters()` returns the library elements and the parameter file.
+`alpha`, `beta` (4), `t1..t3`, `esub`, `asub`, `re` and `rozero`, and the
+screening bounds `Cmin`/`Cmax`; `ibar`, `Z` and the reference lattice stay
+fixed. The reference density is recomputed from the parameters. Energy
+and force gradients with respect to them match finite differences.
+`as_parameters()` returns the library elements and the parameter file.
 - `ReaxFFTorch(ffield, species, trainable=...)` trains the entries of the
-  `ffield` file itself (sections `general`, `atom`, `bond`, `offdiag`,
-  `angle`, `torsion`, `hbond`); the expanded tables are rebuilt from them
-  in torch on every call, including the taper radii `swa`/`swb` and the
-  bond-order cutoff. Bond radii and the neighbour cutoff follow the current
-  parameters: the cached bond topology and neighbour table are rebuilt when
-  a radius moves past the reach they were built with (`skin`). Gradients
-  with respect to `swa`/`swb` include the charge response only with
-  `charge_response="relaxed"`. `as_parameters()` returns a
-  `ReaxFFParameters`.
+`ffield` file itself (sections `general`, `atom`, `bond`, `offdiag`,
+`angle`, `torsion`, `hbond`); the expanded tables are rebuilt from them
+in torch on every call, including the taper radii `swa`/`swb` and the
+bond-order cutoff. Bond radii and the neighbour cutoff follow the current
+parameters: the cached bond topology and neighbour table are rebuilt when
+a radius moves past the reach they were built with (`skin`). Gradients
+with respect to `swa`/`swb` include the charge response only with
+`charge_response="relaxed"`. `as_parameters()` returns a
+`ReaxFFParameters`.
 - `EMTTorch(species, parameters=None)` trains the seven EMT parameters per
-  element (`E0`, `s0`, `V0`, `eta2`, `kappa`, `lambda`, `n0`; log
-  parametrised, `E0 < 0`); the cutoff stays at the initial table.
-  `as_parameters()` and `as_potential()` return the trained table and an
-  `EMT(parameters=...)`.
+element (`E0`, `s0`, `V0`, `eta2`, `kappa`, `lambda`, `n0`; log
+parametrised, `E0 < 0`); the cutoff stays at the initial table.
+`as_parameters()` and `as_potential()` return the trained table and an
+`EMT(parameters=...)`.
 - `TorchModel(..., compile=True)` (or a dict of `torch.compile` options)
-  compiles the `analytic` and `total_energy` kernels with `torch.compile`
-  (`dynamic=True`). It falls back to eager with one `TorchCompileWarning`
-  when compilation fails. The first call compiles each kernel, which took
-  about 30 s per kernel on CPU in the tests.
+compiles the `analytic` and `total_energy` kernels with `torch.compile`
+(`dynamic=True`). It falls back to eager with one `TorchCompileWarning`
+when compilation fails. The first call of each kernel runs eagerly and
+the second compiles it: 4 s for LJ, 20-50 s for MEAM and ReaxFF on CPU.
+Each kernel then traces as one graph without graph breaks (checked for
+LJ and EMT in `src/tests/test_compile.py`; measured also for EAM, MEAM
+and ReaxFF). Measured on CPU (float64): forward
+2.5-3.2x and a training step 2.2-2.8x faster than eager for LJ (108
+atoms), ReaxFF (9 and 243 atoms) and MEAM (256 atoms); with those
+compile times it pays off after roughly 1300 (MEAM) to 5000 (LJ) calls.
+Changing the number of atoms does not recompile, except that ReaxFF
+recompiles once when a structure first has hydrogen bonds. GPUs were
+not measured.
 
 `arrayff.io.export.export(model, path)` writes the parameters of a trained
 module or `TorchModel`. `path` is a file, a directory (existing, ending in
@@ -422,22 +428,22 @@ With two trainable components and a single export file, `arrayff train`
 stops before the first epoch.
 
 - Precedence: defaults, the TOML file, the flags (`--spec`, `--data`,
-  `--epochs`, `--lr`, ...), then `--set section.key=value`, which takes
-  TOML values (`--set model.species=[1,8]`). No config file is needed.
+`--epochs`, `--lr`, ...), then `--set section.key=value`, which takes
+TOML values (`--set model.species=[1,8]`). No config file is needed.
 - The loss is the weighted mean squared error of the per-atom energy, the
-  force components and the stress components. Every epoch prints and
-  appends to `log.csv` the MAE and RMSE of each quantity on the validation
-  set (or, without one, on the training set).
+force components and the stress components. Every epoch prints and
+appends to `log.csv` the MAE and RMSE of each quantity on the validation
+set (or, without one, on the training set).
 - `best.pt` (lowest validation loss) and `last.pt` hold the config, the
-  `state_dict`, the optimizer state, the shuffle state and the
-  early-stopping counters; `--resume run/last.pt` continues, and a resumed
-  run reproduces the uninterrupted one (tested with several batches per
-  epoch).
+`state_dict`, the optimizer state, the shuffle state and the
+early-stopping counters; `--resume run/last.pt` continues, and a resumed
+run reproduces the uninterrupted one (tested with several batches per
+epoch).
 - Neighbour tables (and the ReaxFF topology) of the training and
-  validation structures are built once and reused while their geometry is
-  unchanged (`TorchModel.cache_structures`).
+validation structures are built once and reused while their geometry is
+unchanged (`TorchModel.cache_structures`).
 - `eval` prints the metrics (`--json` also writes them); `export` writes a
-  checkpoint in any of the formats above.
+checkpoint in any of the formats above.
 
 Checked in `src/tests/test_cli.py` with LJ (Adam, resume, export),
 Morse (L-BFGS, config file, eval, export) and, under `-m slow`, a ReaxFF
@@ -489,26 +495,26 @@ checked against the NumPy result.
 | `CompositePotential` | yes | yes | yes | sum of components | sum of components | - |
 
 - `method="auto"` (default) uses closed-form derivatives when the model
-  provides them, and automatic differentiation otherwise. `method="analytic"`
-  is the closed-form path and raises `ScopeError` when the model has none.
-  For QEq, the analytic forces and stress equal the relaxed-charge result to
-  solver accuracy, because the charge-response term vanishes at the minimum.
-  ReaxFF is different: its charges minimise the EEM energy with
-  `ke = 14.4` while the ReaxFF Coulomb and polarisation energies use
-  `332.06371 kcal/mol` and `23.02` (as in LAMMPS), so the response term
-  does not vanish (about 5e-3 eV/A on ethanol). `charge_response="frozen"`
-  (default) drops it, like LAMMPS `fix qeq/reaxff`;
-  `charge_response="relaxed"` adds it through one adjoint solve, and the
-  forces and stress then match finite differences of the energy.
+provides them, and automatic differentiation otherwise. `method="analytic"`
+is the closed-form path and raises `ScopeError` when the model has none.
+For QEq, the analytic forces and stress equal the relaxed-charge result to
+solver accuracy, because the charge-response term vanishes at the minimum.
+ReaxFF is different: its charges minimise the EEM energy with
+`ke = 14.4` while the ReaxFF Coulomb and polarisation energies use
+`332.06371 kcal/mol` and `23.02` (as in LAMMPS), so the response term
+does not vanish (about 5e-3 eV/A on ethanol). `charge_response="frozen"`
+(default) drops it, like LAMMPS `fix qeq/reaxff`;
+`charge_response="relaxed"` adds it through one adjoint solve, and the
+forces and stress then match finite differences of the energy.
 - `method="autodiff"` uses autograd for NumPy (optional extra
-  `arrayff[autograd]`), `torch.func` for PyTorch and `jax.grad` for JAX.
-  Stress is the derivative with respect to a homogeneous strain; when
-  forces and stress are both requested one reverse pass over positions and
-  strain gives both (also under `jit`).
+`arrayff[autograd]`), `torch.func` for PyTorch and `jax.grad` for JAX.
+Stress is the derivative with respect to a homogeneous strain; when
+forces and stress are both requested one reverse pass over positions and
+strain gives both (also under `jit`).
 - `method="finite-difference"` is a diagnostic: forces stay analytic and only
-  the stress is obtained by central differences.
+the stress is obtained by central differences.
 - `float32` and accelerators (`dtype=`, `device=`) are supported on PyTorch;
-  CPU and Apple MPS are tested.
+CPU and Apple MPS are tested.
 
 `jit=True` compiles the following paths; everything else runs eagerly and
 gives the same numbers:
@@ -521,45 +527,85 @@ gives the same numbers:
 
 For QEq, `jit` applies to the analytic path only.
 
+Compiled kernels are keyed on the array shapes. For pair-type models
+(`pads_pairs = True`: LJ, Morse, LJ 9-3, EAM, EMT, UF2/UF3 without
+three-body terms) the pair table handed to a compiled kernel is padded to
+a bucketed length with masked entries, so a Verlet rebuild usually reuses
+the compiled kernel. `src/tests/test_jit_shapes.py` checks this for LJ
+(32 atoms, 25 rattled steps on JAX); in 200 MD steps of 108-atom LJ and
+EAM on JAX one compiled kernel was kept instead of one per rebuild. MEAM, ReaxFF and three-body UF3 still
+recompile when the number of pairs or triplets changes.
+
 ## Performance
 
 Timings measured once, not checked by the tests (float64, warm caches,
-Apple M-series CPU, best of 7; the machine was loaded, so expect about
-10 % scatter):
+Apple M-series CPU, best of 7 to 15). The machine was heavily loaded while
+they were taken, so expect 10-30 % scatter:
 
 | System | Path | Time |
 |---|---|---|
-| ReaxFF ethanol, 9 atoms, NumPy | energy + forces, analytic | 1.5 ms (1.9x energy) |
-| ReaxFF ethanol, 243 atoms, NumPy | energy + forces, analytic | 22 ms (1.6x energy) |
+| ReaxFF ethanol, 9 atoms, NumPy | energy + forces, analytic | 1.3 ms (1.8x energy) |
+| ReaxFF ethanol, 243 atoms, NumPy | energy + forces, analytic | 17 ms (1.3x energy) |
 | ReaxFF ethanol, 9 atoms, PyTorch | energy + forces, analytic | 2.9 ms |
 | ReaxFF ethanol, 243 atoms, PyTorch | energy + forces, analytic | 20 ms |
 | ReaxFF ethanol, 243 atoms, NumPy | energy + forces, `method="autodiff"` | 33 ms |
-| ReaxFF ethanol, 9 atoms, PyTorch `jit=True` | energy + forces + stress, autodiff | 2.7 ms |
-| PQEq 16-atom periodic cell, NumPy | energy + forces + stress | 26 ms |
+| ReaxFF ethanol, 9 atoms, PyTorch `jit=True` | energy + forces + stress, autodiff | 2.6 ms |
+| MEAM Cu, 256 atoms, NumPy | energy + forces, analytic | 26 ms |
+| MEAM Cu, 256 atoms, PyTorch | energy + forces, analytic | 16 ms |
+| PQEq 16-atom periodic cell, NumPy | relaxation alone | 17 ms |
+| PQEq 16-atom periodic cell, NumPy | energy + forces + stress | 22-28 ms |
 
-`do` calls with plain NumPy arrays skip autoray and go to a cached NumPy
+Where the time goes:
+
+- `do` calls with plain NumPy arrays skip autoray and go to a cached NumPy
 function. Under autograd, the backward of an integer gather uses
-`bincount` instead of `np.add.at` (registered once per process). For
-molecular dynamics, prefer the PyTorch backend with `jit=True`.
+`bincount` instead of `np.add.at` (registered once per process).
+- ReaxFF on NumPy evaluates the torsion derivatives only on the dihedrals
+that pass the bond-order cut (about 12 % of them in ethanol); the other
+backends keep the dense, shape-stable path.
+- MEAM drops, when the neighbour table is built, the triplets whose
+screening factor cannot differ from 1 or whose bond is beyond `rc` for
+any displacement within the Verlet skin (256-atom Cu: 220k to 98k
+triplets). Building the table costs about 10 ms more, which pays back
+within one evaluation from 8 to 256 atoms. The triplets are built only
+when a full evaluation needs them: local Monte Carlo moves read the
+pairs and build the triplets of the moved cluster alone, without the
+skin margin. While `MEAMTorch` trains `Cmin`/`Cmax` only the `rc` test
+applies.
+- PQEq keeps the 2N-site pair table and the shell rows of one relaxation
+while the neighbour table is unchanged.
+
+Local Monte Carlo on a 2048-atom cell (one step, NumPy): MEAM 4.0 ms
+(9.7 ms before the cluster changes), EAM 10.4 ms (13.4 ms), EMT 5.4 ms
+(6.0 ms). Below about 500 atoms the moved cluster covers more than half
+of the cell and a step evaluates the whole cell instead.
+
+For molecular dynamics, prefer the PyTorch backend with `jit=True`, or
+JAX with `jit=True` for pair-type models.
 
 ## Limitations
 
 - **ReaxFF**: the triple-bond switch (an integer), masses, hydrogen-bond
-  types and which interactions exist stay as in the initial force field
-  during training. Each term computes its energy and its closed-form
-  derivative side by side; `test_analytic_terms_match_autodiff` catches a
-  change made to only one of them.
+types and which interactions exist stay as in the initial force field
+during training. Each term computes its energy and its closed-form
+derivative side by side; `test_analytic_terms_match_autodiff` catches a
+change made to only one of them.
 - **MEAM**: `ibar=3` and `ibar=-5` are checked against autodiff only, not
-  LAMMPS.
+LAMMPS.
 - **PQEq**: `relax(tol=1e-12)` is limited by float64; on some structures the
-  shell gradient stalls between 1e-12 and 5e-12. Some clusters in an
-  external field do not converge with the default parameters. The dense
-  versus MINRES threshold of the implicit sensitivity depends on the
-  hardware.
+shell gradient stalls between 1e-12 and 5e-12. Some clusters in an
+external field do not converge with the default parameters. The dense
+versus MINRES threshold of the implicit sensitivity depends on the
+hardware.
+- **JAX without `jit`**: every operation is dispatched and compiled on its
+  own, which made LJ, ReaxFF and MEAM 3-30x slower than NumPy in our
+  measurements. Use `jit=True` with `backend="jax"`.
 - **EMT**: the cutoff is set by the largest `s0` of the table, so a custom
-  table with fewer elements has a smaller cutoff than ASE's full table.
-- **`TorchModel(compile=True)`**: compilation takes tens of seconds per
-  kernel; its run-time speed-up has not been measured.
+table with fewer elements has a smaller cutoff than ASE's full table.
+- `TorchModel(compile=True)`: the compile time (tens of seconds) only
+pays off over long runs; frames that hit Dynamo's recompile limit would
+fall back to eager silently, without `TorchCompileWarning`. GPUs were
+not measured.
 
 ## Tests and benchmarks
 
@@ -579,13 +625,13 @@ hard dependencies, `ruff` and `pyright`.
 Reference data:
 
 - UF3 and ReaxFF compare against `reference.npz` files in
-  `src/tests/data/uf3/` and `src/tests/data/reaxff/`, produced by the
-  `generate_lammps.py` scripts next to them. Running the tests needs neither
-  LAMMPS nor the `uf3` package.
+`src/tests/data/uf3/` and `src/tests/data/reaxff/`, produced by the
+`generate_lammps.py` scripts next to them. Running the tests needs neither
+LAMMPS nor the `uf3` package.
 - The MEAM and tfMC tests call `lmp_serial` directly and skip when it, or the
-  LAMMPS potential files under `/opt/homebrew/share/lammps/potentials`, are
-  missing. `src/tests/data/meam/generate_lammps.py` can write a reference
-  archive.
+LAMMPS potential files under `/opt/homebrew/share/lammps/potentials`, are
+missing. `src/tests/data/meam/generate_lammps.py` can write a reference
+archive.
 
 ## Layout
 

@@ -207,6 +207,10 @@ class Potential[ParamsT](PotentialBase):
 
     name: str = "potential"
     default_layout: ClassVar[str] = "padded"
+    #: The kernels read pairs only through ``PairView`` and drop masked
+    #: ones, so compiled calls may pad the pair table to a bucketed size
+    #: (fewer recompiles when the Verlet table is rebuilt).
+    pads_pairs: ClassVar[bool] = False
     capabilities: Capabilities = Capabilities(
         analytic_forces=True, analytic_stress=True, per_atom_energy=True
     )
