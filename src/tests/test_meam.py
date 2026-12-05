@@ -223,7 +223,10 @@ def test_meam_torch_parameter_gradients_match_finite_differences():
 
 
 def test_meam_torch_training_lowers_loss():
-    import torch
+    try:
+        import torch
+    except ImportError:
+        pytest.skip("torch is not installed")
 
     target_model = MEAM(LIBRARY, CU, ("Cu",))
     structures = [_rattled(seed) for seed in (11, 12, 13)]
@@ -294,8 +297,7 @@ _ANALYTIC_CASES = {
 @pytest.mark.parametrize("backend", ["numpy", "torch"])
 @pytest.mark.parametrize("case", sorted(_ANALYTIC_CASES))
 def test_analytic_forces_and_stress_match_autodiff(case, backend):
-    if backend == "torch":
-        pytest.importorskip("torch")
+    pytest.importorskip("torch" if backend == "torch" else "autograd")
     if not Path(LIBRARY).exists():
         pytest.skip("MEAM library is not installed")
     build, meam, elements = _ANALYTIC_CASES[case]
@@ -329,6 +331,7 @@ def test_analytic_g_forms_match_autodiff(tmp_path, ibar):
     """``G(Gamma)`` of ``ibar=3`` / ``-5`` (no library element uses them)."""
     import dataclasses as dc
 
+    pytest.importorskip("autograd")
     if not Path(LIBRARY).exists():
         pytest.skip("MEAM library is not installed")
     from arrayff.io.meam_library import read_library, write_library
@@ -375,7 +378,7 @@ def test_g_slope_matches_autodiff_over_gamma(ibar):
 
 def test_analytic_forces_parameter_gradients_match_autodiff():
     """Gradients of the closed-form forces in the parameters are exact."""
-    import torch
+    torch = pytest.importorskip("torch")
 
     module = _torch_module()
     atoms = _sheared_copper()
@@ -455,7 +458,7 @@ def test_trained_meam_export_matches_lammps(tmp_path):
 
 def test_meam_torch_as_parameters_round_trip():
     """A numpy MEAM built from ``as_parameters`` reproduces the module."""
-    import torch
+    torch = pytest.importorskip("torch")
 
     module = _torch_module()
     with torch.no_grad():

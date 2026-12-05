@@ -419,7 +419,7 @@ def test_reaxff_torch_steps_leave_its_force_field_untouched():
 
 
 def test_reaxff_torch_parameter_gradients_match_finite_differences():
-    import torch
+    torch = pytest.importorskip("torch")
 
     module = _perturbed_module(charges="none")
     atoms = _atoms("ch3ch2oh")
@@ -616,7 +616,7 @@ def test_reaxff_torch_cutoff_gradients_match_finite_differences():
     ``swa``/``swb`` also move the equilibrated charges, so the exact
     parameter gradient needs ``charge_response="relaxed"``.
     """
-    import torch
+    torch = pytest.importorskip("torch")
 
     from arrayff.models.reaxff.params import GP
 
