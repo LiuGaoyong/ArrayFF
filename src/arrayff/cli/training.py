@@ -196,6 +196,32 @@ def _uses_pqeq(config: dict[str, Any]) -> bool:
     return not bool(options.get("implicit", True))
 
 
+def _export_target(
+    value: Any, output: pathlib.Path
+) -> str | dict[str, pathlib.Path] | None:
+    """``output.export`` resolved against the output directory.
+
+    A string is a file or a directory (trailing ``/`` or no suffix); a
+    table maps component names to files.  Relative paths are relative to
+    ``output``.
+    """
+
+    def resolve(path: Any) -> pathlib.Path:
+        path = pathlib.Path(str(path))
+        return path if path.is_absolute() else output / path
+
+    if not value:
+        return None
+    if isinstance(value, dict):
+        return {str(name): resolve(path) for name, path in value.items()}
+    text = str(value)
+    resolved = str(resolve(text))
+    # Keep a trailing separator: it marks a directory that does not exist.
+    if text.endswith(("/", "\\")):
+        resolved += "/"
+    return resolved
+
+
 # -- loss and metrics ---------------------------------------------------------
 def _predict(model: Any, batch: Sequence[Reference], weights: dict) -> dict:
     stress = float(weights["stress"]) > 0.0 and all(
@@ -365,8 +391,8 @@ def _optimizer(model: Any, train: dict[str, Any]) -> Any:
         names = list(getattr(model, "trainable", {}).keys())
         raise ValueError(
             "the model has no trainable parameters "
-            f"(trainable components: {names or 'none'}; emt, for one, has "
-            "none); check model.spec and model.frozen"
+            f"(trainable components: {names or 'none'}); check model.spec "
+            "and model.frozen"
         )
     if train["optimizer"] == "lbfgs":
         return torch.optim.LBFGS(
@@ -426,17 +452,18 @@ def train(
         )
     species = _species(config, train_set + valid_set)
     model = build_model(config, species)
-    if config["output"].get("export"):
+    output = pathlib.Path(config["output"]["dir"])
+    target = _export_target(config["output"].get("export"), output)
+    if target is not None:
         # Fail now rather than after the last epoch.
-        from arrayff.io.export import exportable_component
+        from arrayff.io.export import export_targets
 
-        exportable_component(model)
+        export_targets(model, target)
     # Every epoch visits the same structures: build their tables once.
     model.cache_structures(len(train_set) + len(valid_set))
     optimizer = _optimizer(model, options)
     lbfgs = options["optimizer"] == "lbfgs"
 
-    output = pathlib.Path(config["output"]["dir"])
     output.mkdir(parents=True, exist_ok=True)
     (output / "config.json").write_text(json.dumps(config, indent=1))
     start, best, stale = 0, math.inf, 0
@@ -546,14 +573,10 @@ def train(
         "checkpoints": [str(output / "best.pt"), str(output / "last.pt")],
         "exported": [],
     }
-    target = config["output"].get("export")
-    if target and (output / "best.pt").exists():
+    if target is not None and (output / "best.pt").exists():
         from arrayff.io.export import export
 
         best_model, _ = model_from_checkpoint(output / "best.pt")
-        path = pathlib.Path(target)
-        if not path.is_absolute():
-            path = output / path
-        summary["exported"] = [str(p) for p in export(best_model, path)]
+        summary["exported"] = [str(p) for p in export(best_model, target)]
         _log(f"exported {', '.join(summary['exported'])}", stream)
     return summary

@@ -72,8 +72,12 @@ def torsions(
     sin_jkl = do("sqrt", 1.0 - cos_jkl * cos_jkl)
 
     r_jk2 = _dot(d_jk, d_jk)
-    unnorm_cos = -_dot(d_ji, d_jk) * _dot(d_jk, d_kl) + r_jk2 * _dot(d_ji, d_kl)
-    unnorm_sin = -do("sqrt", r_jk2) * _dot(d_ji, _cross(d_jk, d_kl))
+    ac, cb, ab = _dot(d_ji, d_jk), _dot(d_jk, d_kl), _dot(d_ji, d_kl)
+    r_jk = do("sqrt", r_jk2)
+    cross_jk_kl = _cross(d_jk, d_kl)
+    triple = _dot(d_ji, cross_jk_kl)
+    unnorm_cos = -ac * cb + r_jk2 * ab
+    unnorm_sin = -r_jk * triple
     norm2 = unnorm_cos * unnorm_cos + unnorm_sin * unnorm_sin
     degenerate = norm2 < 1e-30
     cos_omega = do(
@@ -95,9 +99,19 @@ def torsions(
 
     si, sj = species[quads.i], species[quads.j]
     sk, sl = species[quads.k], species[quads.l]
+    # One flat index into the (S, S, S, S) tables, each gathered once.
+    # The tables span the species of ``system`` (a static numpy array, so
+    # the size stays a Python int under tracing).
+    size = len(system.elements)
+    flat = ((si * size + sj) * size + sk) * size + sl
+    gathered: dict[str, Any] = {}
 
     def parameter(name: str) -> Any:
-        return table[name][si, sj, sk, sl]
+        value = gathered.get(name)
+        if value is None:
+            value = do("reshape", table[name], (-1,))[flat]
+            gathered[name] = value
+        return value
 
     exp_tor1 = do(
         "exp", parameter("p_tor1") * (2.0 - state.bo_pi[c] - f11) ** 2
@@ -195,12 +209,9 @@ def torsions(
         live = do("where", degenerate, 0.0, g_omega)
         g_uc = live * unnorm_sin * unnorm_sin * inv3
         g_us = -live * unnorm_cos * unnorm_sin * inv3
-        ac, cb, ab = _dot(d_ji, d_jk), _dot(d_jk, d_kl), _dot(d_ji, d_kl)
-        r_jk = do("sqrt", r_jk2)
-        triple = _dot(d_ji, _cross(d_jk, d_kl))
         g_ji = g_ji + g_uc[:, None] * (
             -cb[:, None] * d_jk + r_jk2[:, None] * d_kl
-        ) + (-g_us * r_jk)[:, None] * _cross(d_jk, d_kl)
+        ) + (-g_us * r_jk)[:, None] * cross_jk_kl
         g_kl = g_kl + g_uc[:, None] * (
             -ac[:, None] * d_jk + r_jk2[:, None] * d_ji
         ) + (-g_us * r_jk)[:, None] * _cross(d_ji, d_jk)

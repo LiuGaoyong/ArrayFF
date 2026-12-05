@@ -51,7 +51,10 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument("--optimizer", choices=("adam", "lbfgs"))
     train.add_argument("--device")
     train.add_argument("--out", help="output directory (default: run)")
-    train.add_argument("--export", help="file written from best.pt at the end")
+    train.add_argument(
+        "--export",
+        help="file or directory written from best.pt at the end",
+    )
     train.add_argument("--resume", help="checkpoint to continue from")
     train.add_argument(
         "--set",
@@ -70,9 +73,28 @@ def _parser() -> argparse.ArgumentParser:
     export = commands.add_parser("export", help="write trained parameters")
     export.add_argument("checkpoint")
     export.add_argument(
-        "--out", required=True, help=".ffield, .meam, .uf3 or .json"
+        "--out",
+        required=True,
+        action="append",
+        help=(
+            "file (.ffield, .meam, .uf3 or .json), directory (one file per "
+            "trainable component), or COMPONENT=FILE (repeatable)"
+        ),
     )
     return parser
+
+
+def _export_path(values: list[str]) -> Any:
+    """``--out`` values as one path or a ``{component: file}`` dict."""
+    pairs = [v.partition("=") for v in values]
+    if len(values) == 1 and not pairs[0][1]:
+        return values[0]
+    if not all(sep and name and path for name, sep, path in pairs):
+        raise ValueError(
+            "several --out values must all be COMPONENT=FILE, got "
+            f"{values}"
+        )
+    return {name.strip(): path for name, _, path in pairs}
 
 
 def _species(text: str | None) -> list[int] | None:
@@ -129,7 +151,7 @@ def _export(args: argparse.Namespace) -> int:
     from arrayff.io.export import export
 
     model, _ = model_from_checkpoint(args.checkpoint)
-    for path in export(model, args.out):
+    for path in export(model, _export_path(args.out)):
         print(path)
     return 0
 

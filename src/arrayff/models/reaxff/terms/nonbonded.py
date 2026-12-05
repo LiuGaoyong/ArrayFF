@@ -3,11 +3,16 @@
 Follows LAMMPS ``reaxff_nonbonded.cpp``.  The Coulomb constant
 ``C_ele = 332.06371`` kcal/mol A/e^2 and the eV to kcal/mol factor 23.02 of
 the polarization energy are the values LAMMPS uses.
+
+The taper radii ``swa``/``swb`` are plain floats for :class:`ReaxFF` (the
+taper of :func:`~arrayff.core.switching.reaxff_taper`) and backend scalars
+when they are trained; :func:`taper` then evaluates the same polynomial with
+array-valued radii so the energy is differentiable by them.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 from arrayff.core.dispatch import do
 from arrayff.core.switching import reaxff_taper
@@ -16,23 +21,104 @@ from arrayff.models.reaxff.bond_order import Adjoint
 from arrayff.models.reaxff.params import GP
 from arrayff.neighbors.pairs import PairView
 
-__all__ = ["C_ELE", "EV_TO_KCAL", "coulomb", "polarization", "van_der_waals"]
+__all__ = [
+    "C_ELE",
+    "EV_TO_KCAL",
+    "Shielded",
+    "coulomb",
+    "polarization",
+    "shielded",
+    "shielded_slope",
+    "taper",
+    "van_der_waals",
+]
 
 C_ELE = 332.06371
 EV_TO_KCAL = 23.02
 
 
-def _taper(
-    view: PairView, swa: float, swb: float
-) -> tuple[Any, Any, Any]:
+class Shielded(NamedTuple):
+    """Per pair taper and shielded Coulomb kernel ``phi = Tap / D``.
+
+    ``D = (r^3 + gamma_ij^-3)^(1/3)``; ``r`` is replaced by ``swb`` outside
+    the taper, where ``Tap`` and ``phi`` are zero.
+    """
+
+    taper: Any
+    dtaper: Any
+    r: Any
+    denominator: Any
+    phi: Any
+
+
+def _taper_polynomial(r: Any, swa: Any, swb: Any) -> tuple[Any, Any]:
+    """``(Tap, dTap/dr)``; ``swa``/``swb`` may be backend scalars."""
+    if isinstance(swa, float) and isinstance(swb, float):
+        return reaxff_taper(r, swb, swa)
+    a, b = swa, swb
+    d7 = (b - a) ** 7
+    coefficients = [
+        (-35 * a**3 * b**4 + 21 * a**2 * b**5 - 7 * a * b**6 + b**7) / d7,
+        140 * a**3 * b**3 / d7,
+        -210 * (a**3 * b**2 + a**2 * b**3) / d7,
+        140 * (a**3 * b + 3 * a**2 * b**2 + a * b**3) / d7,
+        -35 * (a**3 + 9 * a**2 * b + 9 * a * b**2 + b**3) / d7,
+        84 * (a**2 + 3 * a * b + b**2) / d7,
+        -70 * (a + b) / d7,
+        20 / d7,
+    ]
+    value = coefficients[7] * r + coefficients[6]
+    derivative = 7 * coefficients[7] * r + 6 * coefficients[6]
+    for power in (5, 4, 3, 2, 1):
+        value = value * r + coefficients[power]
+        derivative = derivative * r + power * coefficients[power]
+    value = value * r + coefficients[0]
+    return value, derivative
+
+
+def taper(view: PairView, swa: Any, swb: Any) -> tuple[Any, Any, Any]:
     """``(r, Tap, dTap/dr)`` with both zero outside ``(0, swb)``."""
     inside = do("logical_and", view.r < swb, view.r > 0.0)
     r = do("where", inside, view.r, swb)
-    value, slope = reaxff_taper(r, swb, swa)
+    value, slope = _taper_polynomial(r, swa, swb)
     return (
         r,
         do("where", inside, value, 0.0),
         do("where", inside, slope, 0.0),
+    )
+
+
+def shielded(
+    system: System,
+    view: PairView,
+    params: dict[str, Any],
+    tapered: tuple[Any, Any, Any],
+) -> Shielded:
+    """The shielded kernel of every pair (Coulomb energy and charge solve).
+
+    Same expressions as
+    :class:`~arrayff.models.electrostatics.kernels.ReaxFFShieldedKernel`.
+    """
+    gamma = params["atom"]["gamma"]
+    si = view.gather_i(system.species)
+    sj = view.gather_j(system.species)
+    r, value, slope = tapered
+    screening = (gamma[si] * gamma[sj]) ** -1.5
+    denominator = (r * r * r + screening) ** (1.0 / 3.0)
+    return Shielded(
+        taper=value,
+        dtaper=slope,
+        r=r,
+        denominator=denominator,
+        phi=value / denominator,
+    )
+
+
+def shielded_slope(kernel: Shielded) -> Any:
+    """``d phi / dr`` of every pair."""
+    inverse = 1.0 / kernel.denominator
+    return kernel.dtaper * inverse - kernel.taper * kernel.r * kernel.r * (
+        inverse**4
     )
 
 
@@ -41,16 +127,22 @@ def van_der_waals(
     view: PairView,
     params: dict[str, Any],
     *,
-    swa: float,
-    swb: float,
+    swa: Any,
+    swb: Any,
     vdw_type: int,
     adjoint: Adjoint | None = None,
+    tapered: tuple[Any, Any, Any] | None = None,
 ) -> Any:
-    """Morse-type van der Waals (optionally shielded) plus inner wall."""
+    """Morse-type van der Waals (optionally shielded) plus inner wall.
+
+    ``tapered`` is :func:`taper` of ``view`` when the caller shares it.
+    """
     pair, gp = params["pair"], params["gp"]
     si = view.gather_i(system.species)
     sj = view.gather_j(system.species)
-    r, taper, dtaper = _taper(view, swa, swb)
+    if tapered is None:
+        tapered = taper(view, swa, swb)
+    r, value, dvalue = tapered
     alpha = pair["alpha"][si, sj]
     r_vdw = pair["r_vdW"][si, sj]
     if vdw_type in (1, 3):
@@ -77,36 +169,27 @@ def van_der_waals(
         energy = energy + core
         slope = slope - acore / safe_rcore * core
     if adjoint is not None:
-        adjoint.add("edge_r", 0.5 * (dtaper * energy + taper * slope))
-    return 0.5 * do("sum", taper * energy)
+        adjoint.add("edge_r", 0.5 * (dvalue * energy + value * slope))
+    return 0.5 * do("sum", value * energy)
 
 
 def coulomb(
     system: System,
     view: PairView,
-    params: dict[str, Any],
     charges: Any,
+    kernel: Shielded,
     *,
-    swa: float,
-    swb: float,
     adjoint: Adjoint | None = None,
 ) -> Any:
     """Shielded, tapered Coulomb energy of the equilibrated charges.
 
-    The derivative is taken at fixed charges (Hellmann-Feynman).
+    The derivative added to ``adjoint`` is taken at fixed charges
+    (Hellmann-Feynman); the charge response is added by the model.
     """
-    gamma = params["atom"]["gamma"]
-    si = view.gather_i(system.species)
-    sj = view.gather_j(system.species)
-    r, taper, dtaper = _taper(view, swa, swb)
-    screening = (gamma[si] * gamma[sj]) ** -1.5
-    denominator = (r * r * r + screening) ** (1.0 / 3.0)
     qq = view.gather_i(charges) * view.gather_j(charges)
     if adjoint is not None:
-        inverse = 1.0 / denominator
-        slope = dtaper * inverse - taper * r * r * inverse**4
-        adjoint.add("edge_r", 0.5 * C_ELE * qq * slope)
-    return 0.5 * C_ELE * do("sum", qq * taper / denominator)
+        adjoint.add("edge_r", 0.5 * C_ELE * qq * shielded_slope(kernel))
+    return 0.5 * C_ELE * do("sum", qq * kernel.taper / kernel.denominator)
 
 
 def polarization(system: System, params: dict[str, Any], charges: Any) -> Any:

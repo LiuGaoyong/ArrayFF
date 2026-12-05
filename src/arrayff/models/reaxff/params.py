@@ -212,35 +212,42 @@ def bond_radius(
     least ``bo_cut`` (and ``r <= bond_cut``); the uncorrected bond order
     decreases with distance, so the radius is found by bisection.
     """
-    size = pair["r_s"].shape[0]
-    radius = np.full((size, size), float(bond_cut))
+    terms = []
+    for flag, r0, p1, p2, scale in (
+        ("has_sigma", "r_s", "p_bo1", "p_bo2", 1.0 + bo_cut),
+        ("has_pi", "r_p", "p_bo3", "p_bo4", 1.0),
+        ("has_pipi", "r_pp", "p_bo5", "p_bo6", 1.0),
+    ):
+        has = np.asarray(pair[flag], dtype=bool)
+        safe_r0 = np.where(has, np.asarray(pair[r0], dtype=float), 1.0)
+        terms.append(
+            (
+                has,
+                np.where(has, np.asarray(pair[p1], dtype=float), 0.0),
+                np.where(has, np.asarray(pair[p2], dtype=float), 1.0),
+                safe_r0,
+                scale,
+            )
+        )
 
-    def raw(r: float, a: int, b: int) -> float:
-        total = 0.0
-        for flag, r0, p1, p2, scale in (
-            ("has_sigma", "r_s", "p_bo1", "p_bo2", 1.0 + bo_cut),
-            ("has_pi", "r_p", "p_bo3", "p_bo4", 1.0),
-            ("has_pipi", "r_pp", "p_bo5", "p_bo6", 1.0),
-        ):
-            if pair[flag][a, b]:
-                total += scale * np.exp(
-                    pair[p1][a, b] * (r / pair[r0][a, b]) ** pair[p2][a, b]
-                )
+    def raw(r: np.ndarray) -> np.ndarray:
+        """Uncorrected bond order of every species pair at distances ``r``."""
+        total = np.zeros_like(r)
+        for has, p1, p2, r0, scale in terms:
+            value = scale * np.exp(p1 * (r / r0) ** p2)
+            total = total + np.where(has, value, 0.0)
         return total
 
-    for a in range(size):
-        for b in range(size):
-            if raw(bond_cut, a, b) >= bo_cut:
-                continue
-            low, high = 1e-3, float(bond_cut)
-            if raw(low, a, b) < bo_cut:
-                radius[a, b] = 0.0
-                continue
-            for _ in range(80):
-                middle = 0.5 * (low + high)
-                if raw(middle, a, b) >= bo_cut:
-                    low = middle
-                else:
-                    high = middle
-            radius[a, b] = high
-    return radius
+    shape = np.shape(pair["r_s"])
+    far = raw(np.full(shape, float(bond_cut))) >= bo_cut
+    near = raw(np.full(shape, 1e-3)) >= bo_cut
+    # Bisection of every pair at once.
+    low = np.full(shape, 1e-3)
+    high = np.full(shape, float(bond_cut))
+    for _ in range(80):
+        middle = 0.5 * (low + high)
+        bonded = raw(middle) >= bo_cut
+        low = np.where(bonded, middle, low)
+        high = np.where(bonded, high, middle)
+    radius = np.where(near, high, 0.0)
+    return np.where(far, float(bond_cut), radius)

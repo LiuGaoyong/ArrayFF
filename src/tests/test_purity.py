@@ -21,6 +21,7 @@ KERNEL_FUNCTIONS = {
     "_pairs",
     "_eam_terms",
     "_emt_terms",
+    "_gamma1_gamma2",
     "pair_view",
     "lattice_shift",
     "graph_sum",
@@ -60,8 +61,9 @@ KERNEL_FUNCTIONS = {
     "coulomb",
     "polarization",
     "energy_terms",
-    "_rose",
     "_g",
+    "_screening",
+    "_reference_density",
     "_beta",
     "_cutoff_terms",
     "_g_terms",
@@ -72,7 +74,7 @@ KERNEL_FUNCTIONS = {
     "_switch_terms",
     "_screening_terms",
     "_screening_gradient",
-    "_meam_gradient",
+    "_meam_terms",
 }
 #: Kernels must exist in each of these modules (guards against renames).
 EXPECTED = {
@@ -99,7 +101,7 @@ EXPECTED = {
     },
     "models/reaxff/terms/angles.py": {"valence_angles", "_angle_backward"},
     "models/reaxff/terms/torsions.py": {"torsions"},
-    "models/meam/meam.py": {"_rose", "_g", "per_atom_energy"},
+    "models/meam/meam.py": {"_meam_terms", "_g", "per_atom_energy"},
     "models/electrostatics/kernels.py": {"full", "remainder", "_beta"},
 }
 ROOT = pathlib.Path(__file__).parents[1] / "arrayff"

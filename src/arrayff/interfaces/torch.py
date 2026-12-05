@@ -39,7 +39,12 @@ from arrayff.models.registry import (
     route_kwargs,
 )
 
-__all__ = ["TorchModel"]
+__all__ = ["TorchCompileWarning", "TorchModel"]
+
+
+class TorchCompileWarning(UserWarning):
+    """``torch.compile`` failed; the kernel named in the message runs
+    eagerly.  Silence it with ``warnings.filterwarnings``."""
 
 
 class TorchModel(nn.Module):
@@ -57,6 +62,14 @@ class TorchModel(nn.Module):
     frozen:
         Component names that run as plain potentials (not trained) even if
         they have a torch module.
+    compile:
+        Run each component's ``analytic`` and ``total_energy`` kernels
+        through ``torch.compile`` (``dynamic=True``; a dictionary is passed
+        on as options).  The first call of a kernel compiles it, which can
+        take tens of seconds.  When compiling or running a compiled kernel
+        fails, that kernel runs eagerly from then on and a
+        :class:`TorchCompileWarning` names it.  Stress by autodiff always
+        runs eagerly.
     **kwargs:
         Shared options and ``name={...}`` component options, as for
         :func:`arrayff.models.registry.build_potential`.
@@ -70,10 +83,16 @@ class TorchModel(nn.Module):
         dtype: torch.dtype = torch.float64,
         device: Any = None,
         frozen: Sequence[str] = (),
+        compile: bool | dict[str, Any] = False,
         **kwargs: Any,
     ) -> None:
         super().__init__()
         self.spec = spec
+        self.compile_options: dict[str, Any] | None = None
+        if compile is not False:
+            extra = compile if isinstance(compile, dict) else {}
+            self.compile_options = {"dynamic": True, **extra}
+        self._kernels: dict[tuple[int, str], Any] = {}
         self.names = parse_spec(spec)
         frozen_names = set(parse_spec("+".join(frozen))) if frozen else set()
         if not frozen_names <= set(self.names):
@@ -175,6 +194,49 @@ class TorchModel(nn.Module):
             return False
         return True
 
+    def _kernel(self, component: Any, method: str) -> Any:
+        """``component.<method>``, compiled when ``compile`` is on."""
+        eager = getattr(component, method)
+        if self.compile_options is None:
+            return eager
+        key = (id(component), method)
+        kernel = self._kernels.get(key)
+        if kernel is None:
+            kernel = self._compiled(component, method, eager)
+            self._kernels[key] = kernel
+        return kernel
+
+    def _compiled(self, component: Any, method: str, eager: Any) -> Any:
+        label = f"{type(component).__name__}.{method}"
+
+        def fall_back(exc: BaseException) -> None:
+            import warnings
+
+            warnings.warn(
+                f"torch.compile of {label} failed ({type(exc).__name__}: "
+                f"{exc}); running it eagerly",
+                TorchCompileWarning,
+                stacklevel=4,
+            )
+            self._kernels[(id(component), method)] = eager
+
+        try:
+            compiled = torch.compile(eager, **(self.compile_options or {}))
+        except Exception as exc:  # noqa: BLE001 - any failure falls back
+            fall_back(exc)
+            return eager
+
+        def run(*args: Any) -> Any:
+            if self._kernels.get((id(component), method)) is eager:
+                return eager(*args)
+            try:
+                return compiled(*args)
+            except Exception as exc:  # noqa: BLE001
+                fall_back(exc)
+                return eager(*args)
+
+        return run
+
     # -- evaluation ------------------------------------------------------------
     def forward(
         self,
@@ -242,7 +304,9 @@ class TorchModel(nn.Module):
             ):
                 if analytic:
                     wanted = want + ("charges",) * produces
-                    out = component.analytic(system, nbrs, params, wanted)
+                    out = self._kernel(component, "analytic")(
+                        system, nbrs, params, wanted
+                    )
                     e_parts.append(out["energy"])
                     if forces:
                         f_parts.append(out["forces"])
@@ -266,7 +330,9 @@ class TorchModel(nn.Module):
                     )(system.positions, strain)
                     strain_parts.append((component, system, strain))
                 else:
-                    energy = component.total_energy(system, nbrs, params)
+                    energy = self._kernel(component, "total_energy")(
+                        system, nbrs, params
+                    )
                 e_parts.append(energy)
                 autodiff_total = (
                     energy.sum()

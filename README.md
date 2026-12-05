@@ -223,9 +223,12 @@ the per-atom spring and self-curvature, charges solved exactly at each
 step); the energy is then rebuilt on the backend
 with the charges and shells held fixed, so `method="autodiff"` forces and
 stress are exact (envelope theorem) and agree with the analytic ones to
-1e-9 on clusters and periodic cells. The relaxation dominates the cost: on
-a 16-atom periodic cell the relaxation takes about 50 ms and energy, forces
-and stress together 56 ms on NumPy.
+1e-9 on clusters and periodic cells. One relaxation sets up the Ewald
+lattice and the core-core block of the Coulomb matrix once and updates
+only the shell columns at each line-search point; the set-up is kept
+while the cell and the parameters are unchanged. On a 16-atom periodic
+cell the relaxation takes about 21 ms and energy, forces and stress
+together 26 ms on NumPy.
 
 ## Monte Carlo
 
@@ -303,14 +306,18 @@ All modules follow `module.to(device, dtype)`.
 
 Notes on the trainable modules:
 
-- `PQEqTorch` trains `chi`, `J` and `K_s`. The energy gradient with respect
-  to them is exact (envelope theorem). With `implicit=True` (default) the
-  forces and stress are also differentiable through the relaxed charges
-  and shells: the sensitivity `d(q, u)/d(theta)` is solved from the
-  bordered Hessian system (total charge fixed), which matches central
-  differences that re-relax at every step. It builds a dense `4N x 4N`
-  Hessian per structure while gradients are enabled, so it suits small
-  training structures. With `implicit=False` the force gradients with
+- `PQEqTorch` trains `chi`, `J`, `K_s` and the Gaussian `radius`. The
+  energy gradient with respect to them is exact (envelope theorem). With
+  `implicit=True` (default) the forces and stress are also differentiable
+  through the relaxed charges and shells: the sensitivity
+  `d(q, u)/d(theta)` is solved from the bordered Hessian system (total
+  charge fixed), which matches central differences that re-relax at every
+  step. `implicit_solver="auto"` (default) builds the dense `4N x 4N`
+  Hessian while `4N <= implicit_dense_max_size` (default 128, the measured
+  crossover on CPU float64) and above that solves with MINRES on
+  Hessian-vector products, one column per parameter (the projected Hessian
+  is indefinite, so CG does not apply); `"dense"` or `"minres"` forces one
+  of them. With `implicit=False` the force gradients with
   respect to these parameters are zero (forces do not depend on them at
   fixed `q`, `u`); `arrayff train` warns in that case when the force
   weight is positive.
@@ -323,21 +330,39 @@ Notes on the trainable modules:
 - `ReaxFFTorch(ffield, species, trainable=...)` trains the entries of the
   `ffield` file itself (sections `general`, `atom`, `bond`, `offdiag`,
   `angle`, `torsion`, `hbond`); the expanded tables are rebuilt from them
-  in torch on every call. Masses, hydrogen-bond types, which interactions
-  exist, and the general parameters read as constants (`swa`, `swb`, the
-  bond-order cutoff, the triple-bond switch) stay fixed. `as_parameters()`
-  returns a `ReaxFFParameters`.
+  in torch on every call, including the taper radii `swa`/`swb` and the
+  bond-order cutoff. Bond radii and the neighbour cutoff follow the current
+  parameters: the cached bond topology and neighbour table are rebuilt when
+  a radius moves past the reach they were built with (`skin`). Gradients
+  with respect to `swa`/`swb` include the charge response only with
+  `charge_response="relaxed"`. `as_parameters()` returns a
+  `ReaxFFParameters`.
+- `EMTTorch(species, parameters=None)` trains the seven EMT parameters per
+  element (`E0`, `s0`, `V0`, `eta2`, `kappa`, `lambda`, `n0`; log
+  parametrised, `E0 < 0`); the cutoff stays at the initial table.
+  `as_parameters()` and `as_potential()` return the trained table and an
+  `EMT(parameters=...)`.
+- `TorchModel(..., compile=True)` (or a dict of `torch.compile` options)
+  compiles the `analytic` and `total_energy` kernels with `torch.compile`
+  (`dynamic=True`). It falls back to eager with one `TorchCompileWarning`
+  when compilation fails. The first call compiles each kernel, which took
+  about 30 s per kernel on CPU in the tests.
 
 `arrayff.io.export.export(model, path)` writes the parameters of a trained
-module (or of a `TorchModel` with one trainable component) in the format of
-the suffix:
+module or `TorchModel`. `path` is a file, a directory (existing, ending in
+`/` or without a suffix; one `<component><suffix>` file per trainable
+component, `.ffield` for ReaxFF, `.library` for MEAM, `.uf3` for UF2/UF3,
+`.json` otherwise) or a `{component: file}` dict. A single file needs
+exactly one trainable component. It returns the written paths;
+`export_targets(model, path)` checks the plan without writing. The format
+follows the suffix:
 
 | Suffix | Content |
-|---|---|
+| --- | --- |
 | `.ffield` / `.reax` | ReaxFF force field |
 | `.meam` / `.library` | MEAM library, plus `<stem>.params.meam` |
 | `.uf3` | UF2/UF3 LAMMPS table |
-| `.json` | UF2/UF3 coefficients, or per element LJ, Morse, LJ 9-3, QEq (`chi`, `J`), EEM (`chi`, `eta`) and PQEq (`chi`, `J`, `K_s`, `radius`, `Z`) parameters |
+| `.json` | UF2/UF3 coefficients, or per element LJ, Morse, LJ 9-3, QEq (`chi`, `J`), EEM (`chi`, `eta`), PQEq (`chi`, `J`, `K_s`, `radius`, `Z`) and EMT parameters (read back with `EMT(**read_emt_json(path))`) |
 
 Every format is read back in the tests and reproduces the trained energy;
 the exported MEAM files are also run through LAMMPS `pair_style meam`.
@@ -354,6 +379,8 @@ arrayff train config.toml --set train.epochs=200 --set train.lr=1e-3
 arrayff train --spec lj --data train.extxyz --epochs 50
 arrayff eval  run/best.pt --data test.extxyz
 arrayff export run/best.pt --out trained.json
+arrayff export run/best.pt --out lj=lj.json --out qeq=qeq.json
+arrayff train --spec emt --data train.extxyz --export run/params/
 ```
 
 ```toml
@@ -388,7 +415,11 @@ device = "cpu"
 [output]
 dir = "run/"
 export = "trained.ffield"       # written from best.pt, inside dir
+# export = {reaxff = "a.ffield", qeq = "b.json"}   # several components
 ```
+
+With two trainable components and a single export file, `arrayff train`
+stops before the first epoch.
 
 - Precedence: defaults, the TOML file, the flags (`--spec`, `--data`,
   `--epochs`, `--lr`, ...), then `--set section.key=value`, which takes
@@ -454,7 +485,7 @@ checked against the NumPy result.
 | `QEq` / `EEM` (cluster / periodic) | yes | yes | yes | yes, envelope theorem | yes, frozen or relaxed charges | `QEqTorch` / `EEMTorch` |
 | `PQEq` | yes | yes | yes | yes, envelope theorem | yes, fixed relaxed charges and shells | `PQEqTorch` |
 | `UF2` / `UF3` | yes | yes | yes | yes | yes | `UF2Torch` / `UF3Torch` |
-| `ReaxFF` | yes | yes | yes | yes, fixed charges | yes | `ReaxFFTorch` |
+| `ReaxFF` | yes | yes | yes | yes, frozen or relaxed charges | yes | `ReaxFFTorch` |
 | `CompositePotential` | yes | yes | yes | sum of components | sum of components | - |
 
 - `method="auto"` (default) uses closed-form derivatives when the model
@@ -462,6 +493,13 @@ checked against the NumPy result.
   is the closed-form path and raises `ScopeError` when the model has none.
   For QEq, the analytic forces and stress equal the relaxed-charge result to
   solver accuracy, because the charge-response term vanishes at the minimum.
+  ReaxFF is different: its charges minimise the EEM energy with
+  `ke = 14.4` while the ReaxFF Coulomb and polarisation energies use
+  `332.06371 kcal/mol` and `23.02` (as in LAMMPS), so the response term
+  does not vanish (about 5e-3 eV/A on ethanol). `charge_response="frozen"`
+  (default) drops it, like LAMMPS `fix qeq/reaxff`;
+  `charge_response="relaxed"` adds it through one adjoint solve, and the
+  forces and stress then match finite differences of the energy.
 - `method="autodiff"` uses autograd for NumPy (optional extra
   `arrayff[autograd]`), `torch.func` for PyTorch and `jax.grad` for JAX.
   Stress is the derivative with respect to a homogeneous strain; when
@@ -482,6 +520,46 @@ gives the same numbers:
 | JAX | compiled (`jax.jit`) | compiled `value_and_grad` | compiled with forces (one pass), eager alone |
 
 For QEq, `jit` applies to the analytic path only.
+
+## Performance
+
+Timings measured once, not checked by the tests (float64, warm caches,
+Apple M-series CPU, best of 7; the machine was loaded, so expect about
+10 % scatter):
+
+| System | Path | Time |
+|---|---|---|
+| ReaxFF ethanol, 9 atoms, NumPy | energy + forces, analytic | 1.5 ms (1.9x energy) |
+| ReaxFF ethanol, 243 atoms, NumPy | energy + forces, analytic | 22 ms (1.6x energy) |
+| ReaxFF ethanol, 9 atoms, PyTorch | energy + forces, analytic | 2.9 ms |
+| ReaxFF ethanol, 243 atoms, PyTorch | energy + forces, analytic | 20 ms |
+| ReaxFF ethanol, 243 atoms, NumPy | energy + forces, `method="autodiff"` | 33 ms |
+| ReaxFF ethanol, 9 atoms, PyTorch `jit=True` | energy + forces + stress, autodiff | 2.7 ms |
+| PQEq 16-atom periodic cell, NumPy | energy + forces + stress | 26 ms |
+
+`do` calls with plain NumPy arrays skip autoray and go to a cached NumPy
+function. Under autograd, the backward of an integer gather uses
+`bincount` instead of `np.add.at` (registered once per process). For
+molecular dynamics, prefer the PyTorch backend with `jit=True`.
+
+## Limitations
+
+- **ReaxFF**: the triple-bond switch (an integer), masses, hydrogen-bond
+  types and which interactions exist stay as in the initial force field
+  during training. Each term computes its energy and its closed-form
+  derivative side by side; `test_analytic_terms_match_autodiff` catches a
+  change made to only one of them.
+- **MEAM**: `ibar=3` and `ibar=-5` are checked against autodiff only, not
+  LAMMPS.
+- **PQEq**: `relax(tol=1e-12)` is limited by float64; on some structures the
+  shell gradient stalls between 1e-12 and 5e-12. Some clusters in an
+  external field do not converge with the default parameters. The dense
+  versus MINRES threshold of the implicit sensitivity depends on the
+  hardware.
+- **EMT**: the cutoff is set by the largest `s0` of the table, so a custom
+  table with fewer elements has a smaller cutoff than ASE's full table.
+- **`TorchModel(compile=True)`**: compilation takes tens of seconds per
+  kernel; its run-time speed-up has not been measured.
 
 ## Tests and benchmarks
 

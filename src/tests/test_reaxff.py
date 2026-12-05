@@ -361,6 +361,15 @@ def _perturbed_module(**kwargs):
     return module
 
 
+def test_reaxff_torch_rejects_unknown_elements():
+    pytest.importorskip("torch")
+    from arrayff.models.reaxff._torch import ReaxFFTorch
+
+    module = ReaxFFTorch(FFIELD, [1, 8])
+    with pytest.raises(ValueError, match="built for elements"):
+        module.evaluate(_atoms("ch3ch2oh"), properties=("energy",))
+
+
 def test_reaxff_torch_untrained_matches_reaxff():
     pytest.importorskip("torch")
     from arrayff.models.reaxff._torch import ReaxFFTorch
@@ -443,3 +452,196 @@ def test_reaxff_torch_parameter_gradients_match_finite_differences():
             ), (name, index)
             checked += abs(numeric) > 1e-6
     assert checked >= 15
+
+
+def _finite_difference(calc, atoms, step=1e-5):
+    """Forces and stress of ``calc.energy`` by central differences."""
+    forces = np.zeros((len(atoms), 3))
+    for atom in range(len(atoms)):
+        for axis in range(3):
+            moved = []
+            for sign in (1.0, -1.0):
+                trial = atoms.copy()
+                trial.positions[atom, axis] += sign * step
+                moved.append(calc.energy(trial))
+            forces[atom, axis] = -(moved[0] - moved[1]) / (2.0 * step)
+    stress = np.zeros((3, 3))
+    cell = atoms.cell.array.copy()
+    for i in range(3):
+        for j in range(3):
+            moved = []
+            for sign in (1.0, -1.0):
+                deform = np.eye(3)
+                deform[i, j] += sign * step
+                trial = atoms.copy()
+                trial.set_cell(cell @ deform, scale_atoms=True)
+                moved.append(calc.energy(trial))
+            stress[i, j] = (moved[0] - moved[1]) / (2.0 * step)
+    return forces, stress / atoms.get_volume()
+
+
+def test_full_charge_response_matches_finite_differences():
+    """``charge_response="relaxed"``: exact derivatives of the energy."""
+    calc = ReaxFF(FFIELD, charge_response="relaxed", skin=0.0)
+    atoms = _perturbed("ch3ch2oh", 1.0, 4)
+    atoms.set_cell(np.eye(3) * 9.0, scale_atoms=False)
+    atoms.center()
+    result = calc.evaluate(
+        atoms, properties=("energy", "forces", "stress"), method="analytic"
+    )
+    forces, stress = _finite_difference(calc, atoms)
+    np.testing.assert_allclose(result["forces"], forces, atol=1e-6)
+    np.testing.assert_allclose(result["stress"], stress, atol=1e-6)
+    frozen = ReaxFF(FFIELD, skin=0.0).evaluate(
+        atoms, properties=("energy", "forces")
+    )
+    # Same energy; the frozen forces miss the charge response.
+    assert frozen["energy"] == pytest.approx(result["energy"], abs=1e-12)
+    assert np.abs(frozen["forces"] - forces).max() > 1e-4
+
+
+@pytest.mark.parametrize("backend", ["numpy", "torch"])
+def test_full_charge_response_analytic_matches_autodiff(backend):
+    pytest.importorskip("autograd" if backend == "numpy" else backend)
+    calc = ReaxFF(FFIELD, charge_response="relaxed", backend=backend)
+    atoms = _perturbed("mixture", 1.0, 1)
+    props = ("energy", "forces", "stress", "charges")
+    analytic = calc.evaluate(atoms, properties=props, method="analytic")
+    autodiff = calc.evaluate(atoms, properties=props, method="autodiff")
+    for key in props:
+        np.testing.assert_allclose(
+            analytic[key], autodiff[key], atol=1e-9, err_msg=key
+        )
+
+
+def test_frozen_charge_response_is_the_default():
+    atoms = _perturbed("hcooh", 1.0, 2)
+    props = ("energy", "forces", "stress", "charges")
+    default = ReaxFF(FFIELD).evaluate(atoms, properties=props)
+    frozen = ReaxFF(FFIELD, charge_response="frozen").evaluate(
+        atoms, properties=props
+    )
+    for key in props:
+        np.testing.assert_array_equal(default[key], frozen[key])
+    with pytest.raises(ValueError, match="charge_response"):
+        ReaxFF(FFIELD, charge_response="partial")
+
+
+def test_full_charge_response_through_the_registry():
+    atoms = _atoms("water_dimer")
+    model = build_potential(
+        "reaxff", ffield=str(FFIELD), charge_response="relaxed"
+    )
+    assert model.charge_response == "relaxed"
+    assert model.energy(atoms) == pytest.approx(
+        float(REFERENCE["water_dimer_energy"]), abs=1e-9
+    )
+
+
+def test_reaxff_torch_full_charge_response():
+    pytest.importorskip("torch")
+    from arrayff.models.reaxff._torch import ReaxFFTorch
+
+    atoms = _atoms("water_dimer")
+    props = ("energy", "forces")
+    expected = ReaxFF(FFIELD, charge_response="relaxed").evaluate(
+        atoms, properties=props
+    )
+    module = ReaxFFTorch(FFIELD, [1, 8], charge_response="relaxed")
+    for method in ("analytic", "autodiff"):
+        result = module.evaluate(atoms, properties=props, method=method)
+        assert result["energy"] == pytest.approx(
+            expected["energy"], abs=1e-10
+        )
+        np.testing.assert_allclose(
+            result["forces"], expected["forces"], atol=1e-9
+        )
+
+
+def _moved_module(changes, **kwargs):
+    """A ReaxFFTorch module with ``changes`` applied to its parameters."""
+    torch = pytest.importorskip("torch")
+    from arrayff.models.reaxff._torch import _ATOM_TRAINED, ReaxFFTorch
+
+    module = ReaxFFTorch(FFIELD, [1, 6, 8], **kwargs)
+    with torch.no_grad():
+        for section, column, factor, shift in changes:
+            parameter = module.ffield_params[section]
+            if section == "atom":
+                column = _ATOM_TRAINED.index(column)
+                parameter[:, column] = parameter[:, column] * factor + shift
+            else:
+                parameter[column] = parameter[column] * factor + shift
+    return module
+
+
+@pytest.mark.parametrize(
+    "case, changes",
+    [
+        # Longer sigma bonds: the bond radius grows past its first value.
+        ("ch3ch2oh", [("atom", "r_s", 1.3, 0.0)]),
+        # A lower bond-order cutoff also reaches further.
+        ("ch3ch2oh", [("general", 29, 0.2, 0.0)]),
+        # A wider taper needs a longer neighbour table.
+        ("mixture", [("general", 12, 1.0, 1.0), ("general", 11, 1.0, 0.5)]),
+    ],
+    ids=["r_s", "bo_cut", "swa_swb"],
+)
+def test_reaxff_torch_follows_moved_parameters(tmp_path, case, changes):
+    """After a large move the module equals a model built from the file."""
+    from arrayff.io.reaxff_ffield import write_ffield
+
+    # No skin: every pair that the move turns into a bond candidate lies
+    # outside the first tables, so a stale cache would show.
+    module = _moved_module([], skin=0.0)
+    atoms = _perturbed(case, 1.0, 5)
+    props = ("energy", "forces")
+    module.evaluate(atoms, properties=props)  # caches the first tables
+    module.load_state_dict(_moved_module(changes).state_dict())
+    path = tmp_path / "moved.ffield"
+    write_ffield(module.as_parameters(), path)
+    expected = ReaxFF(path, skin=0.0).evaluate(atoms, properties=props)
+    result = module.evaluate(atoms, properties=props)
+    assert result["energy"] == pytest.approx(
+        expected["energy"], rel=1e-12, abs=1e-10
+    )
+    np.testing.assert_allclose(result["forces"], expected["forces"], atol=1e-9)
+    fresh = ReaxFF(FFIELD).evaluate(atoms, properties=("energy",))
+    assert abs(fresh["energy"] - expected["energy"]) > 1e-3
+
+
+def test_reaxff_torch_cutoff_gradients_match_finite_differences():
+    """``bo_cut``, ``swa`` and ``swb`` are trainable.
+
+    ``swa``/``swb`` also move the equilibrated charges, so the exact
+    parameter gradient needs ``charge_response="relaxed"``.
+    """
+    import torch
+
+    from arrayff.models.reaxff.params import GP
+
+    module = _moved_module(
+        [("general", GP.swa, 1.0, 0.5)], charge_response="relaxed"
+    )
+    atoms = _perturbed("mixture", 1.0, 6)
+    general = module.ffield_params["general"]
+
+    def energy() -> torch.Tensor:
+        return module(atoms)
+
+    (gradient,) = torch.autograd.grad(energy(), [general])
+    for index in (GP.bo_cut, GP.swa, GP.swb):
+        original = float(general[index].detach())
+        step = 1e-5 * max(1.0, abs(original))
+        values = []
+        for sign in (1.0, -1.0):
+            with torch.no_grad():
+                general[index] = original + sign * step
+            values.append(float(energy().detach()))
+        with torch.no_grad():
+            general[index] = original
+        numeric = (values[0] - values[1]) / (2.0 * step)
+        assert abs(numeric) > 1e-6, index
+        assert float(gradient[index]) == pytest.approx(
+            numeric, rel=1e-5, abs=1e-7
+        ), index

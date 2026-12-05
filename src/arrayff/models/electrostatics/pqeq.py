@@ -152,11 +152,29 @@ def _kernel_derivatives_array(
         -2.0 * beta**2 * gauss - 2.0 * gauss / safe**2 + 2.0 * erf / safe**3
     )
     contact = 2.0 * beta / _SQRT_PI
-    second_contact = -4.0 * beta**3 / (3.0 * _SQRT_PI)
     value = np.where(near, contact, erf / safe)
-    first = np.where(near, 0.0, first)
-    second = np.where(near, second_contact, second)
+    # The closed-form derivatives cancel catastrophically for a shell close
+    # to its core (relative error ~1e-16 / (beta r)^2, i.e. order one at
+    # r ~ 1e-8); below beta r = 0.05 the series of erf(x) / x is used.
+    x2 = (beta * distance) ** 2
+    d1 = np.zeros_like(x2)
+    d2 = np.zeros_like(x2)
+    for n, c in enumerate(_ERF_SERIES):
+        if n == 0:
+            continue
+        d1 = d1 + c * 2 * n * x2 ** (n - 1)
+        d2 = d2 + c * 2 * n * (2 * n - 1) * x2 ** (n - 1)
+    series = x2 < 0.05**2
+    first = np.where(series, contact * beta**2 * distance * d1, first)
+    second = np.where(series, contact * beta**2 * d2, second)
     return value, first, second
+
+
+#: ``erf(x) / x = 2 / sqrt(pi) sum_n c_n x^(2n)``; seven terms reach float64
+#: rounding for ``x < 0.05``.
+_ERF_SERIES = tuple(
+    (-1) ** n / (math.factorial(n) * (2 * n + 1)) for n in range(7)
+)
 
 
 def _smooth_erf_over_r(beta: Any, squared: Any) -> Any:
@@ -267,6 +285,37 @@ class PQEq(Potential[dict[str, Any]]):
         """Forget the per-element tables (call after changing parameters)."""
         self._element_cache = {}
         self._ghost_memo = None
+        self._setup_cache = None
+
+    def _coulomb_setup(self, atoms: Atoms) -> tuple[Any, ...]:
+        """``(kernel, solver, kernel params, pair cutoff, reciprocal)``.
+
+        Depends on the cell, the periodicity and the element radii only, so
+        it is kept until the geometry key changes or :meth:`_invalidate`
+        runs (after a parameter change).  ``ewald_setup`` used to run twice
+        for every 2N-site table.
+        """
+        numbers = np.unique(np.asarray(atoms.numbers))
+        key = (
+            numbers.tobytes(),
+            np.asarray(atoms.cell.array, dtype=float).tobytes(),
+            np.asarray(atoms.pbc, dtype=bool).tobytes(),
+        )
+        cached = getattr(self, "_setup_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        periodic = bool(np.asarray(atoms.pbc).all())
+        kernel = self._kernel(numbers)
+        solver = self._ewald if periodic else self._direct
+        params = {
+            name: np.asarray(value)
+            for name, value in kernel.element_parameters(numbers).items()
+        }
+        cutoff = solver.pair_cutoff(atoms, kernel)
+        reciprocal = solver.prepare(atoms, kernel)
+        setup = (kernel, solver, params, cutoff, reciprocal)
+        self._setup_cache = (key, setup)
+        return setup
 
     def _element_data(self, numbers: np.ndarray) -> dict[str, np.ndarray]:
         numbers = np.asarray(numbers)
@@ -345,21 +394,36 @@ class PQEq(Potential[dict[str, Any]]):
         return result
 
     def _build_ghost(self, atoms: Atoms, displacement: np.ndarray):
-        n = len(atoms)
-        positions, numbers = self._sites(atoms, displacement)
-        ghost = Atoms(
-            numbers=numbers, positions=positions, cell=atoms.cell, pbc=atoms.pbc
+        positions, _ = self._sites(atoms, displacement)
+        kernel, solver, params, cutoff, reciprocal = self._coulomb_setup(atoms)
+        pairs, _, ghost = self._site_pairs(
+            atoms, positions, cutoff, solver.name
         )
-        periodic = bool(np.asarray(atoms.pbc).all())
-        kernel = self._kernel(np.asarray(atoms.numbers))
-        solver = self._ewald if periodic else self._direct
         system = System.from_atoms(ghost)
-        params = {
-            key: np.asarray(value)
-            for key, value in kernel.element_parameters(system.elements).items()
-        }
-        cutoff = solver.pair_cutoff(ghost, kernel)
-        reciprocal = solver.prepare(ghost, kernel)
+        nbrs = Neighbors(pairs=pairs, reciprocal=reciprocal)
+        return system, nbrs, kernel, params, solver
+
+    def _site_pairs(
+        self,
+        atoms: Atoms,
+        positions: np.ndarray,
+        cutoff: float | None,
+        solver_name: str,
+    ) -> tuple[NeighborEdgeList, np.ndarray, Atoms]:
+        """Filtered 2N-site pair table, its pair vectors and the site atoms.
+
+        The table comes from the Verlet cache; the own core-shell pair of
+        every atom (zero shift) and, with a skin, the pairs beyond the
+        cutoff are removed.
+        """
+        n = len(atoms)
+        numbers = np.asarray(atoms.numbers)
+        ghost = Atoms(
+            numbers=np.concatenate([numbers, numbers]),
+            positions=positions,
+            cell=atoms.cell,
+            pbc=atoms.pbc,
+        )
 
         def build(radius: float) -> NeighborEdgeList:
             if cutoff is None:
@@ -382,7 +446,7 @@ class PQEq(Potential[dict[str, Any]]):
             ghost,
             np.inf if cutoff is None else cutoff,
             build,
-            (solver.name,),
+            (solver_name,),
         )
         source = np.asarray(pairs.source)
         target = np.asarray(pairs.target)
@@ -396,14 +460,14 @@ class PQEq(Potential[dict[str, Any]]):
         )
         partner = np.concatenate([np.arange(n) + n, np.arange(n)])
         drop = (partner[source] == target) & np.all(shift == 0, axis=1)
+        vectors = (
+            positions[target]
+            - positions[source]
+            + shift @ np.asarray(atoms.cell.array, dtype=float)
+        )
         if cutoff is not None and self.site_skin > 0.0:
             # The cached table reaches cutoff + skin; pairs beyond the cutoff
             # would make the energy depend on when the table was built.
-            vectors = (
-                positions[target]
-                - positions[source]
-                + shift @ np.asarray(atoms.cell.array, dtype=float)
-            )
             drop |= np.einsum("ij,ij->i", vectors, vectors) > cutoff**2
         if np.any(drop):
             keep = ~drop
@@ -414,8 +478,8 @@ class PQEq(Potential[dict[str, Any]]):
                 shift_y=np.asarray(pairs.shift_y)[keep],
                 shift_z=np.asarray(pairs.shift_z)[keep],
             )
-        nbrs = Neighbors(pairs=pairs, reciprocal=reciprocal)
-        return system, nbrs, kernel, params, solver
+            vectors = vectors[keep]
+        return pairs, vectors, ghost
 
     def _site_table(self, atoms: Atoms, displacement: np.ndarray) -> Neighbors:
         """The 2N-site pair table of :meth:`_ghost`, moved to the backend.
@@ -447,14 +511,20 @@ class PQEq(Potential[dict[str, Any]]):
         ``_pair_beta(a, a) == sqrt(a / 2)``, so it is derived once for the
         whole array and the per-atom kernel derivatives are one batched call.
         """
+        return self._intra_terms(atoms, displacement, nbrs.reciprocal)
+
+    def _intra_terms(
+        self, atoms: Atoms, displacement: np.ndarray, reciprocal: Any
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """:meth:`_intra` given the reciprocal lattice (or ``None``)."""
         data = self._element_data(np.asarray(atoms.numbers))
         alpha = data["alpha"][data["species"]]
         beta = np.sqrt(alpha / 2.0)
         distance = np.linalg.norm(displacement, axis=1)
         value, first, second = _kernel_derivatives_array(beta, distance)
         value = value - 2.0 * beta / _SQRT_PI
-        if nbrs.reciprocal is not None:
-            ewald = np.full_like(beta, float(nbrs.reciprocal.alpha))
+        if reciprocal is not None:
+            ewald = np.full_like(beta, float(reciprocal.alpha))
             w, e1, e2 = _kernel_derivatives_array(ewald, distance)
             value, first, second = value - w, first - e1, second - e2
         return value, first, second
@@ -605,6 +675,240 @@ class PQEq(Potential[dict[str, Any]]):
         energy = self._energy_from(atoms, charges, displacement, coulomb)
         return energy, charges
 
+    def _relax_frame(self, atoms: Atoms) -> dict[str, Any]:
+        """What stays fixed while :meth:`relax` moves only the shells.
+
+        The cores do not move, so the core-core Coulomb block, the charge
+        matrix ``A = J + ke M_cc``, the constraint solve ``A^-1 1`` and the
+        core reciprocal phases are computed once per relax.
+        """
+        n = len(atoms)
+        data = self._element_data(np.asarray(atoms.numbers))
+        species = data["species"]
+        kernel, solver, kparams, cutoff, reciprocal = self._coulomb_setup(
+            atoms
+        )
+        cores = np.asarray(atoms.positions, dtype=float)
+        cell = np.asarray(atoms.cell.array, dtype=float)
+        sites = np.concatenate([species, species])
+        # pair_terms only reads ``reciprocal`` from its Neighbors argument.
+        context = Neighbors(
+            pairs=None,  # type: ignore[arg-type]
+            reciprocal=reciprocal,
+        )
+        pairs, vectors, _ = self._site_pairs(
+            atoms, np.vstack([cores, cores]), cutoff, solver.name
+        )
+        source = np.asarray(pairs.source)
+        target = np.asarray(pairs.target)
+        block = (source < n) & (target < n)
+        coulomb = np.zeros((n, n))
+        if np.any(block):
+            distance = np.linalg.norm(vectors[block], axis=1)
+            phi, _ = solver.pair_terms(
+                distance,
+                sites[source[block]],
+                sites[target[block]],
+                kernel,
+                kparams,
+                context,
+            )
+            np.add.at(coulomb, (source[block], target[block]), phi)
+        frame: dict[str, Any] = {
+            "atoms": atoms,
+            "n": n,
+            "species": species,
+            "sites": sites,
+            "kernel": kernel,
+            "solver": solver,
+            "kparams": kparams,
+            "cutoff": cutoff,
+            "context": context,
+            "cores": cores,
+            "zeta": data["Z"][species],
+            "chi": data["chi"][species],
+            "hardness": data["hardness"][species],
+            "spring": data["spring"][species],
+            "lattice": None,
+        }
+        if reciprocal is not None:
+            alpha = float(reciprocal.alpha)
+            k, _, weight = EwaldSolver._reciprocal(
+                cell, np.asarray(reciprocal.kvectors, dtype=float), alpha
+            )
+            volume = abs(float(np.linalg.det(cell)))
+            phase = cores @ k.T
+            cos, sin = np.cos(phase), np.sin(phase)
+            coulomb += (
+                (cos * weight) @ cos.T + (sin * weight) @ sin.T
+            ) / volume
+            background = np.pi / (volume * alpha * alpha)
+            self_term = 2.0 * alpha / _SQRT_PI
+            coulomb -= background
+            coulomb[np.diag_indices(n)] -= self_term
+            frame["lattice"] = (
+                k, weight, volume, cos, sin, background, self_term
+            )
+        frame["coulomb"] = coulomb
+        matrix = np.diag(frame["hardness"]) + self.ke * coulomb
+        frame["matrix"] = matrix
+        ones = np.ones(n)
+        if self.solver_method == "dense":
+            from scipy.linalg import lu_factor, lu_solve
+
+            # Same bordered system as _equilibrate, factorised once.
+            bordered = np.zeros((n + 1, n + 1))
+            bordered[:n, :n] = matrix
+            bordered[:n, n] = 1.0
+            bordered[n, :n] = 1.0
+            factor = lu_factor(bordered)
+            frame["solve"] = lambda chi: lu_solve(
+                factor, np.concatenate([-chi, [self.q_total]])
+            )[:n]
+        else:
+            diag = np.maximum(np.diag(matrix), 1e-12)
+            frame["diag"] = diag
+            frame["constraint"] = _cg(matrix, -ones, diag, None)
+        return frame
+
+    def _relax_trial(
+        self, frame: dict[str, Any], displacement: np.ndarray
+    ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+        """``(energy, charges, shell gradient, preconditioner)`` at ``u``.
+
+        Same quantities as :meth:`_relaxed_energy` plus :meth:`_shell_step`,
+        but only the pairs and reciprocal phases that involve a shell are
+        evaluated, once, for both the energy and the gradient.
+        """
+        atoms = frame["atoms"]
+        n = frame["n"]
+        zeta = frame["zeta"]
+        sites = frame["sites"]
+        solver = frame["solver"]
+        cores = frame["cores"]
+        shells = cores + displacement
+        pairs, vectors, _ = self._site_pairs(
+            atoms, np.vstack([cores, shells]), frame["cutoff"], solver.name
+        )
+        source = np.asarray(pairs.source)
+        target = np.asarray(pairs.target)
+        touch = (source >= n) | (target >= n)
+        source, target, vectors = source[touch], target[touch], vectors[touch]
+        distance = np.linalg.norm(vectors, axis=1)
+        phi, dphi = solver.pair_terms(
+            distance,
+            sites[source],
+            sites[target],
+            frame["kernel"],
+            frame["kparams"],
+            frame["context"],
+        )
+        # v = M_cs Z and w = Z^T M_ss Z: the shell charges -Z are fixed.
+        mixed = source < n
+        v = np.bincount(
+            source[mixed],
+            weights=phi[mixed] * zeta[target[mixed] - n],
+            minlength=n,
+        )
+        pair_ss = ~mixed & (target >= n)
+        w = float(
+            np.sum(
+                zeta[source[pair_ss] - n]
+                * zeta[target[pair_ss] - n]
+                * phi[pair_ss]
+            )
+        )
+        reciprocal = frame["context"].reciprocal
+        value, first, second = self._intra_terms(
+            atoms, displacement, reciprocal
+        )
+        v = v + value * zeta
+        lattice = frame["lattice"]
+        if lattice is not None:
+            k, weight, volume, cos_c, sin_c, background, self_term = lattice
+            phase = shells @ k.T
+            cos_s, sin_s = np.cos(phase), np.sin(phase)
+            shell_cos = zeta @ cos_s
+            shell_sin = zeta @ sin_s
+            total = float(zeta.sum())
+            v = v + (
+                cos_c @ (weight * shell_cos) + sin_c @ (weight * shell_sin)
+            ) / volume
+            v = v - background * total
+            w += float(
+                np.sum(weight * (shell_cos**2 + shell_sin**2)) / volume
+            )
+            w -= background * total**2 + self_term * float(zeta @ zeta)
+        coulomb = frame["coulomb"]
+        chi = frame["chi"] + self.ke * (coulomb @ zeta - v)
+        if self.solver_method == "dense":
+            charges = frame["solve"](chi)
+        else:
+            guess = None
+            if self._warm is not None and len(self._warm) == n:
+                guess = self._warm
+            response = _cg(frame["matrix"], -chi, frame["diag"], guess)
+            constraint = frame["constraint"]
+            scale = (response.sum() - self.q_total) / constraint.sum()
+            charges = response - scale * constraint
+            self._warm = charges.copy()
+        core_q = charges + zeta
+        energy = float(
+            frame["chi"] @ charges + 0.5 * frame["hardness"] @ charges**2
+        )
+        energy += 0.5 * float(
+            frame["spring"] @ np.sum(displacement**2, axis=1)
+        )
+        energy += 0.5 * self.ke * (
+            float(core_q @ coulomb @ core_q) - 2.0 * float(core_q @ v) + w
+        )
+        if self.field is not None:
+            energy -= float(core_q @ (cores @ self.field))
+            energy += float(zeta @ (shells @ self.field))
+        # Coulomb force on the shells at fixed charges.
+        site_q = np.concatenate([core_q, -zeta])
+        own_rows = source >= n
+        coefficient = (
+            self.ke
+            * site_q[source[own_rows]]
+            * site_q[target[own_rows]]
+            * dphi[own_rows]
+            / distance[own_rows]
+        )
+        weighted = coefficient[:, None] * vectors[own_rows]
+        force = np.stack(
+            [
+                np.bincount(
+                    source[own_rows] - n, weights=weighted[:, a], minlength=n
+                )
+                for a in range(3)
+            ],
+            axis=1,
+        )
+        if lattice is not None:
+            k, weight, volume, cos_c, sin_c, _, _ = lattice
+            total_cos = core_q @ cos_c - shell_cos
+            total_sin = core_q @ sin_c - shell_sin
+            term = -zeta[:, None] * (
+                sin_s * total_cos[None, :] - cos_s * total_sin[None, :]
+            )
+            force = force + self.ke * ((term * weight[None, :]) @ k) / volume
+        norm = np.linalg.norm(displacement, axis=1)
+        safe = np.where(norm > 1e-12, norm, 1.0)
+        unit = np.where(norm[:, None] > 1e-12, displacement / safe[:, None], 0)
+        pair = self.ke * core_q * (-zeta)
+        spring = frame["spring"]
+        gradient = (
+            -force
+            + spring[:, None] * displacement
+            + (pair * first)[:, None] * unit
+        )
+        if self.field is not None:
+            gradient = gradient + zeta[:, None] * self.field
+        stiffness = np.maximum(spring + pair * second, 0.1 * spring)
+        hessian = stiffness[:, None, None] * np.eye(3)[None]
+        return energy, charges, gradient, hessian
+
     def relax(self, atoms: Atoms) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(charges, shell displacements)`` at the joint minimum.
 
@@ -619,8 +923,10 @@ class PQEq(Potential[dict[str, Any]]):
         if self.field is not None and np.asarray(atoms.pbc).any():
             raise ValueError("an external field is only supported for clusters")
         displacement = np.zeros((len(atoms), 3))
-        energy, charges = self._relaxed_energy(atoms, displacement)
-        gradient, hessian = self._shell_step(atoms, displacement, charges)
+        frame = self._relax_frame(atoms)
+        energy, charges, gradient, hessian = self._relax_trial(
+            frame, displacement
+        )
         history: list[tuple[np.ndarray, np.ndarray, float]] = []
         self.iterations = 0
         for _ in range(self.max_iter):
@@ -639,12 +945,12 @@ class PQEq(Potential[dict[str, Any]]):
             scale = 1.0
             for _ in range(30):
                 trial = displacement - scale * step
-                trial_energy, trial_charges = self._relaxed_energy(
-                    atoms, trial
-                )
-                trial_gradient, trial_hessian = self._shell_step(
-                    atoms, trial, trial_charges
-                )
+                (
+                    trial_energy,
+                    trial_charges,
+                    trial_gradient,
+                    trial_hessian,
+                ) = self._relax_trial(frame, trial)
                 if resolvable:
                     if trial_energy <= energy + 1e-4 * scale * slope:
                         break

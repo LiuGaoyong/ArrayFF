@@ -141,11 +141,16 @@ def bond_state(
     si, sj = species[source], species[target]
     bo_cut = 0.01 * gp[GP.bo_cut]
 
+    #: ``d raw / dr`` factor ``p1 q (r / r0)^q / r`` of every channel.
+    slopes: list[Any] = []
+
     def term(flag: str, r0: str, p1: str, p2: str) -> Any:
         has = pair[flag][si, sj]
         ratio = r / do("where", has, pair[r0][si, sj], 1.0)
-        value = do("exp", pair[p1][si, sj] * ratio ** pair[p2][si, sj])
-        return do("where", has, value, 0.0)
+        power, scale = pair[p2][si, sj], pair[p1][si, sj]
+        scaled = scale * ratio**power
+        slopes.append(do("where", has, scaled * power / r, 0.0))
+        return do("where", has, do("exp", scaled), 0.0)
 
     raw_s = (1.0 + bo_cut) * term("has_sigma", "r_s", "p_bo1", "p_bo2")
     raw_pi = term("has_pi", "r_p", "p_bo3", "p_bo4")
@@ -164,15 +169,10 @@ def bond_state(
     p_boc1, p_boc2 = gp[GP.p_boc1], gp[GP.p_boc2]
     dpi, dpj = deltap[source], deltap[target]
     val_i, val_j = atom["valency"][si], atom["valency"][sj]
-    f2 = do("exp", -p_boc1 * dpi) + do("exp", -p_boc1 * dpj)
-    f3 = (
-        -1.0
-        / p_boc2
-        * do(
-            "log",
-            0.5 * (do("exp", -p_boc2 * dpi) + do("exp", -p_boc2 * dpj)),
-        )
-    )
+    e1i, e1j = do("exp", -p_boc1 * dpi), do("exp", -p_boc1 * dpj)
+    e2i, e2j = do("exp", -p_boc2 * dpi), do("exp", -p_boc2 * dpj)
+    f2 = e1i + e1j
+    f3 = -1.0 / p_boc2 * do("log", 0.5 * (e2i + e2j))
     f1 = 0.5 * (
         (val_i + f2) / (val_i + f2 + f3) + (val_j + f2) / (val_j + f2 + f3)
     )
@@ -229,6 +229,8 @@ def bond_state(
         "f45": f45,
         "explp1": explp1,
         "kept": (raw_bo, raw_bo_s, raw_bo_pi, raw_bo_pi2),
+        "slopes": slopes,
+        "overcoordination": (e1i, e1j, e2i, e2j, f2, f3),
     }
     return BondState(
         vectors=vectors,
@@ -305,15 +307,10 @@ def bond_order_backward(
     g_f1 = g_bo * bo_p * f45 + 2.0 * f1 * f45 * pis
     g_f45 = g_bo * bo_p * f1 + f1 * f1 * pis
 
-    # f1 from deltap of both ends.
-    deltap = segment_sum(bo_p, source, n) - atom["valency"][system.species]
-    p_boc1, p_boc2 = gp[GP.p_boc1], gp[GP.p_boc2]
-    dpi, dpj = deltap[source], deltap[target]
+    # f1 from deltap of both ends (intermediates of the forward pass).
+    p_boc1 = gp[GP.p_boc1]
     val_i, val_j = atom["valency"][si], atom["valency"][sj]
-    e1i, e1j = do("exp", -p_boc1 * dpi), do("exp", -p_boc1 * dpj)
-    e2i, e2j = do("exp", -p_boc2 * dpi), do("exp", -p_boc2 * dpj)
-    f2 = e1i + e1j
-    f3 = -1.0 / p_boc2 * do("log", 0.5 * (e2i + e2j))
+    e1i, e1j, e2i, e2j, f2, f3 = parts["overcoordination"]
     den_i, den_j = val_i + f2 + f3, val_j + f2 + f3
     df1_df2 = 0.5 * (f3 / (den_i * den_i) + f3 / (den_j * den_j))
     df1_df3 = -0.5 * ((val_i + f2) / (den_i * den_i) + (val_j + f2) / (
@@ -348,18 +345,11 @@ def bond_order_backward(
     g_raw_pi = do("where", bonded, g_bo_p + g_bo_pi_p, 0.0)
     g_raw_pi2 = do("where", bonded, g_bo_p + g_bo_pi2_p, 0.0)
 
-    def slope(raw: Any, flag: str, r0: str, p1: str, p2: str) -> Any:
-        has = pair[flag][si, sj]
-        ratio = r / do("where", has, pair[r0][si, sj], 1.0)
-        power = pair[p2][si, sj]
-        value = raw * pair[p1][si, sj] * power * ratio**power / r
-        return do("where", has, value, 0.0)
-
+    slope_s, slope_pi, slope_pi2 = parts["slopes"]
     g_r = (
-        g_raw_s * slope(parts["raw_s"], "has_sigma", "r_s", "p_bo1", "p_bo2")
-        + g_raw_pi * slope(parts["raw_pi"], "has_pi", "r_p", "p_bo3", "p_bo4")
-        + g_raw_pi2
-        * slope(parts["raw_pi2"], "has_pipi", "r_pp", "p_bo5", "p_bo6")
+        g_raw_s * parts["raw_s"] * slope_s
+        + g_raw_pi * parts["raw_pi"] * slope_pi
+        + g_raw_pi2 * parts["raw_pi2"] * slope_pi2
     )
     g_bond = g_r[:, None] * state.vectors / r[:, None] + adjoint.sum(
         "bond_vec", state.vectors

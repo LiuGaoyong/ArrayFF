@@ -123,6 +123,18 @@ def test_induced_dipole_matches_polarizability():
     assert dipole == pytest.approx(polarizability * field, rel=1e-6)
 
 
+def test_pqeq_torch_loads_state_dict_without_radius():
+    """Checkpoints from before ``radius`` was trainable still load."""
+    pytest.importorskip("torch")
+    from arrayff.models.electrostatics._torch import PQEqTorch
+
+    module = PQEqTorch([1, 8], **_OH)
+    state = module.state_dict()
+    radius = state.pop("raw_radius").clone()
+    module.load_state_dict(state)
+    assert np.array_equal(module.raw_radius.detach().numpy(), radius.numpy())
+
+
 @pytest.mark.parametrize("implicit", [True, False])
 def test_pqeq_torch_parameter_gradient(implicit):
     torch = pytest.importorskip("torch")
@@ -544,3 +556,286 @@ def test_torch_model_pqeq_forward_backward():
     for parameter in (module.chi_param, module.raw_J, module.raw_spring):
         assert parameter.grad is not None
         assert bool(torch.isfinite(parameter.grad).all())
+
+
+def test_relax_trial_matches_full_rebuild():
+    """The per-relax frame gives the same energy, charges and gradient as
+    rebuilding the 2N-site matrix (cluster, periodic, field, both solvers).
+    """
+    rng = np.random.default_rng(3)
+    water = _implicit_structures()["cluster"]
+    cases = [
+        (_rattled_cell(), {}),
+        (water, {}),
+        (water, {"field": (0.05, 0.0, 0.02)}),
+    ]
+    for atoms, extra in cases:
+        for method in ("cg", "dense"):
+            model = PQEq(**_OH, solver_method=method, **extra)
+            frame = model._relax_frame(atoms)
+            u = 0.02 * rng.normal(size=(len(atoms), 3))
+            energy, charges, gradient, hessian = model._relax_trial(frame, u)
+            ref_energy, ref_charges = model._relaxed_energy(atoms, u)
+            ref_gradient, ref_hessian = model._shell_step(
+                atoms, u, ref_charges
+            )
+            assert energy == pytest.approx(ref_energy, abs=1e-11)
+            np.testing.assert_allclose(charges, ref_charges, atol=1e-11)
+            np.testing.assert_allclose(gradient, ref_gradient, atol=1e-10)
+            np.testing.assert_allclose(hessian, ref_hessian, rtol=1e-12)
+
+
+def test_kernel_derivatives_small_distance_series():
+    """Near ``r = 0`` the derivatives follow the series of erf(x)/x."""
+    from arrayff.models.electrostatics.pqeq import _kernel_derivatives_array
+
+    beta = np.full(4, 1.3)
+    contact = 2.0 * 1.3 / np.sqrt(np.pi)
+    # Leading order; the next term is O((beta r)^2) relative.
+    small = np.array([1e-9, 1e-8, 1e-7, 1e-5])
+    _, first, second = _kernel_derivatives_array(beta, small)
+    np.testing.assert_allclose(
+        first, contact * 1.3**2 * small * (-2.0 / 3.0), rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        second, np.full(4, contact * 1.3**2 * (-2.0 / 3.0)), rtol=1e-6
+    )
+    # Continuous across the switch to the closed form at beta r = 0.05.
+    edge = 0.05 / 1.3 * np.array([1.0 - 1e-9, 1.0 + 1e-9])
+    _, first, second = _kernel_derivatives_array(beta[:2], edge)
+    assert first[0] == pytest.approx(first[1], rel=1e-7)
+    assert second[0] == pytest.approx(second[1], rel=1e-7)
+
+
+def test_pqeq_torch_radius_gradient_matches_finite_differences():
+    torch = pytest.importorskip("torch")
+    from arrayff.models.electrostatics._torch import PQEqTorch
+
+    atoms = _implicit_structures()["cluster"]
+    module = PQEqTorch(
+        [1, 8], **_OH, solver_method="dense", tol=1e-12, max_iter=200
+    )
+    module.train()
+    weights = torch.as_tensor(
+        np.random.default_rng(4).normal(size=(len(atoms), 3))
+    )
+    losses = {
+        "energy": lambda: module.energy_tensor(atoms),
+        "forces": lambda: (weights * module.forces_tensor(atoms)).sum(),
+    }
+    for name, loss in losses.items():
+        module.zero_grad()
+        loss().backward()
+        assert module.raw_radius.grad is not None
+        analytic = module.raw_radius.grad.detach().clone().numpy()
+        numeric = np.zeros_like(analytic)
+        step = 1e-5
+        for index in range(module.raw_radius.numel()):
+            original = float(module.raw_radius[index].detach())
+            values = []
+            for value in (original + step, original - step):
+                with torch.no_grad():
+                    module.raw_radius[index] = value
+                values.append(float(loss().detach()))
+            with torch.no_grad():
+                module.raw_radius[index] = original
+            numeric[index] = (values[0] - values[1]) / (2.0 * step)
+        assert float(np.abs(numeric).max()) > 1e-3, name
+        np.testing.assert_allclose(
+            analytic, numeric, rtol=1e-5, atol=1e-8, err_msg=name
+        )
+
+
+def _dense_sensitivity(module, system, nbrs, params, thetas):
+    """Reference ``S`` from the explicit bordered KKT matrix (old code)."""
+    import torch
+
+    charges = params["charges"]
+    n = int(charges.shape[0])
+    size = 4 * n
+    state = torch.cat([charges, params["displacement"].reshape(-1)])
+    state = state.detach().clone().requires_grad_(True)
+    trial = dict(params)
+    trial.update(module.element_parameters(system.elements))
+    trial["charges"] = state[:n]
+    trial["displacement"] = state[n:].reshape(n, 3)
+    energy = module.total_energy(system, nbrs, trial).sum()
+    (gradient,) = torch.autograd.grad(energy, state, create_graph=True)
+    rows = torch.autograd.grad(
+        gradient,
+        [state, *thetas],
+        grad_outputs=torch.eye(size, dtype=state.dtype),
+        is_grads_batched=True,
+        allow_unused=True,
+        materialize_grads=True,
+    )
+    mixed = torch.cat([r.reshape(size, -1) for r in rows[1:]], dim=1)
+    bordered = torch.zeros((size + 1, size + 1), dtype=state.dtype)
+    bordered[:size, :size] = 0.5 * (rows[0] + rows[0].T)
+    bordered[:size, size] = 0.0
+    bordered[:n, size] = 1.0
+    bordered[size, :n] = 1.0
+    rhs = torch.cat([-mixed, mixed.new_zeros((1, mixed.shape[1]))])
+    return torch.linalg.solve(bordered, rhs)[:size].detach()
+
+
+@pytest.mark.parametrize("kind", ["cluster", "periodic"])
+def test_pqeq_torch_matrix_free_sensitivity_matches_dense(kind):
+    """The MINRES / Hessian-vector solve equals the dense KKT solve."""
+    pytest.importorskip("torch")
+    from arrayff.models.electrostatics import _torch as module_file
+    from arrayff.models.electrostatics.pqeq import PQEq as Plain
+
+    atoms = _implicit_structures()[kind]
+    if kind == "periodic":
+        atoms = _rattled_cell()
+    module = module_file.PQEqTorch(
+        [1, 8],
+        **_OH,
+        solver_method="dense",
+        tol=1e-12,
+        max_iter=200,
+        implicit_solver="minres",
+    )
+    module._install()
+    system, nbrs, params = Plain._context(module, atoms)
+    thetas = list(module._trainable())
+    reference = _dense_sensitivity(module, system, nbrs, params, thetas)
+    captured = {}
+    original = module_file._projected_minres
+
+    def spy(hvp, rhs, precondition, **kwargs):
+        captured["S"] = original(hvp, rhs, precondition, **kwargs)
+        return captured["S"]
+
+    module_file._projected_minres = spy
+    try:
+        module._implicit_state(system, nbrs, params)
+    finally:
+        module_file._projected_minres = original
+    got = captured["S"].T
+    assert got.shape == reference.shape
+    scale = float(reference.abs().max())
+    assert float((got - reference).abs().max()) < 1e-7 * scale
+    # The response keeps the total charge: c^T S = 0.
+    n = len(atoms)
+    assert float(got[:n].sum(dim=0).abs().max()) < 1e-8 * scale
+
+
+def test_pqeq_torch_keeps_caches_while_parameters_are_fixed(monkeypatch):
+    """Unchanged parameters keep the numpy caches across evaluations."""
+    torch = pytest.importorskip("torch")
+    from arrayff.models.electrostatics._torch import PQEqTorch
+
+    atoms = _rattled_cell()
+    module = PQEqTorch([1, 8], **_OH, solver_method="dense")
+    calls = {"n": 0}
+    original = PQEq._invalidate
+
+    def counted(self):
+        calls["n"] += 1
+        original(self)
+
+    monkeypatch.setattr(PQEq, "_invalidate", counted)
+    first = module.energy(atoms)
+    for _ in range(3):
+        assert module.energy(atoms) == first
+    assert calls["n"] == 0
+    with torch.no_grad():
+        module.raw_radius[0] += 0.01
+    moved = module.energy(atoms)
+    assert calls["n"] == 1
+    assert moved != first
+    # The numpy side follows the new radius (cutoff and Gaussian width).
+    rebuilt = PQEq(
+        chi=_OH["chi"],
+        J=_OH["J"],
+        radius={
+            1: float(torch.exp(module.raw_radius[0].detach())),
+            8: float(torch.exp(module.raw_radius[1].detach())),
+        },
+        spring=_OH["spring"],
+        charge=_OH["charge"],
+        solver_method="dense",
+    )
+    assert rebuilt.energy(atoms) == pytest.approx(moved, rel=1e-12)
+
+
+@pytest.mark.parametrize("kind", ["cluster", "periodic"])
+def test_pqeq_torch_dense_and_minres_paths_agree(kind):
+    """Both implicit solvers give the same force-loss parameter gradient."""
+    torch = pytest.importorskip("torch")
+    from arrayff.models.electrostatics._torch import PQEqTorch
+
+    atoms = _implicit_structures()["cluster"]
+    if kind == "periodic":
+        atoms = _rattled_cell()
+    weights = torch.as_tensor(
+        np.random.default_rng(5).normal(size=(len(atoms), 3))
+    )
+    results = []
+    for solver in ("dense", "minres"):
+        module = PQEqTorch(
+            [1, 8],
+            **_OH,
+            solver_method="dense",
+            tol=1e-12,
+            max_iter=200,
+            implicit_solver=solver,
+        )
+        module.train()
+        (weights * module.forces_tensor(atoms)).sum().backward()
+        results.append(
+            torch.cat([p.grad.reshape(-1) for p in module._trainable()])
+        )
+    dense, minres = results
+    scale = float(dense.abs().max())
+    assert scale > 1e-3
+    assert float((minres - dense).abs().max()) <= 1e-7 * scale
+
+
+def test_pqeq_torch_implicit_solver_selection(monkeypatch):
+    """``auto`` uses the dense solve up to ``implicit_dense_max_size``."""
+    pytest.importorskip("torch")
+    from arrayff.models.electrostatics import _torch as module_file
+
+    atoms = _rattled_cell()  # 4 atoms: 4N = 16
+    used = []
+
+    def spy(name, original):
+        def wrapped(*args, **kwargs):
+            used.append(name)
+            return original(*args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(
+        module_file,
+        "_dense_sensitivity",
+        spy("dense", module_file._dense_sensitivity),
+    )
+    monkeypatch.setattr(
+        module_file,
+        "_projected_minres",
+        spy("minres", module_file._projected_minres),
+    )
+    expected = {
+        ("auto", 128): "dense",
+        ("auto", 15): "minres",
+        ("auto", 16): "dense",
+        ("dense", 0): "dense",
+        ("minres", 10**6): "minres",
+    }
+    for (solver, limit), name in expected.items():
+        used.clear()
+        module = module_file.PQEqTorch(
+            [1, 8],
+            **_OH,
+            solver_method="dense",
+            implicit_solver=solver,
+            implicit_dense_max_size=limit,
+        )
+        module.energy_tensor(atoms)
+        assert used == [name], (solver, limit)
+    with pytest.raises(ValueError):
+        module_file.PQEqTorch([1, 8], **_OH, implicit_solver="cg")

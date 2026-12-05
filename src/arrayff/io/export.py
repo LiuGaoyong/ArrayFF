@@ -12,19 +12,32 @@ suffix                    content
                           PQEq ``chi``/``J``/``K_s``/``radius``/``Z``)
 ========================  =================================================
 
-``export`` takes a trained torch module, a :class:`TorchModel` with one
-trainable component, or a plain potential holding the parameters.
+``export`` takes a trained torch module, a :class:`TorchModel`, or a plain
+potential holding the parameters.  ``path`` is one file (a single module,
+or a :class:`TorchModel` with one trainable component), a ``{component:
+file}`` dictionary, or a directory (an existing one, or a path without a
+suffix) that receives one ``<component><default suffix>`` file per
+trainable component: ``.ffield`` for ReaxFF, ``.library`` for MEAM,
+``.uf3`` for UF2/UF3 and ``.json`` otherwise.
 """
 
 from __future__ import annotations
 
 import json
 import pathlib
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
 
-__all__ = ["export", "exportable_component", "read_parameters_json"]
+__all__ = [
+    "default_suffix",
+    "export",
+    "export_targets",
+    "exportable_component",
+    "read_emt_json",
+    "read_parameters_json",
+]
 
 _FFIELD = (".ffield", ".reax")
 _MEAM = (".meam", ".library")
@@ -33,8 +46,8 @@ _MEAM = (".meam", ".library")
 def exportable_component(model: Any) -> Any:
     """The one trainable component of a :class:`TorchModel`.
 
-    Raises ``ValueError`` when there is more than one (``arrayff train``
-    calls this before the first epoch when an export path is set).
+    Raises ``ValueError`` when there is more than one; export those to a
+    ``{component: file}`` dictionary or a directory instead.
     """
     trainable = getattr(model, "trainable", None)
     if trainable is None or not hasattr(model, "component"):
@@ -42,10 +55,72 @@ def exportable_component(model: Any) -> Any:
     names = list(trainable.keys())
     if len(names) != 1:
         raise ValueError(
-            f"export needs exactly one trainable component, got {names}; "
-            "export them one at a time with model.component(name)"
+            f"export to one file needs exactly one trainable component, got "
+            f"{names}; pass a directory or a {{component: file}} dictionary "
+            "(e.g. --export DIR or [output.export] tables)"
         )
     return trainable[names[0]]
+
+
+def default_suffix(component: Any) -> str:
+    """The file suffix used for ``component`` in directory exports."""
+    name = type(component).__name__
+    if name.startswith("ReaxFF"):
+        return ".ffield"
+    if name.startswith("MEAM"):
+        return ".library"
+    if name.startswith(("UF3", "UF2")):
+        return ".uf3"
+    return ".json"
+
+
+def _is_directory(path: pathlib.Path, text: str) -> bool:
+    return path.is_dir() or not path.suffix or text.endswith(("/", "\\"))
+
+
+def export_targets(
+    model: Any, path: str | pathlib.Path | Mapping[str, Any]
+) -> list[tuple[Any, pathlib.Path]]:
+    """``(component, file)`` pairs :func:`export` writes; nothing written.
+
+    Raises ``ValueError`` for unknown component names or a single file
+    with several trainable components (``arrayff train`` calls this before
+    the first epoch).
+    """
+    composite = hasattr(model, "trainable") and hasattr(model, "component")
+    if isinstance(path, Mapping):
+        if not path:
+            raise ValueError("the export dictionary is empty")
+        if not composite:
+            raise ValueError(
+                "a {component: file} export needs a TorchModel, got "
+                f"{type(model).__name__}"
+            )
+        unknown = sorted(set(path) - set(model.names))
+        if unknown:
+            raise ValueError(
+                f"export names {unknown} are not components of "
+                f"{model.spec!r} ({list(model.names)})"
+            )
+        return [
+            (model.component(name), pathlib.Path(target))
+            for name, target in path.items()
+        ]
+    text = str(path)
+    path = pathlib.Path(path)
+    if not _is_directory(path, text):
+        return [(exportable_component(model), path)]
+    if composite:
+        names = list(model.trainable.keys())
+        if not names:
+            raise ValueError(f"{model.spec!r} has no trainable component")
+        components = [(name, model.component(name)) for name in names]
+    else:
+        components = [(getattr(model, "name", "model"), model)]
+    return [
+        (component, path / f"{name}{default_suffix(component)}")
+        for name, component in components
+    ]
 
 
 def _values(tensor: Any) -> list[float]:
@@ -99,7 +174,7 @@ def _json_parameters(model: Any) -> dict[str, Any]:
         }
     if name == "PQEqTorch":
         data = model._element_data(np.asarray(elements))
-        radius = np.sqrt(model.lam / (2.0 * np.asarray(data["alpha"])))
+        radius = torch.exp(model.raw_radius)
         return {
             "model": "pqeq",
             "chi": _per_element(elements, model.chi_param),
@@ -110,7 +185,42 @@ def _json_parameters(model: Any) -> dict[str, Any]:
             "lam": float(model.lam),
             "q_total": float(model.q_total),
         }
+    if name in ("EMTTorch", "EMT"):
+        return _emt_json(model)
     raise TypeError(f"{name} has no JSON parameter export")
+
+
+def _emt_json(model: Any) -> dict[str, Any]:
+    """EMT table rows by symbol; ``EMT(**read_emt_json(path))`` reads it."""
+    from arrayff.models.emt.emt import EMT_PARAMETER_NAMES
+
+    if hasattr(model, "as_parameters"):
+        table = model.as_parameters()
+    else:
+        table = model.table
+    return {
+        "model": "emt",
+        "columns": list(EMT_PARAMETER_NAMES),
+        "units": ["eV", "bohr", "eV", "1/bohr", "1/bohr", "1/bohr",
+                  "1/bohr^3"],
+        "parameters": {s: list(map(float, row)) for s, row in table.items()},
+        "cutoff_s0": {s: float(v) for s, v in model.cutoff_s0.items()},
+        "asap_cutoff": bool(model.asap_cutoff),
+        "cutoff": model.explicit_cutoff,
+    }  # fmt: skip
+
+
+def read_emt_json(path: str | pathlib.Path) -> dict[str, Any]:
+    """Keyword arguments of :class:`~arrayff.models.EMT` from EMT JSON."""
+    data = json.loads(pathlib.Path(path).read_text())
+    if data.get("model") != "emt":
+        raise ValueError(f"{path}: not an EMT parameter file")
+    return {
+        "parameters": {s: tuple(row) for s, row in data["parameters"].items()},
+        "cutoff_s0": data["cutoff_s0"],
+        "asap_cutoff": data["asap_cutoff"],
+        "cutoff": data["cutoff"],
+    }
 
 
 def read_parameters_json(path: str | pathlib.Path) -> dict[str, Any]:
@@ -130,10 +240,28 @@ def read_parameters_json(path: str | pathlib.Path) -> dict[str, Any]:
     }
 
 
-def export(model: Any, path: str | pathlib.Path) -> list[pathlib.Path]:
-    """Write the parameters of ``model``; returns the files written."""
-    path = pathlib.Path(path)
-    model = exportable_component(model)
+def export(
+    model: Any, path: str | pathlib.Path | Mapping[str, Any]
+) -> list[pathlib.Path]:
+    """Write the parameters of ``model``; returns the files written.
+
+    ``path`` is a file, a directory or a ``{component: file}`` dictionary
+    (see the module documentation).
+    """
+    targets = export_targets(model, path)
+    several = isinstance(path, Mapping) or _is_directory(
+        pathlib.Path(path), str(path)
+    )
+    written: list[pathlib.Path] = []
+    for component, target in targets:
+        if several:  # a single file keeps needing an existing directory
+            target.parent.mkdir(parents=True, exist_ok=True)
+        written.extend(_export_one(component, target))
+    return written
+
+
+def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
+    """Write one component to ``path`` in the format of its suffix."""
     suffix = path.suffix.lower()
     if suffix in _FFIELD:
         from arrayff.io.reaxff_ffield import write_ffield

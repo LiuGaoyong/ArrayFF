@@ -57,6 +57,14 @@ from arrayff.models.reaxff.terms import (
     valence_angles,
     van_der_waals,
 )
+from arrayff.models.reaxff.terms.nonbonded import (
+    C_ELE,
+    EV_TO_KCAL,
+    Shielded,
+    shielded,
+    shielded_slope,
+    taper,
+)
 from arrayff.models.reaxff.topology import build_topology
 from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import pair_view
@@ -113,8 +121,11 @@ def _reaxff_terms(
     *,
     only: tuple[str, ...] | None = None,
     gradient: bool = False,
-) -> tuple[dict[str, Any], Any, Any]:
-    """``(terms in kcal/mol, view, dE/d(pair vector) or None)``."""
+) -> tuple[dict[str, Any], Any, Any, Any]:
+    """``(terms in kcal/mol, view, dE/d(pair vector) or None, charges)``.
+
+    ``charges`` is ``None`` when no charge term was evaluated.
+    """
     if system.n_graphs != 1:
         raise ScopeError("ReaxFF evaluates one structure at a time")
     view = pair_view(system, nbrs.pairs)
@@ -177,35 +188,99 @@ def _reaxff_terms(
             hbond_cut=model.hbond_cut,
             adjoint=picked("hbond"),
         )
+    electrostatic = model.supports_charges and bool(
+        selected & {"coulomb", "polarization"}
+    )
+    swa, swb = model._taper_radii(params)
+    tapered = None
+    if "vdw" in selected or electrostatic:
+        # One taper shared by the van der Waals and the charge kernels.
+        tapered = taper(view, swa, swb)
     if "vdw" in selected:
         terms["vdw"] = van_der_waals(
             system,
             view,
             params,
-            swa=model.swa,
-            swb=model.swb,
+            swa=swa,
+            swb=swb,
             vdw_type=model.vdw_type,
             adjoint=picked("vdw"),
+            tapered=tapered,
         )
-    if model.supports_charges and selected & {"coulomb", "polarization"}:
-        charges = model.charges_arrays(system, nbrs, params)
+    charges = None
+    if electrostatic:
+        assert tapered is not None
+        kernel = shielded(system, view, params, tapered)
+        matrix = model._charge_matrix(system, view, kernel, params)
+        charges = model._eem._solve(
+            matrix, params["atom"]["chi"][system.species]
+        )
+        full = model.charge_response == "relaxed"
+        if not full:
+            charges = ad.stop_gradient(charges)
         if "coulomb" in selected:
             terms["coulomb"] = coulomb(
+                system, view, charges, kernel, adjoint=picked("coulomb")
+            )
+        if "polarization" in selected:
+            # No geometric derivative at fixed charges.
+            terms["polarization"] = polarization(system, params, charges)
+        if adjoint is not None and full:
+            _charge_response(
+                model,
                 system,
                 view,
                 params,
+                kernel,
+                matrix,
                 charges,
-                swa=model.swa,
-                swb=model.swb,
-                adjoint=picked("coulomb"),
+                selected,
+                adjoint,
             )
-        if "polarization" in selected:
-            # Fixed charges: no geometric derivative.
-            terms["polarization"] = polarization(system, params, charges)
     if adjoint is None:
-        return terms, view, None
-    return terms, view, bond_order_backward(
+        return terms, view, None, charges
+    gradient_edges = bond_order_backward(
         system, view, state, topology, params, adjoint
+    )
+    return terms, view, gradient_edges, charges
+
+
+def _charge_response(
+    model: ReaxFF,
+    system: System,
+    view: Any,
+    params: dict[str, Any],
+    kernel: Shielded,
+    matrix: Any,
+    charges: Any,
+    selected: set[str],
+    adjoint: Adjoint,
+) -> None:
+    """Add ``(dE/dq) (dq/dR)`` of the selected charge terms to ``adjoint``.
+
+    The charges solve ``A q + mu 1 = -chi``, ``sum q = 0`` with ``A = ke J
+    + diag(2 eta)``.  For ``g = dE/dq`` the adjoint system ``A lambda + nu
+    1 = g``, ``sum lambda = 0`` gives ``g . dq = -lambda^T dA q``; ``dA``
+    holds ``ke dphi`` of every pair, so pair ``i -> j`` adds ``-ke lambda_i
+    q_j phi'(r_ij)`` to ``dE/dr_ij``.
+    """
+    atom = params["atom"]
+    species = system.species
+    g = 0.0 * charges
+    if "coulomb" in selected:
+        g = g + C_ELE * view.to_atoms(view.gather_j(charges) * kernel.phi)
+    if "polarization" in selected:
+        g = g + EV_TO_KCAL * (
+            atom["chi"][species] + 2.0 * atom["eta"][species] * charges
+        )
+    # ``_solve(A, c)`` returns ``x`` with ``A x + mu 1 = -c``, ``sum x = 0``.
+    response = model._eem._solve(matrix, -g)
+    adjoint.add(
+        "edge_r",
+        -_QEQ_KE
+        * view.gather_i(response)
+        * view.gather_j(charges)
+        * shielded_slope(kernel),
     )
 
 
@@ -226,6 +301,12 @@ class ReaxFF(Potential[dict[str, Any]]):
         Bond order thresholds of valence angles and torsions.
     nonb_cut:
         Non-bonded cutoff; defaults to the force field's upper taper radius.
+    charge_response:
+        ``"frozen"`` (default, as LAMMPS): forces and stress at fixed
+        equilibrated charges.  ``"relaxed"``: they include the response of
+        the charges to the geometry (``dE/dq dq/dR``, from one adjoint
+        solve of the charge equations), so they are the exact derivatives
+        of the energy.
     """
 
     name = "reaxff"
@@ -249,11 +330,18 @@ class ReaxFF(Potential[dict[str, Any]]):
         skin: float = 0.5,
         jit: bool = False,
         method: str = "auto",
+        charge_response: str = "frozen",
     ) -> None:
         if charges not in ("qeq", "eem", "none"):
             raise ValueError(
                 f"charges must be 'qeq', 'eem' or 'none', got {charges!r}"
             )
+        if charge_response not in ("frozen", "relaxed"):
+            raise ValueError(
+                "charge_response must be 'frozen' or 'relaxed', got "
+                f"{charge_response!r}"
+            )
+        self.charge_response = charge_response
         if isinstance(ffield, ReaxFFParameters):
             self.forcefield = ffield
         else:
@@ -343,10 +431,15 @@ class ReaxFF(Potential[dict[str, Any]]):
             self._table_options() + (digest,),
         )
 
+    def _bond_radius(self, elements: np.ndarray) -> np.ndarray:
+        """``(S, S)`` bond search radius of ``elements`` (without skin)."""
+        return self._numpy_tables(elements)[1]
+
     def _extend_neighbors(self, system: System, nbrs: Neighbors) -> Neighbors:
         pairs = nbrs.pairs.to_backend("numpy")
         view = pair_view(system, pairs)
-        tables, radius = self._numpy_tables(system.elements)
+        tables, _ = self._numpy_tables(system.elements)
+        radius = self._bond_radius(system.elements)
         topology = build_topology(
             np.asarray(pairs.source),
             np.asarray(pairs.target),
@@ -366,18 +459,41 @@ class ReaxFF(Potential[dict[str, Any]]):
         raise ScopeError("ReaxFF evaluates one structure at a time")
 
     # -- kernels ------------------------------------------------------------
+    def _taper_radii(self, params: dict[str, Any]) -> tuple[Any, Any]:
+        """``(swa, swb)`` of the non-bonded taper (floats here)."""
+        return self.swa, self.swb
+
+    def _charge_matrix(
+        self,
+        system: System,
+        view: Any,
+        kernel: Shielded,
+        params: dict[str, Any],
+    ) -> Any:
+        """``A = ke J + diag(2 eta)`` of the charge equilibration.
+
+        ``J`` sums the shielded kernel over the pair list, as
+        :class:`~arrayff.models.electrostatics.solvers.direct.DirectSolver`
+        does with :class:`ReaxFFShieldedKernel` (same values).
+        """
+        n = system.n_atoms
+        flat = view.centre * n + view.neighbour
+        coulomb_matrix = do(
+            "reshape", segment_sum(kernel.phi, flat, n * n), (n, n)
+        )
+        hardness = (2.0 * params["atom"]["eta"])[system.species]
+        return _QEQ_KE * coulomb_matrix + do("diag", hardness)
+
     def charges_arrays(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
     ) -> Any:
-        """Equilibrated charges (detached: frozen charge response)."""
-        atom = params["atom"]
-        eem_params = {
-            "chi": atom["chi"],
-            "hardness": 2.0 * atom["eta"],
-            "gamma": atom["gamma"],
-        }
-        charges = self._eem.solve_charges(
-            system, Neighbors(pairs=nbrs.pairs), eem_params
+        """Equilibrated charges (detached)."""
+        view = pair_view(system, nbrs.pairs)
+        swa, swb = self._taper_radii(params)
+        kernel = shielded(system, view, params, taper(view, swa, swb))
+        matrix = self._charge_matrix(system, view, kernel, params)
+        charges = self._eem._solve(
+            matrix, params["atom"]["chi"][system.species]
         )
         return ad.stop_gradient(charges)
 
@@ -402,7 +518,7 @@ class ReaxFF(Potential[dict[str, Any]]):
 
         ``only`` restricts the terms (as named in :data:`TERMS`).
         """
-        terms, view, gradient = _reaxff_terms(
+        terms, view, gradient, _ = _reaxff_terms(
             self, system, nbrs, params, only=only, gradient=True
         )
         total = sum(terms.values())
@@ -432,10 +548,15 @@ class ReaxFF(Potential[dict[str, Any]]):
         virial is ``sum d_ij (x) g_ij``.
         """
         out: dict[str, Any] = {}
+        charges = None
         if "forces" in want or "stress" in want:
-            energy, gradient, view = self.energy_gradient(system, nbrs, params)
+            terms, view, gradient, charges = _reaxff_terms(
+                self, system, nbrs, params, gradient=True
+            )
+            gradient = KCAL * gradient
             if "energy" in want:
-                out["energy"] = energy
+                total = sum(terms.values())
+                out["energy"] = do("reshape", KCAL * total, (1,))
             if "forces" in want:
                 out["forces"] = view.to_atoms(gradient) - segment_sum(
                     gradient, view.neighbour, view.n_atoms
@@ -447,9 +568,13 @@ class ReaxFF(Potential[dict[str, Any]]):
                 virial = 0.5 * (virial + do("swapaxes", virial, -1, -2))
                 out["stress"] = virial / graph_volume(system)[:, None, None]
         elif "energy" in want:
-            out["energy"] = self.total_energy(system, nbrs, params)
+            terms, _, _, charges = _reaxff_terms(self, system, nbrs, params)
+            total = sum(terms.values())
+            out["energy"] = do("reshape", KCAL * total, (1,))
         if "charges" in want:
-            out["charges"] = self.charges_arrays(system, nbrs, params)
+            if charges is None:
+                charges = self.charges_arrays(system, nbrs, params)
+            out["charges"] = ad.stop_gradient(charges)
         return out
 
     # -- user API ------------------------------------------------------------

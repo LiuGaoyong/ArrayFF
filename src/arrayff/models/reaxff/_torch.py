@@ -12,13 +12,17 @@ can be written back with :meth:`ReaxFFTorch.as_parameters` and
 Fixed during training:
 
 * the atomic mass and the hydrogen-bond type of every element;
-* the general parameters the model reads as constants: the taper radii
-  ``swa``/``swb``, the bond-order cutoff and the triple-bond switch;
+* the triple-bond switch (an integer flag of the general parameters);
 * which interactions exist (bond flags, active angles, torsions, hydrogen
   bonds) and which off-diagonal entries override the mixing rule, as read
-  from the initial force field;
-* the bonded topology (which pairs can be bonds); increase ``skin`` if
-  training moves the bond-order parameters far.
+  from the initial force field.
+
+The taper radii ``swa``/``swb`` and the bond-order cutoff are trained like
+the other general parameters.  The bonded topology (which pairs can be
+bonds) and the neighbour table follow the current parameters: before every
+evaluation the module computes the bond radius of every species pair and
+the upper taper radius from the current values, and rebuilds the cached
+tables when either exceeds the reach they were built with.
 
 A record shared by several keys (both orders of a bond, a wildcard
 torsion) is one parameter row, as in the file.  For first-row elements
@@ -46,7 +50,7 @@ from arrayff.io.reaxff_ffield import (
 )
 from arrayff.models._torch import TorchPotential
 from arrayff.models.reaxff.model import ReaxFF
-from arrayff.models.reaxff.params import _ATOM_NAMES, GP
+from arrayff.models.reaxff.params import _ATOM_NAMES, GP, bond_radius
 
 __all__ = ["SECTIONS", "ReaxFFTorch"]
 
@@ -58,9 +62,12 @@ SECTIONS = ("general", "atom", "bond", "offdiag", "angle", "torsion", "hbond")
 
 #: Atom values that stay fixed (they select code paths, not magnitudes).
 _FIXED_ATOM = ("mass", "p_hbond")
-#: General parameters read as constants when the model is built (taper
-#: radii, bond-order cutoff, triple-bond switch); they stay fixed.
-_FIXED_GENERAL = (GP.swa, GP.swb, GP.bo_cut, GP.triple_bond)
+#: General parameters that stay fixed: the triple-bond switch is an integer
+#: flag read when the tables are built.
+_FIXED_GENERAL = (GP.triple_bond,)
+#: Extra reach (A) given to a rebuilt bond radius or taper cutoff, so slow
+#: growth during training does not rebuild the tables on every step.
+_REBUILD_MARGIN = 0.1
 _ATOM_TRAINED = tuple(n for n in _ATOM_NAMES if n not in _FIXED_ATOM)
 _BOND_NAMES = tuple(n for n in BOND_FIELDS if n is not None)
 _FIELDS = {
@@ -147,6 +154,7 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         *,
         trainable: tuple[str, ...] | list[str] = SECTIONS,
         charges: str = "qeq",
+        charge_response: str = "frozen",
         bond_cut: float = 5.0,
         hbond_cut: float = 7.5,
         builder: str = "scipy",
@@ -164,6 +172,7 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
             self,
             ffield,
             charges=charges,
+            charge_response=charge_response,
             bond_cut=bond_cut,
             hbond_cut=hbond_cut,
             backend="torch",
@@ -253,15 +262,100 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
             "_general_initial",
             torch.tensor(np.array(ff.general, dtype=float), dtype=dtype),
         )
+        # Reach of the cached tables: the bond radius of every species pair
+        # (of ``self.elements``) and the upper taper radius they were built
+        # with.  ``_refresh_reach`` grows them when the parameters do.
+        self._bond_reach = np.asarray(self._numpy_tables(
+            np.asarray(self.elements)
+        )[1], dtype=float).copy()
+        self._taper_reach = float(self.swb)
+        self._reach_key: tuple | None = None
         self._init_placement(dtype, device)
 
     def _general(self) -> torch.Tensor:
-        """General parameters with the cutoffs and switches held fixed."""
+        """General parameters with the integer switches held fixed."""
         return torch.where(
             self._general_frozen,
             self._general_initial,
             self.ffield_params["general"],
         )
+
+    # -- cutoffs that follow the parameters -----------------------------------
+    def _taper_radii(self, params: dict[str, Any]) -> tuple[Any, Any]:
+        gp = params["gp"]
+        return gp[GP.swa], gp[GP.swb]
+
+    def _current_reach(self) -> tuple[np.ndarray, float]:
+        """Bond radius ``(S, S)`` and ``swb`` of the current parameters."""
+        with torch.no_grad():
+            general = self._general().detach().cpu().numpy()
+            pair = self._full_tables()["pair"]
+            names = (
+                "has_sigma",
+                "has_pi",
+                "has_pipi",
+                "r_s",
+                "r_p",
+                "r_pp",
+                "p_bo1",
+                "p_bo2",
+                "p_bo3",
+                "p_bo4",
+                "p_bo5",
+                "p_bo6",
+            )
+            tables = {
+                name: np.asarray(
+                    pair[name].detach().cpu().numpy()
+                    if isinstance(pair[name], torch.Tensor)
+                    else pair[name]
+                )
+                for name in names
+            }
+        radius = bond_radius(
+            tables, 0.01 * float(general[GP.bo_cut]), self.bond_cut
+        )
+        return radius, float(general[GP.swb])
+
+    def _refresh_reach(self) -> None:
+        """Grow the table reach (and drop cached tables) when needed."""
+        key = tuple(
+            (p.data_ptr(), p._version) for p in self.ffield_params.values()
+        )
+        if key == self._reach_key:
+            return
+        self._reach_key = key
+        radius, swb = self._current_reach()
+        stale = False
+        if np.any(radius > self._bond_reach):
+            grown = np.minimum(radius + _REBUILD_MARGIN, self.bond_cut)
+            self._bond_reach = np.maximum(self._bond_reach, grown)
+            stale = True
+        if swb > self._taper_reach:
+            self._taper_reach = swb + _REBUILD_MARGIN
+            self.cutoff = max(self._taper_reach, self.hbond_cut, self.bond_cut)
+            stale = True
+        if stale:
+            self._neighbors.clear()
+
+    def _check_elements(self, elements: Any) -> list[int]:
+        found = [int(z) for z in elements]
+        if not set(found) <= set(self.elements):
+            raise ValueError(
+                f"ReaxFFTorch was built for elements {self.elements}, got "
+                f"{found}"
+            )
+        return found
+
+    def _bond_radius(self, elements: np.ndarray) -> np.ndarray:
+        self._check_elements(elements)
+        slot = {z: n for n, z in enumerate(self.elements)}
+        index = np.asarray([slot[int(z)] for z in elements], dtype=np.int64)
+        return self._bond_reach[np.ix_(index, index)]
+
+    def _context(self, atoms: Any) -> tuple[Any, Any, Any]:
+        self._refresh_reach()
+        return super()._context(atoms)
 
     # -- tables ----------------------------------------------------------------
     def _scatter(self, section: str, column: int) -> torch.Tensor:
@@ -356,12 +450,7 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         return tables
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        found = [int(z) for z in elements]
-        if not set(found) <= set(self.elements):
-            raise ValueError(
-                f"ReaxFFTorch was built for elements {self.elements}, got "
-                f"{found}"
-            )
+        found = self._check_elements(elements)
         slot = {z: n for n, z in enumerate(self.elements)}
         index = torch.as_tensor(
             [slot[z] for z in found], device=self._placement.device

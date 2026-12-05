@@ -8,11 +8,12 @@ automatic differentiation instead of hand coded derivatives.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from math import log, sqrt
 from typing import Any
 
 import numpy as np
-from ase.data import chemical_symbols
+from ase.data import atomic_numbers, chemical_symbols
 from ase.units import Bohr
 
 from arrayff.core.dispatch import do
@@ -21,10 +22,13 @@ from arrayff.models.base import Potential
 from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import pair_view
 
-__all__ = ["EMT", "EMT_PARAMETERS", "beta"]
+__all__ = ["EMT", "EMT_PARAMETERS", "EMT_PARAMETER_NAMES", "beta"]
+
+#: Order of the seven per element parameters in a table row.
+EMT_PARAMETER_NAMES = ("E0", "s0", "V0", "eta2", "kappa", "lambda", "n0")
 
 #: (E0 [eV], s0 [bohr], V0 [eV], eta2 [1/bohr], kappa [1/bohr],
-#:  lambda [1/bohr], n0 [1/bohr^3])
+#:  lambda [1/bohr], n0 [1/bohr^3]), the table of :mod:`ase.calculators.emt`.
 EMT_PARAMETERS: dict[
     str, tuple[float, float, float, float, float, float, float]
 ] = {
@@ -48,28 +52,81 @@ beta = 1.809
 _CUTOFF_EPS = 1e-4
 
 
-def _gamma1_gamma2(
-    s0: float, eta2: float, kappa: float, rc: float, acut: float
-):
-    """Return the two fcc lattice sums used by EMT (ASE convention)."""
-    n = np.array([12.0, 6.0, 24.0])
-    r = beta * s0 * np.sqrt([1.0, 2.0, 3.0])
-    w = 1.0 / (1.0 + np.exp(acut * (r - rc)))
-    x = n * w / 12.0
-    gamma1 = float(x @ np.exp(-eta2 * (r - beta * s0)))
-    gamma2 = float(x @ np.exp(-kappa / beta * (r - beta * s0)))
+#: Shells of the fcc lattice sums: (neighbour count, distance / (beta s0)).
+_FCC_SHELLS = ((12.0, 1.0), (6.0, sqrt(2.0)), (24.0, sqrt(3.0)))
+
+
+def _gamma1_gamma2(s0: Any, eta2: Any, kappa: Any, rc: float, acut: float):
+    """Return the two fcc lattice sums used by EMT (ASE convention).
+
+    Element-wise in ``s0``, ``eta2`` and ``kappa`` (lengths in Angstrom) and
+    written with :func:`do`, so it differentiates with respect to them.
+    """
+    gamma1 = gamma2 = None
+    for count, factor in _FCC_SHELLS:
+        r = beta * s0 * factor
+        x = count / 12.0 / (1.0 + do("exp", acut * (r - rc)))
+        term1 = x * do("exp", -eta2 * (r - beta * s0))
+        term2 = x * do("exp", -kappa / beta * (r - beta * s0))
+        gamma1 = term1 if gamma1 is None else gamma1 + term1
+        gamma2 = term2 if gamma2 is None else gamma2 + term2
     return gamma1, gamma2
 
 
+def _symbol(key: str | int) -> str:
+    if isinstance(key, str) and not key.isdigit():
+        if key not in atomic_numbers:
+            raise ValueError(f"unknown element {key!r} in EMT parameters")
+        return key
+    return chemical_symbols[int(key)]
+
+
+def _parameter_table(
+    parameters: Mapping[Any, Any] | None,
+) -> dict[str, tuple[float, ...]]:
+    """Normalise a parameter table to ``{symbol: (E0, ..., n0)}``.
+
+    Keys are symbols or atomic numbers; a row is a 7-sequence in the order
+    of :data:`EMT_PARAMETER_NAMES` or a mapping with those names.
+    """
+    if parameters is None:
+        return dict(EMT_PARAMETERS)
+    table: dict[str, tuple[float, ...]] = {}
+    for key, row in parameters.items():
+        if isinstance(row, Mapping):
+            missing = [n for n in EMT_PARAMETER_NAMES if n not in row]
+            if missing:
+                raise KeyError(f"EMT parameters of {key!r} miss {missing}")
+            values = tuple(float(row[n]) for n in EMT_PARAMETER_NAMES)
+        else:
+            values = tuple(float(v) for v in row)
+            if len(values) != len(EMT_PARAMETER_NAMES):
+                raise ValueError(
+                    f"EMT parameters of {key!r} need 7 values "
+                    f"{EMT_PARAMETER_NAMES}, got {len(values)}"
+                )
+        table[_symbol(key)] = values
+    if not table:
+        raise ValueError("EMT parameters are empty")
+    return table
+
+
 def _cutoff(
-    asap_cutoff: bool, numbers: np.ndarray | None
+    asap_cutoff: bool,
+    numbers: np.ndarray | None,
+    s0_table: Mapping[str, float] | None = None,
 ) -> tuple[float, float, float]:
-    """Return ``(rc, rc_list)`` of the logistic cutoff."""
+    """Return ``(rc, rc_list, acut)`` of the logistic cutoff.
+
+    ``s0_table`` maps symbols to ``s0`` [bohr] (default: the ASE table).
+    """
+    if s0_table is None:
+        s0_table = {s: p[1] for s, p in EMT_PARAMETERS.items()}
     if asap_cutoff and numbers is not None:
         symbols = {chemical_symbols[int(z)] for z in np.unique(numbers)}
-        s0_max = max(EMT_PARAMETERS[s][1] for s in symbols) * Bohr
+        s0_max = max(s0_table[s] for s in symbols) * Bohr
     else:
-        s0_max = max(p[1] for p in EMT_PARAMETERS.values()) * Bohr
+        s0_max = max(s0_table.values()) * Bohr
     r1nn = beta * s0_max
     rc = r1nn * 0.5 * (sqrt(3.0) + 2.0)
     r4nn = 2.0 * r1nn
@@ -79,7 +136,14 @@ def _cutoff(
 
 
 class EMT(Potential[dict[str, Any]]):
-    """Effective medium theory for Al, Cu, Ag, Au, Ni, Pd, Pt (plus H/C/N/O)."""
+    """Effective medium theory for Al, Cu, Ag, Au, Ni, Pd, Pt (plus H/C/N/O).
+
+    ``parameters`` replaces the ASE table: ``{symbol or Z: row}`` with a row
+    of seven values in the order of :data:`EMT_PARAMETER_NAMES` (units as in
+    :data:`EMT_PARAMETERS`) or a mapping with those names.  The logistic
+    cutoff is computed from ``cutoff_s0`` (``{symbol: s0 [bohr]}``, default
+    the ``s0`` column of the table), as ASE does from its module table.
+    """
 
     name = "emt"
 
@@ -97,10 +161,22 @@ class EMT(Potential[dict[str, Any]]):
         jit: bool = False,
         method: str = "auto",
         layout: str | None = None,
+        parameters: Mapping[Any, Any] | None = None,
+        cutoff_s0: Mapping[Any, float] | None = None,
     ) -> None:
         self.asap_cutoff = bool(asap_cutoff)
+        self.table = _parameter_table(parameters)
+        if cutoff_s0 is None:
+            self.cutoff_s0 = {s: row[1] for s, row in self.table.items()}
+        else:
+            self.cutoff_s0 = {
+                _symbol(k): float(v) for k, v in cutoff_s0.items()
+            }
+        self.explicit_cutoff = None if cutoff is None else float(cutoff)
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
-        self.rc, rc_list, self.acut = _cutoff(self.asap_cutoff, None)
+        self.rc, rc_list, self.acut = _cutoff(
+            self.asap_cutoff, None, self.cutoff_s0
+        )
         super().__init__(
             cutoff or rc_list,
             backend=backend,
@@ -117,47 +193,59 @@ class EMT(Potential[dict[str, Any]]):
     def _cutoff_for(self, atoms) -> float:
         if not self.asap_cutoff:
             return self.cutoff
-        return _cutoff(True, np.asarray(atoms.numbers))[1]
+        return _cutoff(True, np.asarray(atoms.numbers), self.cutoff_s0)[1]
+
+    def _rows(self, elements: Sequence[int] | np.ndarray) -> np.ndarray:
+        """The ``(n, 7)`` table rows of ``elements`` (table units)."""
+        rows = []
+        for z in elements:
+            symbol = chemical_symbols[int(z)]
+            if symbol not in self.table:
+                raise NotImplementedError(
+                    f"No EMT potential for {symbol} (Z={int(z)})"
+                )
+            rows.append(self.table[symbol])
+        return np.array(rows, dtype=float)
+
+    def _derived(
+        self, elements: np.ndarray, raw: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Kernel parameters from ``raw`` (backend arrays, table units).
+
+        The cutoff (``rc``, ``acut``, neighbour cutoff) comes from the
+        frozen ``cutoff_s0`` table, not from ``raw``.
+        """
+        rc, rc_list, acut = _cutoff(self.asap_cutoff, elements, self.cutoff_s0)
+        s0 = raw["s0"] * Bohr
+        eta2 = raw["eta2"] / Bohr
+        kappa = raw["kappa"] / Bohr
+        gamma1, gamma2 = _gamma1_gamma2(s0, eta2, kappa, rc, acut)
+        return {
+            "E0": raw["E0"],
+            "s0": s0,
+            "V0": raw["V0"],
+            "eta2": eta2,
+            "kappa": kappa,
+            "lambda": raw["lambda"] / Bohr,
+            "n0": raw["n0"] / Bohr**3,
+            "inv12gamma1": 1.0 / (12.0 * gamma1),
+            "neghalfv0overgamma2": -0.5 * raw["V0"] / gamma2,
+            "rc": self._to_backend(rc),
+            "acut": self._to_backend(acut),
+            "cutoff": self._to_backend(rc_list),
+        }
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
         key = tuple(int(z) for z in elements)
         cached = self._param_cache.get(key)
         if cached is not None:
             return cached
-        rows = []
-        for z in elements:
-            symbol = chemical_symbols[int(z)]
-            if symbol not in EMT_PARAMETERS:
-                raise NotImplementedError(
-                    f"No EMT potential for {symbol} (Z={int(z)})"
-                )
-            rows.append(EMT_PARAMETERS[symbol])
-        table = np.array(rows, dtype=float)
-        rc, rc_list, acut = _cutoff(self.asap_cutoff, elements)
-        s0 = table[:, 1] * Bohr
-        eta2 = table[:, 3] / Bohr
-        kappa = table[:, 4] / Bohr
-        gamma1 = np.empty(len(rows))
-        gamma2 = np.empty(len(rows))
-        for i, (s0_i, eta2_i, kappa_i) in enumerate(zip(s0, eta2, kappa)):
-            gamma1[i], gamma2[i] = _gamma1_gamma2(
-                float(s0_i), float(eta2_i), float(kappa_i), rc, acut
-            )
-        data = {
-            "E0": table[:, 0],
-            "s0": s0,
-            "V0": table[:, 2],
-            "eta2": eta2,
-            "kappa": kappa,
-            "lambda": table[:, 5] / Bohr,
-            "n0": table[:, 6] / Bohr**3,
-            "inv12gamma1": 1.0 / (12.0 * gamma1),
-            "neghalfv0overgamma2": -0.5 * table[:, 2] / gamma2,
-            "rc": rc,
-            "acut": acut,
-            "cutoff": rc_list,
+        table = self._rows(elements)
+        raw = {
+            name: self._to_backend(table[:, i])
+            for i, name in enumerate(EMT_PARAMETER_NAMES)
         }
-        result = {name: self._to_backend(value) for name, value in data.items()}
+        result = self._derived(np.asarray(elements), raw)
         self._param_cache[key] = result
         return result
 

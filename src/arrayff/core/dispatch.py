@@ -161,6 +161,21 @@ def do(fn: str, *args: Any, like: str | None = None, **kwargs: Any) -> Any:
     like:
         Force a backend instead of inferring it from ``args``.
     """
+    if (
+        like is None
+        and args
+        and type(args[0]) is np.ndarray
+        and all(_is_plain(arg) for arg in args)
+    ):
+        # NumPy fast path: kernels issue hundreds of small calls per
+        # evaluation, and autoray's inference plus the autograd probe cost
+        # more than the operation itself on small arrays.
+        impl = _DO_CACHE.get(("numpy", fn))
+        if impl is None:
+            register_autograd_alias()
+            impl = get_function("numpy", fn)
+            _DO_CACHE["numpy", fn] = impl
+        return impl(*args, **kwargs)
     register_autograd_alias()
     if (
         like is None
@@ -273,12 +288,61 @@ def _numpy_segment_sum(
 
 
 _AUTOGRAD_SEGMENT_SUM: Any = None
+_AUTOGRAD_GATHER_VJP = False
+
+
+def _register_autograd_gather_vjp() -> None:
+    """Replace autograd's ``x[idx]`` backward by :func:`_numpy_segment_sum`.
+
+    autograd scatters the gradient of an integer gather with ``np.add.at``,
+    which is an order of magnitude slower than ``bincount``.  Gathers along
+    the first axis with a 1-D integer index take the fast route; any other
+    index keeps autograd's own ``untake``.  Registered once, process wide.
+    """
+    global _AUTOGRAD_GATHER_VJP
+    if _AUTOGRAD_GATHER_VJP:
+        return
+    _AUTOGRAD_GATHER_VJP = True
+    from autograd.core import primitive_vjps
+    from autograd.extend import SparseObject, defvjp, vspace
+    from autograd.numpy.numpy_boxes import ArrayBox
+    from autograd.numpy.numpy_vjps import untake
+
+    getitem = ArrayBox.__getitem__
+    if getitem not in primitive_vjps:  # unexpected autograd layout
+        return
+
+    def gather_vjp(ans: Any, array: Any, index: Any) -> Any:
+        space = vspace(array)
+        fast = (
+            isinstance(index, np.ndarray)
+            and index.ndim == 1
+            and index.dtype.kind in "iu"
+            and np.dtype(space.dtype).kind == "f"
+            and len(space.shape) >= 1
+            and (index.size == 0 or int(index.min()) >= 0)
+        )
+        if not fast:
+            return lambda g: untake(g, index, space)
+        rows = int(space.shape[0])
+
+        def vjp(g: Any) -> Any:
+            def add(target: np.ndarray) -> np.ndarray:
+                target += _numpy_segment_sum(np.asarray(g), index, rows)
+                return target
+
+            return SparseObject(space, add)
+
+        return vjp
+
+    defvjp(getitem, gather_vjp)
 
 
 def _autograd_segment_sum(
     data: Any, segment_ids: np.ndarray, num_segments: int
 ) -> Any:
     global _AUTOGRAD_SEGMENT_SUM
+    _register_autograd_gather_vjp()
     if _AUTOGRAD_SEGMENT_SUM is None:
         from autograd.extend import defvjp, primitive
 

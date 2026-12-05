@@ -3,7 +3,7 @@
 The kernel runs on the cached pair table and on the
 :class:`~arrayff.neighbors._manybody.TripletList` built from it, and goes
 through :func:`~arrayff.core.dispatch.do`, so it works on every backend.
-Forces and stress are closed-form (``analytic``, see ``_meam_gradient``) and
+Forces and stress are closed-form (``analytic``, see ``_meam_terms``) and
 stay differentiable in the parameters; ``method="autodiff"`` differentiates
 the energy instead.  Per-atom energies are the embedding energy plus half of
 every screened pair.
@@ -98,148 +98,37 @@ def _ebound(cmax: float) -> float:
 
 
 # -- kernels (backend agnostic, ``do`` only) ---------------------------------
-def _radial_cutoff(r: Any, rc: float, delr: float) -> Any:
-    """1 below ``rc - delr``, ``(1 - (1 - x)^4)^2`` across, 0 beyond ``rc``."""
-    x = (rc - r) / delr
-    x = do("where", x < 0.0, x * 0.0, do("where", x > 1.0, x * 0.0 + 1.0, x))
-    return (1.0 - (1.0 - x) ** 4) ** 2
+# A single forward pass.  Each ``*_terms`` helper returns its value together
+# with the hand-written derivative the closed-form forces need, or ``None``
+# in place of the derivative when ``slopes=False`` (energies and the
+# autodiff path).  :func:`_meam_terms` chains them (embedding -> partial
+# densities -> edge weights and unit vectors, pair term, cutoff, and the
+# screening factors of every triplet); ``per_atom_energy`` and ``analytic``
+# both call it, so the energy has one source.
 
 
-def _rose(r: Any, re: Any, alpha: Any, ec: Any) -> Any:
-    astar = alpha * (r / re - 1.0)
-    return -ec * (1.0 + astar) * do("exp", -astar)
+def _cutoff_terms(r, rc, delr, slopes=True) -> tuple[Any, Any]:
+    """``fc`` and ``d fc / dr``.
 
-
-def _g(gamma: Any, ibar: Any, choices: tuple[int, ...]) -> Any:
-    """``G(Gamma)`` for every ``ibar`` form present (see LAMMPS docs)."""
-
-    def one(value: int) -> Any:
-        if value in (0, 4):
-            shifted = 1.0 + gamma
-            safe = do("where", shifted > 1e-12, shifted, shifted * 0.0 + 1e-12)
-            return do("sqrt", safe)
-        if value == 1:
-            return do("exp", 0.5 * gamma)
-        if value == 3:
-            return 2.0 / (1.0 + do("exp", -gamma))
-        if value == -5:
-            shifted = 1.0 + gamma
-            ones = gamma * 0.0 + 1.0
-            sign = do("where", shifted >= 0.0, ones, -ones)
-            magnitude = do("abs", shifted)
-            tiny = ones * 1e-30
-            safe = do("where", magnitude > 1e-30, magnitude, tiny)
-            return sign * do("sqrt", safe)
-        raise NotImplementedError(f"MEAM ibar={value} is not implemented")
-
-    result = one(choices[0])
-    for value in choices[1:]:
-        result = do("where", ibar == value, one(value), result)
-    return result
-
-
-def _background(rho0, rho1, rho2, rho3, t, ibar, choices):
-    """``rho0 G(Gamma)``, zero where there is no density."""
-    occupied = rho0 > 0.0
-    safe = do("where", occupied, rho0, rho0 * 0.0 + 1.0)
-    gamma = (t[..., 1] * rho1 + t[..., 2] * rho2 + t[..., 3] * rho3) / (
-        safe * safe
-    )
-    return do("where", occupied, rho0 * _g(gamma, ibar, choices), rho0 * 0.0)
-
-
-def _embedding(background, reference, asub, esub):
-    ratio = background / reference
-    positive = ratio > 0.0
-    safe = do("where", positive, ratio, ratio * 0.0 + 1.0)
-    value = asub * esub * ratio * do("log", safe)
-    return do("where", positive, value, ratio * 0.0)
-
-
-def _shell_density(r, species, params, rc, delr, choices):
-    """Background density of the reference shell of ``species`` at ``r``."""
-    re = params["re"][species]
-    rozero = params["rozero"][species]
-    beta = params["beta"][species]
-    fc = _radial_cutoff(r, rc, delr)
-    scaled = r / re - 1.0
-    w = [rozero * do("exp", -beta[..., k] * scaled) * fc for k in range(4)]
-    rho0 = params["z"][species] * w[0]
-    rho1 = params["s1"][species] * w[1] ** 2
-    rho2 = params["s2"][species] * w[2] ** 2
-    rho3 = params["s3"][species] * w[3] ** 2
-    t = params["t"][species]
-    ibar = params["ibar"][species]
-    return _background(rho0, rho1, rho2, rho3, t, ibar, choices)
-
-
-def _reference_density(params, rc, delr, choices):
-    """``(S,)`` background density of each element's reference crystal.
-
-    It is the shell density at ``r = re``, computed from ``params`` so it
-    follows (and is differentiable in) ``re``, ``rozero``, ``beta``, ``t``.
+    ``fc`` is 1 below ``rc - delr``, ``(1 - (1 - x)^4)^2`` across, 0 beyond
+    ``rc``.
     """
-    return _shell_density(
-        params["re"], params["index"], params, rc, delr, choices
-    )
-
-
-def _phi(r, species, params, reference, rc, delr, choices):
-    """Pair potential of the reference crystal of ``species``.
-
-    ``reference`` is the reference density of ``species`` (per entry).
-    """
-    rho = _shell_density(r, species, params, rc, delr, choices)
-    embedding = _embedding(
-        rho,
-        reference,
-        params["asub"][species],
-        params["esub"][species],
-    )
-    rose = _rose(
-        r,
-        params["re"][species],
-        params["alpha"][species],
-        params["esub"][species],
-    )
-    return 2.0 / params["z"][species] * (rose - embedding)
-
-
-def _switch(xik, xjk, cmin, cmax):
-    """``s_ijk``: 1 outside the ellipse, the switch of ``C`` inside it."""
-    difference = xik - xjk
-    denominator = 1.0 - difference * difference
-    bound = cmax * cmax / (4.0 * (cmax - 1.0))
-    outside = (denominator <= 1e-8) | (xik > bound) | (xjk > bound)
-    safe = do("where", outside, denominator * 0.0 + 1.0, denominator)
-    c = (2.0 * (xik + xjk) - difference * difference - 1.0) / safe
-    x = (c - cmin) / (cmax - cmin)
-    x = do("where", x < 0.0, x * 0.0, do("where", x > 1.0, x * 0.0 + 1.0, x))
-    value = (1.0 - (1.0 - x) ** 4) ** 2
-    return do("where", outside, value * 0.0 + 1.0, value)
-
-
-# -- closed-form derivatives (``analytic``) ----------------------------------
-# Each ``*_terms`` helper returns the value of its energy counterpart above
-# together with its derivative, written out by hand; ``_meam_gradient``
-# chains them into ``dE / d(edge vector)`` (embedding -> partial densities
-# -> edge weights and unit vectors, pair term, cutoff, and the screening
-# factors of every triplet).
-
-
-def _cutoff_terms(r, rc, delr):
-    """:func:`_radial_cutoff` and its derivative ``d fc / dr``."""
     x = (rc - r) / delr
     live = (x > 0.0) & (x < 1.0)
     x = do("where", x < 0.0, x * 0.0, do("where", x > 1.0, x * 0.0 + 1.0, x))
     tail = (1.0 - x) ** 3
     inner = 1.0 - tail * (1.0 - x)
+    if not slopes:
+        return inner * inner, None
     slope = -8.0 * inner * tail / delr
     return inner * inner, do("where", live, slope, slope * 0.0)
 
 
-def _g_terms(gamma, ibar, choices):
-    """``G(Gamma)`` of :func:`_g` and ``dG / dGamma``."""
+def _g_terms(gamma, ibar, choices, slopes=True) -> tuple[Any, Any]:
+    """``G(Gamma)`` for every ``ibar`` form present and ``dG / dGamma``.
+
+    The forms follow the LAMMPS docs.
+    """
 
     def one(value: int) -> tuple[Any, Any]:
         if value in (0, 4):
@@ -247,13 +136,17 @@ def _g_terms(gamma, ibar, choices):
             live = shifted > 1e-12
             safe = do("where", live, shifted, shifted * 0.0 + 1e-12)
             root = do("sqrt", safe)
+            if not slopes:
+                return root, None
             return root, do("where", live, 0.5 / root, root * 0.0)
         if value == 1:
             g = do("exp", 0.5 * gamma)
-            return g, 0.5 * g
+            return g, (0.5 * g if slopes else None)
         if value == 3:
             decay = do("exp", -gamma)
             denominator = 1.0 + decay
+            if not slopes:
+                return 2.0 / denominator, None
             return (
                 2.0 / denominator,
                 2.0 * decay / (denominator * denominator),
@@ -265,6 +158,8 @@ def _g_terms(gamma, ibar, choices):
             magnitude = do("abs", shifted)
             live = magnitude > 1e-30
             root = do("sqrt", do("where", live, magnitude, ones * 1e-30))
+            if not slopes:
+                return sign * root, None
             return sign * root, do("where", live, 0.5 / root, root * 0.0)
         raise NotImplementedError(f"MEAM ibar={value} is not implemented")
 
@@ -273,49 +168,68 @@ def _g_terms(gamma, ibar, choices):
         g, dg = one(choice)
         chosen = ibar == choice
         value = do("where", chosen, g, value)
-        slope = do("where", chosen, dg, slope)
+        if slopes:
+            slope = do("where", chosen, dg, slope)
     return value, slope
 
 
-def _background_terms(rho0, rho1, rho2, rho3, t, ibar, choices):
-    """:func:`_background` and its derivatives in ``rho0`` .. ``rho3``."""
+def _g(gamma: Any, ibar: Any, choices: tuple[int, ...]) -> Any:
+    """``G(Gamma)`` alone (the value of :func:`_g_terms`)."""
+    return _g_terms(gamma, ibar, choices, slopes=False)[0]
+
+
+def _background_terms(
+    rho0, rho1, rho2, rho3, t, ibar, choices, slopes=True
+) -> tuple[Any, Any, Any]:
+    """``rho0 G(Gamma)`` (zero where there is no density) and its
+    derivatives in ``rho0`` and in ``rho1`` .. ``rho3``."""
     occupied = rho0 > 0.0
     safe = do("where", occupied, rho0, rho0 * 0.0 + 1.0)
     gamma = (t[..., 1] * rho1 + t[..., 2] * rho2 + t[..., 3] * rho3) / (
         safe * safe
     )
-    g, dg = _g_terms(gamma, ibar, choices)
+    g, dg = _g_terms(gamma, ibar, choices, slopes)
     zero = rho0 * 0.0
     value = do("where", occupied, rho0 * g, zero)
+    if not slopes:
+        return value, None, None
     d0 = do("where", occupied, g - 2.0 * gamma * dg, zero)
     scale = do("where", occupied, dg / safe, zero)
     return value, d0, [scale * t[..., order] for order in (1, 2, 3)]
 
 
-def _embedding_terms(background, reference, asub, esub):
-    """:func:`_embedding` and its derivative in ``background``."""
+def _embedding_terms(
+    background, reference, asub, esub, slopes=True
+) -> tuple[Any, Any]:
+    """Embedding energy and its derivative in ``background``."""
     ratio = background / reference
     positive = ratio > 0.0
     log = do("log", do("where", positive, ratio, ratio * 0.0 + 1.0))
     scale = asub * esub
     zero = ratio * 0.0
     value = do("where", positive, scale * ratio * log, zero)
+    if not slopes:
+        return value, None
     slope = do("where", positive, scale * (log + 1.0) / reference, zero)
     return value, slope
 
 
-def _shell_terms(r, species, params, rc, delr, choices):
-    """:func:`_shell_density` and its derivative in ``r``."""
+def _shell_terms(
+    r, species, params, rc, delr, choices, slopes=True
+) -> tuple[Any, Any]:
+    """Background density of the reference shell of ``species`` at ``r``,
+    and its derivative in ``r``."""
     re = params["re"][species]
     rozero = params["rozero"][species]
     beta = params["beta"][species]
-    fc, dfc = _cutoff_terms(r, rc, delr)
+    fc, dfc = _cutoff_terms(r, rc, delr, slopes)
     scaled = r / re - 1.0
     w, dw = [], []
     for k in range(4):
         base = rozero * do("exp", -beta[..., k] * scaled)
         w.append(base * fc)
-        dw.append(base * (dfc - beta[..., k] / re * fc))
+        if slopes:
+            dw.append(base * (dfc - beta[..., k] / re * fc))
     z = params["z"][species]
     sums = [params[name][species] for name in ("s1", "s2", "s3")]
     rho = [s * w[k + 1] ** 2 for k, s in enumerate(sums)]
@@ -327,32 +241,57 @@ def _shell_terms(r, species, params, rc, delr, choices):
         params["t"][species],
         params["ibar"][species],
         choices,
+        slopes,
     )
+    if not slopes:
+        return value, None
     slope = d0 * z * dw[0]
     for k, s in enumerate(sums):
         slope = slope + dl[k] * 2.0 * s * w[k + 1] * dw[k + 1]
     return value, slope
 
 
-def _phi_terms(r, species, params, reference, rc, delr, choices):
-    """:func:`_phi` and its derivative in ``r``."""
-    rho, drho = _shell_terms(r, species, params, rc, delr, choices)
+def _reference_density(params, rc, delr, choices):
+    """``(S,)`` background density of each element's reference crystal.
+
+    It is the shell density at ``r = re``, computed from ``params`` so it
+    follows (and is differentiable in) ``re``, ``rozero``, ``beta``, ``t``.
+    """
+    return _shell_terms(
+        params["re"], params["index"], params, rc, delr, choices, False
+    )[0]
+
+
+def _phi_terms(
+    r, species, params, reference, rc, delr, choices, slopes=True
+) -> tuple[Any, Any]:
+    """Pair potential of the reference crystal of ``species`` and its
+    derivative in ``r``.
+
+    ``reference`` is the reference density of ``species`` (per entry).
+    """
+    rho, drho = _shell_terms(r, species, params, rc, delr, choices, slopes)
     esub = params["esub"][species]
     embedding, slope = _embedding_terms(
-        rho, reference, params["asub"][species], esub
+        rho, reference, params["asub"][species], esub, slopes
     )
     re = params["re"][species]
     alpha = params["alpha"][species]
     astar = alpha * (r / re - 1.0)
     decay = do("exp", -astar)
     rose = -esub * (1.0 + astar) * decay
-    drose = esub * alpha / re * astar * decay
     factor = 2.0 / params["z"][species]
+    if not slopes:
+        return factor * (rose - embedding), None
+    drose = esub * alpha / re * astar * decay
     return factor * (rose - embedding), factor * (drose - slope * drho)
 
 
-def _switch_terms(xik, xjk, cmin, cmax):
-    """:func:`_switch` and its derivatives in ``xik`` and ``xjk``."""
+def _switch_terms(xik, xjk, cmin, cmax, slopes=True) -> tuple[Any, Any, Any]:
+    """``s_ijk`` and its derivatives in ``xik`` and ``xjk``.
+
+    ``s_ijk`` is 1 outside the ellipse and the switch of ``C`` inside it.
+    """
     difference = xik - xjk
     square = difference * difference
     denominator = 1.0 - square
@@ -368,6 +307,8 @@ def _switch_terms(xik, xjk, cmin, cmax):
     inner = 1.0 - tail * (1.0 - x)
     zero = x * 0.0
     value = do("where", outside, zero + 1.0, inner * inner)
+    if not slopes:
+        return value, None, None
     dsdc = do("where", live, 8.0 * inner * tail / width, zero)
     dsdc = do("where", outside, zero, dsdc)
     cross = 2.0 * difference * numerator / (safe * safe)
@@ -376,8 +317,11 @@ def _switch_terms(xik, xjk, cmin, cmax):
     return value, dik, djk
 
 
-def _screening_terms(view, nbrs, species, params):
-    """:func:`_screening` plus the triplet terms its derivative needs."""
+def _screening_terms(
+    view, nbrs, species, params, slopes=True
+) -> tuple[Any, Any]:
+    """``S_ij`` of every edge (1 when no third atom is near the bond), plus
+    the triplet terms its derivative needs (``None`` without slopes)."""
     triplets = nbrs.triplets
     count = int(view.r.shape[0])
     if triplets is None or int(triplets.center.shape[0]) == 0:
@@ -394,17 +338,20 @@ def _screening_terms(view, nbrs, species, params):
     s_first = species[triplets.first]
     s_second = species[triplets.second]
     cmin, cmax = params["cmin"], params["cmax"]
+    # Bond i->first screened by second, and bond i->second by first.
     one, a1, b1 = _switch_terms(
         r2 / r1,
         r12 / r1,
         cmin[centre, s_first, s_second],
         cmax[centre, s_first, s_second],
+        slopes,
     )
     two, a2, b2 = _switch_terms(
         r1 / r2,
         r12 / r2,
         cmin[centre, s_second, s_first],
         cmax[centre, s_second, s_first],
+        slopes,
     )
     factors = do("concatenate", [one, two], axis=0)
     edges = do("concatenate", [first, second], axis=0)
@@ -417,9 +364,15 @@ def _screening_terms(view, nbrs, species, params):
         count,
     )
     screen = do("where", hits > 0.0, total * 0.0, do("exp", total))
+    if not slopes:
+        return screen, None
     parts = (first, second, d_first, d_second, gap, r1, r2, r12)
-    slopes = (a1, b1, a2, b2, blocked, safe)
-    return screen, (parts, slopes)
+    return screen, (parts, (a1, b1, a2, b2, blocked, safe))
+
+
+def _screening(view, nbrs, species, params):
+    """``S_ij`` alone (the value of :func:`_screening_terms`)."""
+    return _screening_terms(view, nbrs, species, params, slopes=False)[0]
 
 
 def _screening_gradient(g_screen, screen, terms, count):
@@ -449,16 +402,20 @@ def _screening_gradient(g_screen, screen, terms, count):
     )
 
 
-def _meam_gradient(system, nbrs, params, rc, delr, choices):
-    """``(energies (N,), dE / d(edge vector) (E, 3), pair view)``."""
+def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
+    """``(energies (N,), dE / d(edge vector) (E, 3), pair view)``.
+
+    With ``derivatives=False`` the gradient is ``None`` and no slope is
+    computed; the energies are the same expressions either way.
+    """
     species = system.species
     view = pair_view(system, nbrs.pairs)
     r = view.r
     count = int(r.shape[0])
     centre = view.gather_i(species)
     neighbour = view.gather_j(species)
-    screen, terms = _screening_terms(view, nbrs, species, params)
-    fc, dfc = _cutoff_terms(r, rc, delr)
+    screen, terms = _screening_terms(view, nbrs, species, params, derivatives)
+    fc, dfc = _cutoff_terms(r, rc, delr, derivatives)
     weight = screen * fc
     re = params["re"][neighbour]
     beta = params["beta"][neighbour]
@@ -494,6 +451,7 @@ def _meam_gradient(system, nbrs, params, rc, delr, choices):
         params["t"][species],
         params["ibar"][species],
         choices,
+        derivatives,
     )
     reference = _reference_density(params, rc, delr, choices)
     embedding, slope = _embedding_terms(
@@ -501,11 +459,14 @@ def _meam_gradient(system, nbrs, params, rc, delr, choices):
         reference[species],
         params["asub"][species],
         params["esub"][species],
+        derivatives,
     )
     phi, dphi = _phi_terms(
-        r, centre, params, reference[centre], rc, delr, choices
+        r, centre, params, reference[centre], rc, delr, choices, derivatives
     )
     energies = embedding + view.to_atoms(0.5 * phi * weight)
+    if not derivatives:
+        return energies, None, view
     # dE / d rho_l of the centre atom, gathered onto its edges.
     f0 = view.gather_i(slope * d0)
     f1 = view.gather_i(slope * dl[0])
@@ -556,47 +517,6 @@ def _meam_gradient(system, nbrs, params, rc, delr, choices):
             g_weight * fc, screen, terms, count
         )
     return energies, gradient, view
-
-
-def _screening(view, nbrs, species, params):
-    """``S_ij`` of every edge (1 when no third atom is near the bond)."""
-    triplets = nbrs.triplets
-    count = int(view.r.shape[0])
-    if triplets is None or int(triplets.center.shape[0]) == 0:
-        return view.r * 0.0 + 1.0
-    first = triplets.edge_first
-    second = triplets.edge_second
-    d_first = view.vectors[first]
-    d_second = view.vectors[second]
-    r1 = do("sum", d_first * d_first, axis=-1)
-    r2 = do("sum", d_second * d_second, axis=-1)
-    gap = d_second - d_first
-    r12 = do("sum", gap * gap, axis=-1)
-    centre = species[triplets.center]
-    s_first = species[triplets.first]
-    s_second = species[triplets.second]
-    cmin, cmax = params["cmin"], params["cmax"]
-    # Bond i->first screened by second, and bond i->second by first.
-    one = _switch(
-        r2 / r1,
-        r12 / r1,
-        cmin[centre, s_first, s_second],
-        cmax[centre, s_first, s_second],
-    )
-    two = _switch(
-        r1 / r2,
-        r12 / r2,
-        cmin[centre, s_second, s_first],
-        cmax[centre, s_second, s_first],
-    )
-    factors = do("concatenate", [one, two], axis=0)
-    edges = do("concatenate", [first, second], axis=0)
-    blocked = factors <= 0.0
-    logs = do("log", do("where", blocked, factors * 0.0 + 1.0, factors))
-    zeros = do("where", blocked, factors * 0.0 + 1.0, factors * 0.0)
-    total = segment_sum(logs, edges, count)
-    hits = segment_sum(zeros, edges, count)
-    return do("where", hits > 0.0, total * 0.0, do("exp", total))
 
 
 class MEAM(Potential[dict[str, Any]]):
@@ -750,17 +670,16 @@ class MEAM(Potential[dict[str, Any]]):
     ) -> dict[str, Any]:
         """Energies, and closed-form forces and stress when asked for.
 
-        ``dE / d(edge vector)`` comes from :func:`_meam_gradient`; an edge
+        ``dE / d(edge vector)`` comes from :func:`_meam_terms`; an edge
         ``i -> j`` pushes ``+g`` on ``i`` and ``-g`` on ``j``, and the
         virial is ``sum d_ij (x) g_ij`` (the strain derivative).
         """
         out: dict[str, Any] = {}
-        if "forces" not in want and "stress" not in want:
-            energies = self.per_atom_energy(system, nbrs, params)
-        else:
-            energies, gradient, view = _meam_gradient(
-                system, nbrs, params, self.rc, self.delr, self._choices
-            )
+        derivatives = "forces" in want or "stress" in want
+        energies, gradient, view = _meam_terms(
+            system, nbrs, params, self.rc, self.delr, self._choices, derivatives
+        )
+        if gradient is not None:
             if "forces" in want:
                 out["forces"] = view.to_atoms(gradient) - segment_sum(
                     gradient, view.neighbour, view.n_atoms
@@ -782,67 +701,6 @@ class MEAM(Potential[dict[str, Any]]):
     def per_atom_energy(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
     ) -> Any:
-        species = system.species
-        view = pair_view(system, nbrs.pairs)
-        r = view.r
-        centre = view.gather_i(species)
-        neighbour = view.gather_j(species)
-        weight = _screening(view, nbrs, species, params) * _radial_cutoff(
-            r, self.rc, self.delr
-        )
-        re = params["re"][neighbour]
-        beta = params["beta"][neighbour]
-        rozero = params["rozero"][neighbour]
-        scaled = r / re - 1.0
-        w = [
-            rozero * do("exp", -beta[..., order] * scaled) * weight
-            for order in range(4)
-        ]
-        unit = view.vectors / r[:, None]
-        outer = unit[:, :, None] * unit[:, None, :]
-        cubic = outer[:, :, :, None] * unit[:, None, None, :]
-        count = int(r.shape[0])
-        rho0 = view.to_atoms(w[0])
-        linear = view.to_atoms(w[1][:, None] * unit)
-        tensor2 = view.to_atoms(
-            do("reshape", w[2][:, None, None] * outer, (count, 9))
-        )
-        trace2 = view.to_atoms(w[2])
-        tensor3 = view.to_atoms(
-            do("reshape", w[3][:, None, None, None] * cubic, (count, 27))
-        )
-        linear3 = view.to_atoms(w[3][:, None] * unit)
-        rho1 = do("sum", linear * linear, axis=-1)
-        rho2 = do("sum", tensor2 * tensor2, axis=-1) - trace2 * trace2 / 3.0
-        rho3 = do("sum", tensor3 * tensor3, axis=-1) - 0.6 * do(
-            "sum", linear3 * linear3, axis=-1
-        )
-        background = _background(
-            rho0,
-            rho1,
-            rho2,
-            rho3,
-            params["t"][species],
-            params["ibar"][species],
-            self._choices,
-        )
-        reference = _reference_density(
-            params, self.rc, self.delr, self._choices
-        )
-        embedding = _embedding(
-            background,
-            reference[species],
-            params["asub"][species],
-            params["esub"][species],
-        )
-        phi = _phi(
-            r,
-            centre,
-            params,
-            reference[centre],
-            self.rc,
-            self.delr,
-            self._choices,
-        )
-        pair = view.to_atoms(0.5 * phi * weight)
-        return embedding + pair
+        return _meam_terms(
+            system, nbrs, params, self.rc, self.delr, self._choices, False
+        )[0]

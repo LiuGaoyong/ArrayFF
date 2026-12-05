@@ -179,31 +179,44 @@ def test_resumed_run_matches_uninterrupted_run(tmp_path, capsys):
         )
 
 
-def test_emt_config_file_training_and_eval(tmp_path, capsys):
-    """EMT has no trainable parameters: train must refuse with a clear error."""
-    from arrayff.models.emt.emt import EMT
+def test_emt_training_and_export(tmp_path, capsys):
+    """``--spec emt`` trains the EMT table and exports it as JSON."""
+    from arrayff.io.export import read_emt_json
+    from arrayff.models.emt.emt import EMT, EMT_PARAMETERS
 
-    data = _dataset(tmp_path / "train.xyz", EMT())
-    status = main(
-        ["train", "--spec", "emt", "--data", str(data), "--out",
-         str(tmp_path / "run"), "--epochs", "1"]
+    # References from EMT with E0 of Cu moved by 2 %.
+    table = dict(EMT_PARAMETERS)
+    table["Cu"] = (1.02 * table["Cu"][0],) + table["Cu"][1:]
+    data = _dataset(tmp_path / "train.xyz", EMT(parameters=table))
+    out = tmp_path / "run"
+    _run(
+        ["train", "--spec", "emt", "--data", data, "--out", out,
+         "--epochs", "3", "--lr", "3e-5", "--export", "emt.json"],
+        capsys,
     )  # fmt: skip
-    _, err = capsys.readouterr()
-    assert status == 2
-    assert "no trainable parameters" in err
-    assert "trainable components: ['emt']" in err
+    rows = _log(out / "log.csv")
+    assert [int(r["epoch"]) for r in rows] == [1, 2, 3]
+    # 1e-4 and above overshoot here (the loss rises in epoch 2); 3e-5
+    # decreases monotonically.
+    losses = [float(r["train_eval_loss"]) for r in rows]
+    assert losses == sorted(losses, reverse=True)
+    rebuilt = EMT(**read_emt_json(out / "emt.json"))
+    from arrayff.cli.training import model_from_checkpoint
+
+    model, _ = model_from_checkpoint(out / "best.pt")
+    atoms = bulk("Cu", "fcc", a=3.6, cubic=True)
+    assert rebuilt.energy(atoms) == pytest.approx(
+        float(model(atoms, forces=False)["energy"].sum().detach()), rel=1e-12
+    )
 
 
-def test_export_with_two_trainable_components_fails_before_training(
-    tmp_path, capsys
-):
+def _lj_morse_config(tmp_path, export: str) -> pathlib.Path:
     from arrayff.models.pairwise.lj import LennardJones
 
     data = _dataset(
         tmp_path / "train.xyz",
         LennardJones(sigma={29: 2.2}, epsilon={29: 0.5}, cutoff=6.0),
     )
-    out = tmp_path / "run"
     config = tmp_path / "config.toml"
     config.write_text(
         "\n".join(
@@ -216,18 +229,65 @@ def test_export_with_two_trainable_components_fails_before_training(
                 "[data]",
                 f"train = '{data}'",
                 "[train]",
-                "epochs = 3",
+                "epochs = 2",
                 "[output]",
-                f"dir = '{out}'",
-                "export = 'params.json'",
+                f"dir = '{tmp_path / 'run'}'",
+                export,
             ]
         )
     )
+    return config
+
+
+def test_single_file_export_of_two_components_fails_before_training(
+    tmp_path, capsys
+):
+    config = _lj_morse_config(tmp_path, "export = 'params.json'")
     status = main(["train", str(config)])
     _, err = capsys.readouterr()
     assert status == 2
     assert "exactly one trainable component" in err
-    assert not (out / "log.csv").exists()
+    assert "directory" in err
+    assert not (tmp_path / "run" / "log.csv").exists()
+
+
+@pytest.mark.parametrize(
+    "export, files",
+    [
+        ("export = 'params/'", ["params/lj.json", "params/morse.json"]),
+        (
+            "export = {lj = 'a.json', morse = 'b.json'}",
+            ["a.json", "b.json"],
+        ),
+    ],
+)
+def test_two_trainable_components_export_to_directory_or_table(
+    tmp_path, capsys, export, files
+):
+    from arrayff.cli.training import model_from_checkpoint
+    from arrayff.io.export import read_parameters_json
+
+    config = _lj_morse_config(tmp_path, export)
+    _run(["train", config], capsys)
+    run = tmp_path / "run"
+    lj, morse = (read_parameters_json(run / name) for name in files)
+    assert lj["model"] == "lj" and morse["model"] == "morse"
+    model, _ = model_from_checkpoint(run / "best.pt")
+    raw = model.component("morse").raw["depth"].detach()
+    trained = float(torch.exp(raw)[0])
+    assert morse["depth"][29] == pytest.approx(trained, rel=1e-12)
+
+    # ``arrayff export`` takes the same forms.
+    again = tmp_path / "again"
+    printed = _run(
+        ["export", run / "best.pt", "--out", f"lj={again / 'x.json'}",
+         "--out", f"morse={again / 'y.json'}"],
+        capsys,
+    )  # fmt: skip
+    assert printed.split() == [str(again / "x.json"), str(again / "y.json")]
+    assert read_parameters_json(again / "y.json") == morse
+    _run(["export", run / "best.pt", "--out", tmp_path / "dir"], capsys)
+    assert read_parameters_json(tmp_path / "dir" / "lj.json") == lj
 
 
 def test_morse_config_file_lbfgs_eval_and_export(tmp_path, capsys):

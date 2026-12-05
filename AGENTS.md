@@ -26,7 +26,7 @@ The full suite runs in well under a minute with `-n 8`. `addopts` sets
 ## Architecture
 
 | Package | Responsibility |
-|---|---|
+| --- | --- |
 | `arrayff.core` | `do` dispatch (NumPy / autograd built in, torch / JAX through autoray), `ad` transforms, `jit`, `System`, B-splines, switching functions |
 | `arrayff.neighbors` | pair tables (edge list or padded), triplets / quadruplets, `NeighborCache` (Verlet skin) |
 | `arrayff.models` | potentials, charge models, the registry (`"lj+qeq"` specs), composites, the `XxxTorch` modules |
@@ -64,8 +64,8 @@ hands them to the `Evaluator`; it differentiates `total_energy` for whatever
   listed in `_LAMMPS` in `src/tests/conftest.py` so they are marked `slow`.
 - Do not commit, push or rewrite git history unless the user explicitly
   asks for it.
-- README.md describes only what is implemented and tested. Plans and known
-  limits go to TODO.md.
+- README.md describes only what is implemented and tested. Known limits go
+  to its "Limitations" section; do not document plans.
 
 ## Adding a model
 
