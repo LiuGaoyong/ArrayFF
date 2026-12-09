@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import dataclasses as dc
 import pathlib
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import numpy as np
-from ase.data import chemical_symbols
 
 from arrayff.core.bspline import spline_table
 from arrayff.core.dispatch import do, segment_sum
@@ -76,6 +76,7 @@ class UF3(Potential[dict[str, Any]]):
         jit: bool = False,
         method: str = "auto",
         layout: str | None = None,
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         if isinstance(potential, UF3Parameters):
             parameters = potential.copy()
@@ -96,6 +97,7 @@ class UF3(Potential[dict[str, Any]]):
             jit=jit,
             method=method,
             layout=layout,
+            element_map=element_map,
         )
 
     # -- tables ------------------------------------------------------------
@@ -153,7 +155,7 @@ class UF3(Potential[dict[str, Any]]):
         self.cutoff_total = max(self.cutoff2, self.cutoff3)
 
     def _rows(self, elements: np.ndarray) -> dict[str, np.ndarray]:
-        symbols = [chemical_symbols[int(z)] for z in elements]
+        symbols = self._map_symbols(elements)
         missing = [s for s in symbols if s not in self.parameters.elements]
         if missing:
             raise KeyError(

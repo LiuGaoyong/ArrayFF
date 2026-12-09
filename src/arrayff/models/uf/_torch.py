@@ -8,6 +8,7 @@ zero, so a gradient step never breaks the cutoff.
 from __future__ import annotations
 
 import pathlib
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -33,6 +34,7 @@ class UF3Torch(UF3, TorchPotential):
         builder: str = "scipy",
         skin: float = 0.5,
         layout: str | None = None,
+        element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -47,6 +49,7 @@ class UF3Torch(UF3, TorchPotential):
             builder=builder,
             skin=skin,
             layout=layout,
+            element_map=element_map,
         )
         trim = self.parameters.trailing_trim
         pair_mask = np.zeros_like(self.pair_coeff)

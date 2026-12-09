@@ -181,6 +181,58 @@ def test_force_bias_metropolis_large_step():
     assert np.isclose(mean, expected, rtol=0.15)
 
 
+def test_force_bias_respects_fix_atoms():
+    """FixAtoms pins coordinates, keeps detailed balance and excludes m_min."""
+    from ase.constraints import FixAtoms
+
+    from arrayff.mc import ForceBiasMove, TimeStampedMove
+
+    temperature = 300.0
+    center = np.array([5.0, 5.0, 5.0])
+    # Light atom (H) pinned at center, heavier atom (Cu) free in a trap.
+    atoms = Atoms(
+        "HCu",
+        positions=[center, center + np.array([0.05, 0.0, 0.0])],
+        cell=[10.0, 10.0, 10.0],
+        pbc=[True, True, False],
+    )
+    atoms.set_constraint(FixAtoms(indices=[0]))
+    pinned = atoms.positions[0].copy()
+    trap = Harmonic(k=1.0, centers=center)
+
+    # 1. Uniform tfMC keeps pinned atom fixed and uses free atom's mass.
+    tf = NVT(
+        atoms,
+        trap,
+        temperature,
+        moves=[TimeStampedMove(0.05)],
+        rng=11,
+    )
+    res_tf = tf.run(3000, n_equil=500)
+    np.testing.assert_array_equal(res_tf.current_atoms.positions[0], pinned)
+    assert not np.allclose(
+        res_tf.current_atoms.positions[1], center + np.array([0.05, 0.0, 0.0])
+    )
+    cu_mass = float(atoms.get_masses()[1])
+    expected_dt = (
+        0.05 / 3.0 * np.sqrt(np.pi * cu_mass / (2.0 * kB * temperature))
+    )
+    assert res_tf.time[-1] == pytest.approx(expected_dt * (3000 + 500))
+    assert np.isclose(res_tf.mean_energy, 1.5 * kB * temperature, rtol=0.15)
+
+    # 2. Metropolis fbMC with a large step also satisfies equipartition.
+    fb = NVT(
+        atoms,
+        trap,
+        temperature,
+        moves=[ForceBiasMove(0.4, acceptance="metropolis")],
+        rng=12,
+    )
+    res_fb = fb.run(4000, n_equil=1000)
+    np.testing.assert_array_equal(res_fb.current_atoms.positions[0], pinned)
+    assert np.isclose(res_fb.mean_energy, 1.5 * kB * temperature, rtol=0.15)
+
+
 def test_observer_and_trajectory(tmp_path):
     from ase.io import read
 

@@ -19,11 +19,12 @@ and derivatives, compilation and stress in
 from __future__ import annotations
 
 import abc
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar, TypeVar
 
 import numpy as np
 from ase import Atoms
+from ase.data import atomic_numbers, chemical_symbols
 
 from arrayff.core.dispatch import to_backend, to_numpy
 from arrayff.core.exceptions import ScopeError
@@ -40,6 +41,55 @@ __all__ = ["Capabilities", "ParamsT", "Potential", "PotentialBase"]
 ParamsT = TypeVar("ParamsT")
 
 _METHODS = ("auto", "analytic", "autodiff", "finite-difference")
+
+
+def _resolve_atomic_number(value: int | str) -> int:
+    """Convert an atomic number or chemical symbol to a positive integer Z."""
+    if isinstance(value, bool):
+        raise TypeError(f"element must be an int or symbol, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        z = int(value)
+        if z <= 0:
+            raise ValueError(f"atomic number must be positive, got {z}")
+        return z
+    if isinstance(value, str):
+        if value not in atomic_numbers:
+            raise ValueError(f"unknown chemical symbol {value!r}")
+        return int(atomic_numbers[value])
+    raise TypeError(f"element must be an int or symbol, got {value!r}")
+
+
+def _parse_element_map(
+    element_map: Mapping[int | str, int | str] | None,
+) -> tuple[dict[int, int], dict[int, str]]:
+    """Invert ``{potential_key: atom_element}`` into lookup dicts by atom Z."""
+    if not element_map:
+        return {}, {}
+    z_lookup: dict[int, int] = {}
+    symbol_lookup: dict[int, str] = {}
+    seen: set[int] = set()
+    for source, target in element_map.items():
+        atom_z = _resolve_atomic_number(target)
+        if atom_z in seen:
+            raise ValueError(
+                f"duplicate element_map target for atomic number Z={atom_z}"
+            )
+        seen.add(atom_z)
+        if isinstance(source, bool):
+            raise TypeError(
+                f"element_map key must be an int or str, got {source!r}"
+            )
+        if isinstance(source, (int, np.integer)):
+            z_lookup[atom_z] = int(source)
+        elif isinstance(source, str):
+            symbol_lookup[atom_z] = source
+            if source in atomic_numbers:
+                z_lookup[atom_z] = int(atomic_numbers[source])
+        else:
+            raise TypeError(
+                f"element_map key must be an int or str, got {source!r}"
+            )
+    return z_lookup, symbol_lookup
 
 
 class PotentialBase(abc.ABC):
@@ -228,6 +278,7 @@ class Potential[ParamsT](PotentialBase):
         jit: bool = False,
         method: str = "auto",
         layout: str | None = None,
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         super().__init__(
             backend=backend,
@@ -244,10 +295,31 @@ class Potential[ParamsT](PotentialBase):
             raise ValueError("layout must be 'edges' or 'padded'")
         self.layout = layout
         self.skin = float(skin)
+        self._z_lookup, self._symbol_lookup = _parse_element_map(element_map)
         self._neighbors = NeighborCache(self.skin)
         self._evaluator = Evaluator(
             self, backend=backend, jit=jit, to_backend=self._to_backend
         )
+
+    def _map_elements(self, elements: np.ndarray) -> np.ndarray:
+        """Map ``Atoms`` atomic numbers to potential table atomic numbers."""
+        if not self._z_lookup:
+            return elements
+        return np.array(
+            [self._z_lookup.get(int(z), int(z)) for z in elements],
+            dtype=elements.dtype,
+        )
+
+    def _map_symbols(self, elements: np.ndarray) -> list[str]:
+        """Map ``Atoms`` atomic numbers to potential element symbol keys."""
+        out: list[str] = []
+        for raw in elements:
+            z = int(raw)
+            if z in self._symbol_lookup:
+                out.append(self._symbol_lookup[z])
+            else:
+                out.append(chemical_symbols[self._z_lookup.get(z, z)])
+        return out
 
     # -- kernels (implemented by subclasses) ----------------------------------
     @abc.abstractmethod

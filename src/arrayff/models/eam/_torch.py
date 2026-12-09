@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -25,6 +26,7 @@ class EAMTorch(EAM, TorchPotential):
         builder: str = "scipy",
         skin: float = 0.5,
         layout: str | None = None,
+        element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -39,5 +41,6 @@ class EAMTorch(EAM, TorchPotential):
             builder=builder,
             skin=skin,
             layout=layout,
+            element_map=element_map,
         )
         self._init_placement(dtype, device)

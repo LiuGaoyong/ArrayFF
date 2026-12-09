@@ -23,6 +23,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixAtoms
 
 from arrayff.mc.moves import Move
 
@@ -78,6 +79,17 @@ def log_proposal(xi: np.ndarray, gamma: np.ndarray) -> np.ndarray:
 def _mean_timestep(delta: float, mass_min: float, beta: float) -> float:
     """Eq. 15, in ASE time units (Å √(u/eV))."""
     return (delta / 3.0) * np.sqrt(np.pi * mass_min * beta / 2.0)
+
+
+def _fixed_mask(atoms: Atoms) -> np.ndarray | None:
+    """Boolean mask of atoms pinned by ASE ``FixAtoms`` constraints."""
+    mask: np.ndarray | None = None
+    for constraint in atoms.constraints:
+        if isinstance(constraint, FixAtoms):
+            if mask is None:
+                mask = np.zeros(len(atoms), dtype=bool)
+            mask[constraint.get_indices()] = True
+    return mask
 
 
 class ForceBiasMove(Move):
@@ -140,21 +152,31 @@ class ForceBiasMove(Move):
             raise ValueError("ForceBiasMove needs the sampler (for forces)")
         if len(atoms) == 0:
             return None
+        fixed = _fixed_mask(atoms)
+        if fixed is not None and bool(np.all(fixed)):
+            return None
         forces = ensemble._forces()
         beta = float(ensemble.beta)
         delta = self._deltas(atoms)
         gamma = self._gamma(forces, beta, delta)
         xi = sample_xi(gamma, rng)
+        displacement = xi * delta
+        if fixed is not None:
+            xi[fixed] = 0.0
+            displacement[fixed] = 0.0
         previous = atoms.positions.copy()
-        atoms.positions = previous + xi * delta
+        atoms.set_positions(previous + displacement)
         if atoms.pbc.any():
             atoms.wrap()
+            if fixed is not None:
+                atoms.positions[fixed] = previous[fixed]
         self._advance_time(ensemble, atoms, beta)
         return {
             "positions": previous,
             "xi": xi,
             "gamma": gamma,
             "delta": delta,
+            "fixed": fixed,
         }
 
     def _advance_time(self, ensemble: Any, atoms: Atoms, beta: float) -> None:
@@ -170,7 +192,11 @@ class ForceBiasMove(Move):
         gamma_new = self._gamma(forces, float(ensemble.beta), trial["delta"])
         forward = log_proposal(trial["xi"], trial["gamma"])
         reverse = log_proposal(-trial["xi"], gamma_new)
-        return float((reverse - forward).sum())
+        diff = reverse - forward
+        fixed = trial.get("fixed")
+        if fixed is not None:
+            diff = diff[~fixed]
+        return float(diff.sum())
 
 
 class TimeStampedMove(ForceBiasMove):
@@ -181,13 +207,20 @@ class TimeStampedMove(ForceBiasMove):
     it, matching a clock that advances with the attempt).
     """
 
+    @staticmethod
+    def _lightest_mass(atoms: Atoms) -> float:
+        masses = np.asarray(atoms.get_masses(), dtype=float)
+        fixed = _fixed_mask(atoms)
+        if fixed is not None and not bool(np.all(fixed)):
+            return float(masses[~fixed].min())
+        return float(masses.min())
+
     def _deltas(self, atoms: Atoms) -> np.ndarray:
         masses = np.asarray(atoms.get_masses(), dtype=float)
-        lightest = float(masses.min())
+        lightest = self._lightest_mass(atoms)
         scaled = self.delta * (lightest / masses) ** 0.25
         return scaled[:, None]
 
     def _advance_time(self, ensemble: Any, atoms: Atoms, beta: float) -> None:
-        masses = np.asarray(atoms.get_masses(), dtype=float)
-        step = _mean_timestep(self.delta, float(masses.min()), beta)
+        step = _mean_timestep(self.delta, self._lightest_mass(atoms), beta)
         ensemble.time = float(getattr(ensemble, "time", 0.0)) + float(step)

@@ -26,11 +26,11 @@ from __future__ import annotations
 import dataclasses as dc
 import hashlib
 import pathlib
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
 from ase import Atoms, units
-from ase.data import chemical_symbols
 
 from arrayff.core import ad
 from arrayff.core.dispatch import do, segment_sum, to_numpy
@@ -331,6 +331,7 @@ class ReaxFF(Potential[dict[str, Any]]):
         jit: bool = False,
         method: str = "auto",
         charge_response: str = "frozen",
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         if charges not in ("qeq", "eem", "none"):
             raise ValueError(
@@ -372,6 +373,7 @@ class ReaxFF(Potential[dict[str, Any]]):
             jit=jit,
             method=method,
             layout="edges",
+            element_map=element_map,
         )
         self._eem = EEM(
             chi=0.0,
@@ -388,7 +390,7 @@ class ReaxFF(Potential[dict[str, Any]]):
         key = tuple(int(z) for z in elements)
         cached = self._tables.get(key)
         if cached is None:
-            symbols = [chemical_symbols[z] for z in key]
+            symbols = self._map_symbols(elements)
             tables = element_tables(self.forcefield, symbols)
             bo_cut = 0.01 * float(self.forcefield.general[GP.bo_cut])
             radius = bond_radius(tables["pair"], bo_cut, self.bond_cut)

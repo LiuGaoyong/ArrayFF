@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses as dc
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -614,6 +615,7 @@ class MEAM(Potential[dict[str, Any]]):
         skin: float = 0.5,
         jit: bool = False,
         method: str = "auto",
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         self.library = read_library(library)
         self.file = read_meam_file(meam)
@@ -626,6 +628,9 @@ class MEAM(Potential[dict[str, Any]]):
         self._slot = {
             self.library[name].atomic_number: slot
             for slot, name in enumerate(self.element_names)
+        }
+        self._name_slot = {
+            name: slot for slot, name in enumerate(self.element_names)
         }
         self.rc = float(self.file.rc)
         self.delr = float(self.file.delr)
@@ -655,17 +660,26 @@ class MEAM(Potential[dict[str, Any]]):
             jit=jit,
             method=method,
             layout="edges",
+            element_map=element_map,
         )
 
     # -- parameters ---------------------------------------------------------
+    def _slot_of(self, number: int) -> int:
+        z = int(number)
+        if z in self._symbol_lookup:
+            name = self._symbol_lookup[z]
+            if name in self._name_slot:
+                return self._name_slot[name]
+        mapped = self._z_lookup.get(z, z)
+        if mapped in self._slot:
+            return self._slot[mapped]
+        raise KeyError(
+            f"Element Z={number} is not in the MEAM elements "
+            f"{self.element_names}"
+        )
+
     def _element(self, number: int) -> MEAMElement:
-        try:
-            return self.library[self.element_names[self._slot[int(number)]]]
-        except KeyError:
-            raise KeyError(
-                f"Element Z={number} is not in the MEAM elements "
-                f"{self.element_names}"
-            ) from None
+        return self.library[self.element_names[self._slot_of(number)]]
 
     def _ts(self, element: MEAMElement) -> np.ndarray:
         values = np.array(element.t, dtype=float)
@@ -678,8 +692,8 @@ class MEAM(Potential[dict[str, Any]]):
         cached = self._param_cache.get(key)
         if cached is not None:
             return cached
-        found = [self._element(z) for z in key]
-        slots = [self._slot[z] for z in key]
+        slots = [self._slot_of(z) for z in key]
+        found = [self.library[self.element_names[s]] for s in slots]
         sums = np.array([_shell_sums(e.lattice) for e in found])
         size = len(key)
         cmin = np.full((size, size, size), _CMIN)

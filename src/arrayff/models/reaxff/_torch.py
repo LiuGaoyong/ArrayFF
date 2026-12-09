@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import copy
 import pathlib
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -161,6 +162,7 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         hbond_cut: float = 7.5,
         builder: str = "scipy",
         skin: float = 0.5,
+        element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -181,12 +183,11 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
             dtype=dtype,
             builder=builder,
             skin=skin,
+            element_map=element_map,
         )
-        from ase.data import chemical_symbols
-
         ff = self.forcefield
         self.elements = sorted(int(z) for z in species)
-        self.symbols = [chemical_symbols[z] for z in self.elements]
+        self.symbols = self._map_symbols(np.asarray(self.elements))
         size = len(self.symbols)
         tables, _ = self._numpy_tables(np.asarray(self.elements))
         self.trainable_sections = tuple(trainable)

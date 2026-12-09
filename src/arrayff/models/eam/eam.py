@@ -13,6 +13,7 @@ differentiable on every backend.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -48,6 +49,7 @@ class EAM(Potential[dict[str, Any]]):
         jit: bool = False,
         method: str = "auto",
         layout: str | None = None,
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         self.table: EAMTable = read_setfl(potential)
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
@@ -62,6 +64,7 @@ class EAM(Potential[dict[str, Any]]):
             jit=jit,
             method=method,
             layout=layout,
+            element_map=element_map,
         )
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
@@ -69,7 +72,8 @@ class EAM(Potential[dict[str, Any]]):
         cached = self._param_cache.get(key)
         if cached is not None:
             return cached
-        index = np.array([self.table.index_of(int(z)) for z in elements])
+        mapped = self._map_elements(elements)
+        index = np.array([self.table.index_of(int(z)) for z in mapped])
         size = len(elements)
         rphi = self.table.rphi[np.ix_(index, index)].reshape(size * size, -1)
         dr, drho = self.table.dr, self.table.drho

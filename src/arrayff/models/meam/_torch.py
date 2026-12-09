@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses as dc
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -70,6 +71,7 @@ class MEAMTorch(MEAM, TorchPotential):
         elements: tuple[str, ...] | list[str] = ("Cu",),
         *,
         trainable: tuple[str, ...] | list[str] = TRAINABLE,
+        element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -81,7 +83,13 @@ class MEAMTorch(MEAM, TorchPotential):
             )
         nn.Module.__init__(self)
         MEAM.__init__(
-            self, library, meam, elements, backend="torch", dtype=dtype
+            self,
+            library,
+            meam,
+            elements,
+            backend="torch",
+            dtype=dtype,
+            element_map=element_map,
         )
         self.trainable_groups = tuple(trainable)
         if {"cmin", "cmax"} & set(self.trainable_groups):
@@ -146,7 +154,7 @@ class MEAMTorch(MEAM, TorchPotential):
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
         params = dict(MEAM.element_parameters(self, elements))
-        slots = [self._slot[int(z)] for z in elements]
+        slots = [self._slot_of(int(z)) for z in elements]
         index = torch.as_tensor(slots, device=self._placement.device)
         for name in ("alpha", "beta", "esub", "asub", "re", "rozero"):
             params[name] = self._value(name)[index]
