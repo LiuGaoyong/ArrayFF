@@ -41,6 +41,8 @@ builders = ["vesin", "matscipy", "pymatgen", "scikit-learn>=1.5"]
 # autodiff stack they need on the NumPy backend.
 uf3 = ["autograd>=1.6", "autoray>=0.6"]
 reaxff = ["autograd>=1.6", "autoray>=0.6"]
+nequip = ["nequip>=0.6", "torch>=2.3"]
+yaml = ["pyyaml>=6.0"]
 
 [dependency-groups]
 dev = [

@@ -1,0 +1,672 @@
+"""NequIP external potential adapter (optional ``nequip`` dependency).
+
+Provides:
+
+* :class:`NequIP`: inference and ASE integration (works with
+  :class:`~arrayff.interfaces.ase.ArrayFFCalculator` and
+  :class:`~arrayff.models.composite.CompositePotential`).
+* :class:`NequIPTorch`: trainable ``torch.nn.Module`` wrapper compatible with
+  :class:`~arrayff.interfaces.torch.TorchModel` and :mod:`arrayff.train`
+  (supports both training from scratch and fine-tuning).
+
+``nequip`` is never imported at module load time; install it with
+``pip install arrayff[nequip]``.  Passing an already-constructed PyTorch
+``nn.Module`` that follows the NequIP ``AtomicDataDict`` contract works even
+without the ``nequip`` package installed.
+"""
+
+from __future__ import annotations
+
+import pathlib
+from collections.abc import Mapping, Sequence
+from typing import Any, ClassVar
+
+import numpy as np
+from ase import Atoms
+from ase.data import atomic_numbers, chemical_symbols
+from ase.stress import voigt_6_to_full_3x3_stress
+
+from arrayff.core.optional import require
+from arrayff.data import resolve_potential
+from arrayff.models.base import Capabilities
+from arrayff.models.external.base import ExternalPotential
+from arrayff.neighbors._table import NeighborEdgeList
+from arrayff.neighbors.cache import NeighborCache
+from arrayff.neighbors.container import Neighbors
+
+__all__ = ["NequIP", "NequIPTorch", "atoms_to_atomic_data"]
+
+#: Standard NequIP ``AtomicDataDict`` field keys.
+POSITIONS_KEY = "pos"
+EDGE_INDEX_KEY = "edge_index"
+EDGE_CELL_SHIFT_KEY = "edge_cell_shift"
+CELL_KEY = "cell"
+PBC_KEY = "pbc"
+ATOM_TYPE_KEY = "atom_types"
+BATCH_KEY = "batch"
+NUM_ATOMS_KEY = "num_atoms"
+TOTAL_ENERGY_KEY = "total_energy"
+PER_ATOM_ENERGY_KEY = "atomic_energy"
+FORCE_KEY = "forces"
+STRESS_KEY = "stress"
+VIRIAL_KEY = "virial"
+DISPLACEMENT_KEY = "displacement"
+
+
+def _normalize_type_map(
+    *,
+    species: Sequence[int | str] | None = None,
+    type_names: Sequence[str] | None = None,
+    chemical_symbol_to_type: Mapping[str, int] | None = None,
+) -> dict[int, int]:
+    """Build ``{atomic_number: atom_type_index}`` mapping."""
+    if chemical_symbol_to_type is not None:
+        return {
+            int(atomic_numbers[sym]): int(idx)
+            for sym, idx in chemical_symbol_to_type.items()
+        }
+    if type_names is not None:
+        return {
+            int(atomic_numbers[str(sym)]): idx
+            for idx, sym in enumerate(type_names)
+        }
+    if species is not None:
+        resolved: list[int] = []
+        for item in species:
+            z = (
+                int(atomic_numbers[item])
+                if isinstance(item, str)
+                else int(item)
+            )
+            if z not in resolved:
+                resolved.append(z)
+        return {z: idx for idx, z in enumerate(sorted(resolved))}
+    return {}
+
+
+def _type_indices(numbers: np.ndarray, type_map: dict[int, int]) -> np.ndarray:
+    if not type_map:
+        unique = sorted({int(z) for z in numbers})
+        local = {z: i for i, z in enumerate(unique)}
+        return np.array([local[int(z)] for z in numbers], dtype=np.int64)
+    missing = [int(z) for z in numbers if int(z) not in type_map]
+    if missing:
+        raise KeyError(
+            f"Atomic numbers {sorted(set(missing))} not in NequIP type map "
+            f"{sorted(type_map)}"
+        )
+    return np.array([type_map[int(z)] for z in numbers], dtype=np.int64)
+
+
+def atoms_to_atomic_data(
+    structures: Sequence[Atoms],
+    *,
+    r_max: float,
+    type_map: dict[int, int],
+    dtype: Any,
+    device: Any,
+    builder: str = "scipy",
+    cache: NeighborCache | None = None,
+    requires_grad_pos: bool = False,
+    with_displacement: bool = False,
+) -> tuple[dict[str, Any], Any, Any]:
+    """Convert ``ase.Atoms`` into a batched NequIP ``AtomicDataDict``.
+
+    Returns ``(data, pos_leaf, displacement_leaf)``.
+    """
+    torch = require("torch", extra="torch")
+    if not structures:
+        raise ValueError("NequIP requires at least one structure")
+
+    pos_list: list[np.ndarray] = []
+    type_list: list[np.ndarray] = []
+    batch_list: list[np.ndarray] = []
+    cell_list: list[np.ndarray] = []
+    pbc_list: list[np.ndarray] = []
+    senders_list: list[np.ndarray] = []
+    receivers_list: list[np.ndarray] = []
+    shifts_list: list[np.ndarray] = []
+    counts: list[int] = []
+
+    offset = 0
+    for graph_idx, atoms in enumerate(structures):
+        n = len(atoms)
+        counts.append(n)
+        pos_list.append(np.asarray(atoms.positions, dtype=np.float64))
+        type_list.append(_type_indices(atoms.numbers, type_map))
+        batch_list.append(np.full(n, graph_idx, dtype=np.int64))
+        cell_list.append(np.asarray(atoms.cell.array, dtype=np.float64))
+        pbc_list.append(np.asarray(atoms.pbc, dtype=bool))
+
+        if cache is not None:
+            nbrs = cache.get(
+                atoms,
+                float(r_max),
+                lambda radius, a=atoms: Neighbors(
+                    pairs=NeighborEdgeList.from_ase(
+                        a, radius, backend="numpy", builder=builder
+                    )
+                ),
+                ("nequip", builder),
+            )
+            pairs = nbrs.pairs
+        else:
+            pairs = NeighborEdgeList.from_ase(
+                atoms, float(r_max), backend="numpy", builder=builder
+            )
+        senders = np.asarray(pairs.source, dtype=np.int64) + offset
+        receivers = np.asarray(pairs.target, dtype=np.int64) + offset
+        shifts = np.asarray(pairs.shift, dtype=np.float64)
+        senders_list.append(senders)
+        receivers_list.append(receivers)
+        shifts_list.append(shifts)
+        offset += n
+
+    pos = torch.as_tensor(
+        np.concatenate(pos_list, axis=0), dtype=dtype, device=device
+    )
+    if requires_grad_pos:
+        pos = pos.detach().clone().requires_grad_(True)
+    atom_types = torch.as_tensor(
+        np.concatenate(type_list, axis=0), dtype=torch.long, device=device
+    )
+    batch = torch.as_tensor(
+        np.concatenate(batch_list, axis=0), dtype=torch.long, device=device
+    )
+    cell = torch.as_tensor(
+        np.stack(cell_list, axis=0), dtype=dtype, device=device
+    )
+    pbc = torch.as_tensor(
+        np.stack(pbc_list, axis=0), dtype=torch.bool, device=device
+    )
+    num_atoms = torch.as_tensor(counts, dtype=torch.long, device=device)
+
+    if senders_list and any(s.size > 0 for s in senders_list):
+        edge_index = torch.as_tensor(
+            np.stack(
+                [
+                    np.concatenate(senders_list, axis=0),
+                    np.concatenate(receivers_list, axis=0),
+                ],
+                axis=0,
+            ),
+            dtype=torch.long,
+            device=device,
+        )
+        edge_shifts = torch.as_tensor(
+            np.concatenate(shifts_list, axis=0), dtype=dtype, device=device
+        )
+    else:
+        edge_index = torch.zeros((2, 0), dtype=torch.long, device=device)
+        edge_shifts = torch.zeros((0, 3), dtype=dtype, device=device)
+
+    displacement = None
+    pos_in = pos
+    cell_in = cell
+    if with_displacement:
+        displacement = torch.zeros(
+            (len(structures), 3, 3),
+            dtype=dtype,
+            device=device,
+            requires_grad=True,
+        )
+        sym = 0.5 * (displacement + displacement.transpose(-1, -2))
+        pos_in = pos + torch.einsum("ni,nij->nj", pos, sym[batch])
+        cell_in = cell + torch.bmm(cell, sym)
+
+    data: dict[str, Any] = {
+        POSITIONS_KEY: pos_in,
+        EDGE_INDEX_KEY: edge_index,
+        EDGE_CELL_SHIFT_KEY: edge_shifts,
+        CELL_KEY: cell_in,
+        PBC_KEY: pbc,
+        ATOM_TYPE_KEY: atom_types,
+        BATCH_KEY: batch,
+        NUM_ATOMS_KEY: num_atoms,
+    }
+    if displacement is not None:
+        data[DISPLACEMENT_KEY] = displacement
+    return data, pos, displacement
+
+
+def _load_nequip_artifact(
+    source: str | pathlib.Path | Mapping[str, Any],
+    *,
+    device: Any,
+    species: Sequence[int | str] | None,
+    r_max: float | None,
+) -> tuple[Any, Any, float, dict[int, int]]:
+    """Load a NequIP model or calculator from a path or config dict.
+
+    Returns ``(nn_module_or_None, ase_calculator_or_None, r_max, type_map)``.
+    """
+    torch = require("torch", extra="torch")
+    nequip = require("nequip", extra="nequip")
+    del nequip
+
+    if isinstance(source, Mapping):
+        cfg = dict(source)
+        if r_max is not None and "r_max" not in cfg:
+            cfg["r_max"] = float(r_max)
+        if (
+            species
+            and "chemical_symbols" not in cfg
+            and "type_names" not in cfg
+        ):
+            cfg["chemical_symbols"] = [
+                s if isinstance(s, str) else chemical_symbols[int(s)]
+                for s in species
+            ]
+        from nequip.model import model_from_config  # type: ignore[import-not-found]
+
+        net = model_from_config(cfg)
+        cutoff = float(cfg.get("r_max", r_max or 5.0))
+        type_names = cfg.get("chemical_symbols") or cfg.get("type_names")
+        return (
+            net,
+            None,
+            cutoff,
+            _normalize_type_map(type_names=type_names, species=species),
+        )
+
+    resolved = resolve_potential(source, "nequip")
+    suffix = resolved.suffix.lower()
+    if suffix in (".yaml", ".yml"):
+        yaml = require("yaml", extra="yaml")
+        cfg = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
+        return _load_nequip_artifact(
+            cfg, device=device, species=species, r_max=r_max
+        )
+
+    # Try NequIP ASE calculator loaders (0.7+ compiled, 0.6 deployed)
+    dev_str = "cpu" if device is None else str(device)
+    try:
+        from nequip.ase import NequIPCalculator  # type: ignore[import-not-found]
+
+        if hasattr(NequIPCalculator, "from_compiled_model"):
+            calc = NequIPCalculator.from_compiled_model(
+                compile_path=str(resolved), device=dev_str
+            )
+            cutoff = float(
+                getattr(calc, "r_max", None)
+                or (r_max if r_max is not None else 5.0)
+            )
+            return None, calc, cutoff, _normalize_type_map(species=species)
+        if hasattr(NequIPCalculator, "from_deployed_model"):
+            calc = NequIPCalculator.from_deployed_model(
+                model_path=str(resolved), device=dev_str
+            )
+            cutoff = float(
+                getattr(calc, "r_max", None)
+                or (r_max if r_max is not None else 5.0)
+            )
+            return None, calc, cutoff, _normalize_type_map(species=species)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Fallback: TorchScript / PyTorch checkpoint holding a module
+    loaded = torch.jit.load(str(resolved), map_location=dev_str)
+    cutoff = float(r_max if r_max is not None else 5.0)
+    return loaded, None, cutoff, _normalize_type_map(species=species)
+
+
+class NequIP(ExternalPotential):
+    """NequIP external potential for inference and ASE integration.
+
+    Parameters
+    ----------
+    model:
+        A PyTorch ``nn.Module`` accepting a NequIP ``AtomicDataDict``, a
+        NequIP config mapping/YAML path, or a compiled/deployed NequIP model
+        file (searched locally first, then under ``arrayff/data/nequip/``).
+    r_max:
+        Radial cutoff in Angstrom (inferred from ``model`` when available).
+    species, type_names, chemical_symbol_to_type:
+        Mapping between chemical species and NequIP ``atom_types`` indices.
+    """
+
+    name = "nequip"
+    data_subdir: ClassVar[str] = "nequip"
+    capabilities = Capabilities(
+        analytic_forces=True,
+        analytic_stress=True,
+        per_atom_energy=True,
+        batched=True,
+    )
+
+    def __init__(
+        self,
+        model: str | pathlib.Path | Mapping[str, Any] | Any,
+        *,
+        r_max: float | None = None,
+        species: Sequence[int | str] | None = None,
+        type_names: Sequence[str] | None = None,
+        chemical_symbol_to_type: Mapping[str, int] | None = None,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        builder: str = "scipy",
+        skin: float = 0.0,
+        method: str = "auto",
+    ) -> None:
+        torch = require("torch", extra="torch")
+        super().__init__(
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            method=method,
+        )
+        self.builder = builder
+        self.skin = float(skin)
+        self._neighbors = NeighborCache(self.skin)
+        self._ase_calc: Any = None
+        self._module: Any = None
+
+        explicit_map = _normalize_type_map(
+            species=species,
+            type_names=type_names,
+            chemical_symbol_to_type=chemical_symbol_to_type,
+        )
+        if isinstance(model, torch.nn.Module):
+            self._module = model
+            inferred_cut = getattr(model, "r_max", None)
+            self.r_max = float(
+                r_max
+                if r_max is not None
+                else (inferred_cut if inferred_cut is not None else 5.0)
+            )
+            self.type_map = explicit_map
+        else:
+            net, calc, inferred_cut, inferred_map = _load_nequip_artifact(
+                model, device=device, species=species, r_max=r_max
+            )
+            self._module = net
+            self._ase_calc = calc
+            self.r_max = float(r_max if r_max is not None else inferred_cut)
+            self.type_map = explicit_map or inferred_map
+
+        self._torch_dtype = (
+            dtype if isinstance(dtype, torch.dtype) else torch.float64
+        )
+        self._torch_device = (
+            torch.device("cpu") if device is None else torch.device(device)
+        )
+        if self._module is not None:
+            self._module = self._module.to(
+                device=self._torch_device, dtype=self._torch_dtype
+            )
+
+    def clear_cache(self) -> None:
+        self._neighbors.clear()
+
+    def _run_module(
+        self,
+        structures: Sequence[Atoms],
+        *,
+        forces: bool,
+        stress: bool,
+        create_graph: bool,
+    ) -> dict[str, Any]:
+        torch = require("torch", extra="torch")
+        assert self._module is not None
+        if stress and any(a.cell.rank != 3 for a in structures):
+            raise ValueError("stress requires a fully periodic cell")
+        data, pos, displacement = atoms_to_atomic_data(
+            structures,
+            r_max=self.r_max,
+            type_map=self.type_map,
+            dtype=self._torch_dtype,
+            device=self._torch_device,
+            builder=self.builder,
+            cache=self._neighbors,
+            requires_grad_pos=forces or stress,
+            with_displacement=stress,
+        )
+        out = self._module(data)
+        if TOTAL_ENERGY_KEY in out:
+            energy = out[TOTAL_ENERGY_KEY].reshape(len(structures))
+        elif PER_ATOM_ENERGY_KEY in out:
+            per_atom = out[PER_ATOM_ENERGY_KEY].reshape(-1)
+            energy = torch.zeros(
+                len(structures),
+                dtype=per_atom.dtype,
+                device=per_atom.device,
+            ).scatter_add(0, data[BATCH_KEY], per_atom)
+        else:
+            raise KeyError(
+                f"NequIP module output must contain {TOTAL_ENERGY_KEY!r} or "
+                f"{PER_ATOM_ENERGY_KEY!r}, got {sorted(out)}"
+            )
+
+        result: dict[str, Any] = {"energy": energy}
+        if PER_ATOM_ENERGY_KEY in out:
+            result["energies"] = out[PER_ATOM_ENERGY_KEY].reshape(-1)
+
+        need_f = forces and FORCE_KEY not in out
+        need_s = stress and STRESS_KEY not in out and VIRIAL_KEY not in out
+        if forces and not need_f:
+            result["forces"] = out[FORCE_KEY]
+        if stress and not need_s:
+            if STRESS_KEY in out:
+                result["stress"] = out[STRESS_KEY].reshape(
+                    len(structures), 3, 3
+                )
+            else:
+                volumes = torch.abs(torch.linalg.det(data[CELL_KEY]))
+                result["stress"] = (
+                    -out[VIRIAL_KEY].reshape(len(structures), 3, 3)
+                    / volumes[:, None, None]
+                )
+
+        if need_f or need_s:
+            inputs = []
+            if need_f:
+                inputs.append(pos)
+            if need_s:
+                assert displacement is not None
+                inputs.append(displacement)
+            grads = list(
+                torch.autograd.grad(
+                    energy.sum(),
+                    inputs,
+                    create_graph=create_graph,
+                    retain_graph=create_graph,
+                )
+            )
+            if need_f:
+                result["forces"] = -grads.pop(0)
+            if need_s:
+                d_disp = grads.pop(0)
+                volumes = torch.abs(torch.linalg.det(data[CELL_KEY]))
+                result["stress"] = d_disp / volumes[:, None, None]
+        return result
+
+    def evaluate(
+        self,
+        atoms: Atoms,
+        *,
+        properties: tuple[str, ...] = ("energy",),
+        method: str | None = None,
+    ) -> dict[str, Any]:
+        del method
+        props = tuple(properties)
+        if self._ase_calc is not None:
+            work = atoms.copy()
+            work.calc = None
+            self._ase_calc.calculate(
+                work, list(props), ["positions", "numbers", "cell", "pbc"]
+            )
+            raw = self._ase_calc.results
+            out: dict[str, Any] = {}
+            if "energy" in props:
+                out["energy"] = float(raw["energy"])
+            if "forces" in props:
+                out["forces"] = np.asarray(raw["forces"], dtype=float)
+            if "stress" in props:
+                s = np.asarray(raw["stress"], dtype=float)
+                out["stress"] = (
+                    voigt_6_to_full_3x3_stress(s)
+                    if s.size == 6
+                    else s.reshape(3, 3)
+                )
+            if "energies" in props and "energies" in raw:
+                out["energies"] = np.asarray(raw["energies"], dtype=float)
+            return out
+
+        torch = require("torch", extra="torch")
+        with torch.enable_grad():
+            res = self._run_module(
+                [atoms],
+                forces="forces" in props,
+                stress="stress" in props,
+                create_graph=False,
+            )
+        converted: dict[str, Any] = {}
+        if "energy" in props:
+            converted["energy"] = float(res["energy"].detach().cpu().item())
+        if "forces" in props:
+            converted["forces"] = (
+                res["forces"].detach().cpu().numpy().astype(float, copy=False)
+            )
+        if "stress" in props:
+            converted["stress"] = (
+                res["stress"][0]
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(float, copy=False)
+            )
+        if "energies" in props and "energies" in res:
+            converted["energies"] = (
+                res["energies"].detach().cpu().numpy().astype(float, copy=False)
+            )
+        return converted
+
+
+class NequIPTorch(NequIP):
+    """Trainable ``torch.nn.Module`` wrapper for NequIP models.
+
+    Integrates with :class:`~arrayff.interfaces.torch.TorchModel` and
+    :mod:`arrayff.train` for training from scratch or fine-tuning, both
+    standalone (``"nequip"``) and in composites (``"nequip+qeq"``).
+    """
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        torch = require("torch", extra="torch")
+        if not issubclass(cls, torch.nn.Module):
+            # Dynamically create a concrete subclass mixing nn.Module only
+            # when torch is available, keeping module import torch-free.
+            concrete = type(
+                "NequIPTorch",
+                (cls, torch.nn.Module),
+                {"__module__": __name__},
+            )
+            return object.__new__(concrete)
+        return object.__new__(cls)
+
+    def __init__(
+        self,
+        model: str | pathlib.Path | Mapping[str, Any] | Any,
+        *,
+        r_max: float | None = None,
+        species: Sequence[int | str] | None = None,
+        type_names: Sequence[str] | None = None,
+        chemical_symbol_to_type: Mapping[str, int] | None = None,
+        builder: str = "scipy",
+        skin: float = 0.0,
+        dtype: Any = None,
+        device: Any = None,
+    ) -> None:
+        torch = require("torch", extra="torch")
+        torch.nn.Module.__init__(self)  # type: ignore[arg-type]
+        if dtype is None:
+            dtype = torch.float64
+        NequIP.__init__(
+            self,
+            model,
+            r_max=r_max,
+            species=species,
+            type_names=type_names,
+            chemical_symbol_to_type=chemical_symbol_to_type,
+            backend="torch",
+            dtype=dtype,
+            device=device,
+            builder=builder,
+            skin=skin,
+        )
+        if self._module is None:
+            raise TypeError(
+                "NequIPTorch requires a trainable torch.nn.Module or NequIP "
+                "config; compiled ASE-only artifacts cannot be trained directly"
+            )
+        self.net = self._module
+        self.register_buffer(  # type: ignore[attr-defined]
+            "_placement", torch.zeros(0, dtype=dtype), persistent=False
+        )
+        if device is not None:
+            self.to(device)  # type: ignore[attr-defined]
+
+    def _apply(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        torch = require("torch", extra="torch")
+        module = torch.nn.Module._apply(self, fn, *args, **kwargs)  # type: ignore[arg-type]
+        anchor = getattr(self, "_placement", None)
+        if anchor is not None:
+            self._torch_device = anchor.device
+            self._torch_dtype = anchor.dtype
+            self.device = anchor.device
+            self.dtype = anchor.dtype
+        return module
+
+    def forward_batch(
+        self,
+        structures: Sequence[Atoms],
+        *,
+        forces: bool = True,
+        stress: bool = False,
+    ) -> dict[str, Any]:
+        """Batched differentiable forward pass used by :class:`TorchModel`."""
+        self._module = self.net
+        return self._run_module(
+            structures,
+            forces=forces,
+            stress=stress,
+            create_graph=bool(getattr(self, "training", False)),
+        )
+
+    def forward(
+        self,
+        atoms: Atoms | Sequence[Atoms],
+        *,
+        forces: bool = False,
+        stress: bool = False,
+    ) -> Any:
+        structures = [atoms] if isinstance(atoms, Atoms) else list(atoms)
+        out = self.forward_batch(structures, forces=forces, stress=stress)
+        if not forces and not stress:
+            return (
+                out["energy"].sum()
+                if isinstance(atoms, Atoms)
+                else out["energy"]
+            )
+        return out
+
+    def as_potential(
+        self,
+        *,
+        backend: str = "torch",
+        dtype: Any = None,
+        device: Any = None,
+    ) -> NequIP:
+        """Return a :class:`NequIP` potential sharing the current weights."""
+        return NequIP(
+            self.net,
+            r_max=self.r_max,
+            chemical_symbol_to_type={
+                chemical_symbols[z]: idx for z, idx in self.type_map.items()
+            },
+            backend=backend,
+            dtype=dtype or self._torch_dtype,
+            device=device or self._torch_device,
+            builder=self.builder,
+            skin=self.skin,
+        )

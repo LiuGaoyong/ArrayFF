@@ -27,7 +27,7 @@ import dataclasses as dc
 import hashlib
 import pathlib
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 from ase import Atoms, units
@@ -36,6 +36,7 @@ from arrayff.core import ad
 from arrayff.core.dispatch import do, segment_sum, to_numpy
 from arrayff.core.exceptions import ScopeError
 from arrayff.core.system import System, graph_volume
+from arrayff.data import resolve_potential
 from arrayff.io.reaxff_ffield import ReaxFFParameters, read_ffield
 from arrayff.models.base import Capabilities, Potential
 from arrayff.models.electrostatics.eem import EEM
@@ -310,6 +311,7 @@ class ReaxFF(Potential[dict[str, Any]]):
     """
 
     name = "reaxff"
+    data_subdir: ClassVar[str] = "reaxff"
     default_layout = "edges"
     supports_charges = True
 
@@ -346,7 +348,9 @@ class ReaxFF(Potential[dict[str, Any]]):
         if isinstance(ffield, ReaxFFParameters):
             self.forcefield = ffield
         else:
-            self.forcefield = read_ffield(ffield)
+            self.forcefield = read_ffield(
+                resolve_potential(ffield, self.data_subdir)
+            )
         general = self.forcefield.general
         self.swa = float(general[GP.swa])
         self.swb = float(general[GP.swb] if nonb_cut is None else nonb_cut)

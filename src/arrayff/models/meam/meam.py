@@ -23,14 +23,16 @@ from __future__ import annotations
 
 import dataclasses as dc
 import math
+import pathlib
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 from ase import Atoms
 
 from arrayff.core.dispatch import do, segment_sum
 from arrayff.core.system import System, graph_sum, graph_volume
+from arrayff.data import resolve_potential
 from arrayff.io.meam_library import (
     MEAMElement,
     read_library,
@@ -594,6 +596,7 @@ class MEAM(Potential[dict[str, Any]]):
     """
 
     name = "meam"
+    data_subdir: ClassVar[str] = "meam"
     default_layout = "edges"
     capabilities = Capabilities(
         analytic_forces=True,
@@ -604,8 +607,8 @@ class MEAM(Potential[dict[str, Any]]):
 
     def __init__(
         self,
-        library: str,
-        meam: str | None = None,
+        library: str | pathlib.Path,
+        meam: str | pathlib.Path | None = None,
         elements: tuple[str, ...] | list[str] = ("Cu",),
         *,
         backend: str = "numpy",
@@ -617,8 +620,15 @@ class MEAM(Potential[dict[str, Any]]):
         method: str = "auto",
         element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
-        self.library = read_library(library)
-        self.file = read_meam_file(meam)
+        self.library = read_library(
+            resolve_potential(library, self.data_subdir)
+        )
+        meam_path = (
+            None
+            if meam is None
+            else resolve_potential(meam, self.data_subdir)
+        )
+        self.file = read_meam_file(meam_path)
         self.element_names = tuple(elements)
         unknown = [
             name for name in self.element_names if name not in self.library

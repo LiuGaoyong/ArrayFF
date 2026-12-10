@@ -8,15 +8,17 @@ zero, so a gradient step never breaks the cutoff.
 from __future__ import annotations
 
 import pathlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
 import torch
+from ase.data import chemical_symbols
 from torch import nn
 
 from arrayff.io.uf3 import UF3Parameters
 from arrayff.models._torch import TorchPotential
+from arrayff.models.uf.fit import template as uf3_template
 from arrayff.models.uf.uf3 import UF2, UF3
 
 __all__ = ["UF2Torch", "UF3Torch"]
@@ -27,8 +29,14 @@ class UF3Torch(UF3, TorchPotential):
 
     def __init__(
         self,
-        potential: str | pathlib.Path | UF3Parameters,
+        potential: str | pathlib.Path | UF3Parameters | None = None,
         *,
+        species: Sequence[int | str] | None = None,
+        r_min: float = 0.5,
+        r_cut: float = 5.0,
+        n_intervals: int = 10,
+        r_cut_3b: float | None = None,
+        n_intervals_3b: int | None = None,
         max_neighbors: int | None = None,
         max_triplets: int | None = None,
         builder: str = "scipy",
@@ -38,6 +46,38 @@ class UF3Torch(UF3, TorchPotential):
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
+        if potential is None:
+            if not species:
+                raise ValueError(
+                    f"{type(self).__name__} requires either a potential file "
+                    "or species to initialise from scratch"
+                )
+            symbols = [
+                s if isinstance(s, str) else chemical_symbols[int(s)]
+                for s in species
+            ]
+            cut3 = (
+                None
+                if self.bodies < 3
+                else (
+                    min(float(r_cut), 4.0)
+                    if r_cut_3b is None
+                    else float(r_cut_3b)
+                )
+            )
+            n3 = (
+                None
+                if cut3 is None
+                else (6 if n_intervals_3b is None else int(n_intervals_3b))
+            )
+            potential = uf3_template(
+                symbols,
+                r_min=float(r_min),
+                r_cut=float(r_cut),
+                n_intervals=int(n_intervals),
+                r_cut_3b=cut3,
+                n_intervals_3b=n3,
+            )
         nn.Module.__init__(self)
         UF3.__init__(
             self,

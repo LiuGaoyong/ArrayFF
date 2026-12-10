@@ -15,10 +15,11 @@ from ase.io import write
 
 from arrayff.cli import main
 from arrayff.cli.config import ConfigError, build_config, parse_value
+from arrayff.data import resolve_potential
 
 torch = pytest.importorskip("torch")
 
-REAXFF = pathlib.Path(__file__).parent / "data" / "reaxff" / "ffield.reax.cho"
+REAXFF = resolve_potential("ffield.reax.cho", "reaxff")
 
 
 # -- configuration ------------------------------------------------------------

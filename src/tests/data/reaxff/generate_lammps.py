@@ -23,8 +23,10 @@ from ase import Atoms, units
 from ase.build import molecule
 from ase.io import write
 
+from arrayff.data import resolve_potential
+
 HERE = pathlib.Path(__file__).parent
-FFIELD = HERE / "ffield.reax.cho"
+FFIELD = resolve_potential("ffield.reax.cho", "reaxff")
 ORDER = ["C", "H", "O"]
 KCAL = units.kcal / units.mol
 ATM = 1.01325 * units.bar

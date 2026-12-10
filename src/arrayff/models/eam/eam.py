@@ -13,14 +13,16 @@ differentiable on every backend.
 
 from __future__ import annotations
 
+import pathlib
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 
 from arrayff.core.dispatch import do
 from arrayff.core.interp import spline_coefficients, spline_rows
 from arrayff.core.system import System, graph_sum, graph_volume
+from arrayff.data import resolve_potential
 from arrayff.io.eam_setfl import EAMTable, read_setfl
 from arrayff.models.base import Potential
 from arrayff.neighbors.container import Neighbors
@@ -33,11 +35,12 @@ class EAM(Potential[dict[str, Any]]):
     """Tabulated EAM potential read from an ``setfl`` file."""
 
     name = "eam"
+    data_subdir: ClassVar[str] = "eam"
     pads_pairs = True
 
     def __init__(
         self,
-        potential: str,
+        potential: str | pathlib.Path | EAMTable,
         cutoff: float | None = None,
         *,
         backend: str = "numpy",
@@ -51,7 +54,12 @@ class EAM(Potential[dict[str, Any]]):
         layout: str | None = None,
         element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
-        self.table: EAMTable = read_setfl(potential)
+        if isinstance(potential, EAMTable):
+            self.table = potential
+        else:
+            self.table = read_setfl(
+                resolve_potential(potential, self.data_subdir)
+            )
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
         super().__init__(
             cutoff or self.table.cutoff,

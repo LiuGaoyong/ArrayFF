@@ -19,6 +19,7 @@ import numpy as np
 from arrayff.core.bspline import spline_table
 from arrayff.core.dispatch import do, segment_sum
 from arrayff.core.system import System, graph_sum, graph_volume
+from arrayff.data import resolve_potential
 from arrayff.io.uf3 import UF3Parameters, read_uf3
 from arrayff.models.base import Capabilities, Potential
 from arrayff.models.uf._terms import (
@@ -55,6 +56,7 @@ class UF3(Potential[dict[str, Any]]):
     """
 
     name = "uf3"
+    data_subdir: ClassVar[str] = "uf3"
     bodies: ClassVar[int] = 3
     default_layout = "edges"
     pads_pairs = True
@@ -81,7 +83,9 @@ class UF3(Potential[dict[str, Any]]):
         if isinstance(potential, UF3Parameters):
             parameters = potential.copy()
         else:
-            parameters = read_uf3(potential)
+            parameters = read_uf3(
+                resolve_potential(potential, self.data_subdir)
+            )
         self.parameters = parameters
         self.max_triplets = max_triplets
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}

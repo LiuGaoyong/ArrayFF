@@ -40,20 +40,36 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     train = commands.add_parser("train", help="fit a model to reference data")
-    train.add_argument("config", nargs="?", help="TOML configuration file")
+    train.add_argument(
+        "config", nargs="?", help="TOML, YAML or JSON configuration file"
+    )
     train.add_argument("--spec", help="model spec, e.g. lj or reaxff+qeq")
     train.add_argument("--species", help="atomic numbers, e.g. 1,6,8")
     train.add_argument("--data", help="training structures (ase.io.read)")
     train.add_argument("--valid", help="validation structures")
+    train.add_argument(
+        "--energy-shift",
+        help="per-species reference energy offset ('auto' or omit)",
+    )
     train.add_argument("--epochs", type=int)
     train.add_argument("--lr", type=float)
     train.add_argument("--batch-size", type=int)
-    train.add_argument("--optimizer", choices=("adam", "lbfgs"))
+    train.add_argument("--optimizer", choices=("adam", "adamw", "lbfgs"))
+    train.add_argument("--loss-type", choices=("mse", "mae", "huber"))
+    train.add_argument("--ema-decay", type=float)
+    train.add_argument(
+        "--scheduler", choices=("none", "plateau", "cosine", "step")
+    )
+    train.add_argument("--grad-clip", type=float)
     train.add_argument("--device")
     train.add_argument("--out", help="output directory (default: run)")
     train.add_argument(
         "--export",
         help="file or directory written from best.pt at the end",
+    )
+    train.add_argument(
+        "--init-from",
+        help="checkpoint whose weights initialise fine-tuning",
     )
     train.add_argument("--resume", help="checkpoint to continue from")
     train.add_argument(
@@ -91,8 +107,7 @@ def _export_path(values: list[str]) -> Any:
         return values[0]
     if not all(sep and name and path for name, sep, path in pairs):
         raise ValueError(
-            "several --out values must all be COMPONENT=FILE, got "
-            f"{values}"
+            f"several --out values must all be COMPONENT=FILE, got {values}"
         )
     return {name.strip(): path for name, _, path in pairs}
 
@@ -105,17 +120,23 @@ def _species(text: str | None) -> list[int] | None:
 
 def _train(args: argparse.Namespace) -> int:
     from arrayff.cli.config import build_config
-    from arrayff.cli.training import train
+    from arrayff.train import train
 
     flags: dict[str, Any] = {
         "model.spec": args.spec,
         "model.species": _species(args.species),
+        "model.init_from": args.init_from,
         "data.train": args.data,
         "data.valid": args.valid,
+        "data.energy_shift": args.energy_shift,
+        "loss.type": args.loss_type,
         "train.epochs": args.epochs,
         "train.lr": args.lr,
         "train.batch_size": args.batch_size,
         "train.optimizer": args.optimizer,
+        "train.ema_decay": args.ema_decay,
+        "train.scheduler": args.scheduler,
+        "train.grad_clip": args.grad_clip,
         "train.device": args.device,
         "output.dir": args.out,
         "output.export": args.export,

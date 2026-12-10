@@ -48,6 +48,7 @@ from arrayff.io.reaxff_ffield import (
     OFFDIAG_FIELDS,
     TORSION_FIELDS,
     ReaxFFParameters,
+    template_ffield,
 )
 from arrayff.models._torch import TorchPotential
 from arrayff.models.reaxff.model import ReaxFF
@@ -152,8 +153,8 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
 
     def __init__(
         self,
-        ffield: str | pathlib.Path | ReaxFFParameters,
-        species: list[int] | tuple[int, ...],
+        ffield: str | pathlib.Path | ReaxFFParameters | None = None,
+        species: list[int] | tuple[int, ...] = (),
         *,
         trainable: tuple[str, ...] | list[str] = SECTIONS,
         charges: str = "qeq",
@@ -170,6 +171,20 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         if unknown:
             raise ValueError(
                 f"unknown ReaxFF sections {unknown}; choose from {SECTIONS}"
+            )
+        if ffield is None:
+            if not species:
+                raise ValueError(
+                    "ReaxFFTorch requires either an ffield file or species "
+                    "to initialise from scratch"
+                )
+            from ase.data import chemical_symbols
+
+            ffield = template_ffield(
+                [
+                    chemical_symbols[int(z)]
+                    for z in sorted(set(int(x) for x in species))
+                ]
             )
         nn.Module.__init__(self)
         ReaxFF.__init__(
@@ -268,9 +283,9 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         # Reach of the cached tables: the bond radius of every species pair
         # (of ``self.elements``) and the upper taper radius they were built
         # with.  ``_refresh_reach`` grows them when the parameters do.
-        self._bond_reach = np.asarray(self._numpy_tables(
-            np.asarray(self.elements)
-        )[1], dtype=float).copy()
+        self._bond_reach = np.asarray(
+            self._numpy_tables(np.asarray(self.elements))[1], dtype=float
+        ).copy()
         self._taper_reach = float(self.swb)
         self._reach_key: tuple | None = None
         self._init_placement(dtype, device)

@@ -17,7 +17,7 @@ from arrayff import _compat
 
 _compat.install()
 
-from arrayff import core  # noqa: E402
+from arrayff import core, data  # noqa: E402
 from arrayff.models import (  # noqa: E402
     CompositePotential,
     LennardJones,
@@ -42,6 +42,7 @@ __all__ = [
     "available_potentials",
     "build_potential",
     "core",
+    "data",
     "get_potential",
 ]
 

@@ -29,6 +29,8 @@ uv pip install -e ".[sklearn]"   # scikit-learn neighbour builder
 uv pip install -e ".[builders]"  # sklearn / vesin / matscipy / pymatgen neighbours
 uv pip install -e ".[uf3]"       # NumPy autodiff for UF3
 uv pip install -e ".[reaxff]"    # NumPy autodiff for ReaxFF (optional)
+uv pip install -e ".[nequip]"    # Optional external NequIP adapter
+uv pip install -e ".[yaml]"      # YAML config support for `arrayff train`
 ```
 
 The hard dependencies are NumPy, SciPy (>= 1.6) and ASE. Without autograd
@@ -638,12 +640,14 @@ archive.
 | Package | Contents |
 |---|---|
 | `arrayff.core` | dispatch, autodiff, jit, `System` (one structure or a batch), B-splines, switching functions |
+| `arrayff.data` | bundled potential parameter files (`eam/`, `meam/`, `reaxff/`, `uf3/`) and automatic lookup (`resolve_potential`, `list_potentials`) |
 | `arrayff.neighbors` | neighbour lists, triplets/quadruplets, Verlet cache |
-| `arrayff.models` | potentials, charge models, registry, composites |
+| `arrayff.models` | potentials, charge models, external adapters (`NequIP`, `ExternalASEPotential`), registry, composites |
 | `arrayff.engine` | derivative method, compilation, stress |
 | `arrayff.io` | file formats (EAM setfl, MEAM library and parameter file, UF3 `.uf3`/JSON, ReaxFF `ffield`; readers and writers) and `export` |
 | `arrayff.interfaces` | `ArrayFFCalculator` (ASE), `TorchModel` (PyTorch) |
-| `arrayff.cli` | the `arrayff train` / `eval` / `export` command line |
+| `arrayff.train` | training engine (`Trainer`, EMA, LR schedulers, MSE/MAE/Huber & dynamic loss schedules, fine-tuning via `init_from`) |
+| `arrayff.cli` | the `arrayff train` / `eval` / `export` command line (TOML, YAML and JSON configs) |
 | `arrayff.mc` | Monte Carlo samplers, moves, local energy updates |
 | `arrayff.optimize` | ASE optimization, NEB and dimer helpers |
 

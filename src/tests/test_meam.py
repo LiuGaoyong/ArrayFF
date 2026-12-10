@@ -12,12 +12,12 @@ import pytest
 from ase.build import bulk
 from ase.io import write
 
+from arrayff.data import resolve_potential
 from arrayff.models.meam.meam import MEAM
 
-DATA = Path(__file__).parent / "data" / "meam"
-LIBRARY = DATA / "library.meam"
-CU = DATA / "Cu.meam"
-NI = DATA / "Ni.meam"
+LIBRARY = resolve_potential("library.meam", "meam")
+CU = resolve_potential("Cu.meam", "meam")
+NI = resolve_potential("Ni.meam", "meam")
 
 def _lammps(atoms, library: str, meam: str, element: str):
     """Return LAMMPS ``(energy, forces, per-atom energies)``."""

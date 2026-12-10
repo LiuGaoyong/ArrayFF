@@ -22,15 +22,17 @@ leaf shared by the whole batch.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 import numpy as np
 import torch
 from ase import Atoms
+from ase.data import atomic_numbers
 from torch import nn
 
 from arrayff.models._torch import sync_placement
+from arrayff.models.base import Capabilities, PotentialBase
 from arrayff.models.registry import (
     SHARED_OPTIONS,
     has_torch,
@@ -39,7 +41,59 @@ from arrayff.models.registry import (
     route_kwargs,
 )
 
-__all__ = ["TorchCompileWarning", "TorchModel"]
+__all__ = ["EnergyShiftPotential", "TorchCompileWarning", "TorchModel"]
+
+
+class EnergyShiftPotential(PotentialBase):
+    """Constant per-species reference energy offset (zero forces/stress)."""
+
+    name = "energy_shift"
+    capabilities = Capabilities(
+        analytic_forces=True,
+        analytic_stress=True,
+        per_atom_energy=True,
+        batched=True,
+    )
+
+    def __init__(
+        self,
+        shifts: Mapping[int | str, float],
+        *,
+        backend: str = "torch",
+        dtype: Any = None,
+        device: Any = None,
+    ) -> None:
+        super().__init__(backend=backend, dtype=dtype, device=device)
+        self.shifts: dict[int, float] = {}
+        for key, value in shifts.items():
+            z = (
+                int(atomic_numbers[key])
+                if isinstance(key, str) and not key.isdigit()
+                else int(key)
+            )
+            self.shifts[z] = float(value)
+
+    def evaluate(
+        self,
+        atoms: Atoms,
+        *,
+        properties: tuple[str, ...] = ("energy",),
+        method: str | None = None,
+    ) -> dict[str, Any]:
+        del method
+        per_atom = np.array(
+            [self.shifts.get(int(z), 0.0) for z in atoms.numbers], dtype=float
+        )
+        out: dict[str, Any] = {}
+        if "energy" in properties:
+            out["energy"] = float(per_atom.sum())
+        if "energies" in properties:
+            out["energies"] = per_atom
+        if "forces" in properties:
+            out["forces"] = np.zeros((len(atoms), 3), dtype=float)
+        if "stress" in properties:
+            out["stress"] = np.zeros((3, 3), dtype=float)
+        return out
 
 
 class TorchCompileWarning(UserWarning):
@@ -85,6 +139,7 @@ class TorchModel(nn.Module):
         device: Any = None,
         frozen: Sequence[str] = (),
         compile: bool | dict[str, Any] = False,
+        energy_shift: Mapping[int | str, float] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__()
@@ -130,8 +185,31 @@ class TorchModel(nn.Module):
         self.register_buffer(
             "_placement", torch.zeros(0, dtype=dtype), persistent=False
         )
+        self._energy_shifts: dict[int, float] = {}
+        if energy_shift:
+            self.set_energy_shift(energy_shift)
         if device is not None:
             self.to(device)
+
+    @property
+    def energy_shift(self) -> dict[int, float]:
+        """Per-species constant energy shift ``{Z: eV/atom}``."""
+        return dict(self._energy_shifts)
+
+    def set_energy_shift(
+        self, shifts: Mapping[int | str, float] | None
+    ) -> None:
+        """Set or clear the per-species reference energy offset."""
+        self._energy_shifts = {}
+        if not shifts:
+            return
+        for key, value in shifts.items():
+            z = (
+                int(atomic_numbers[key])
+                if isinstance(key, str) and not key.isdigit()
+                else int(key)
+            )
+            self._energy_shifts[z] = float(value)
 
     def _apply(self, fn, *args, **kwargs):
         module = super()._apply(fn, *args, **kwargs)
@@ -296,7 +374,8 @@ class TorchModel(nn.Module):
         )
         components = self.components
         needs_leaf = (forces or stress) and not all(
-            self._analytic(c, forces, stress) for c in components
+            hasattr(c, "forward_batch") or self._analytic(c, forces, stress)
+            for c in components
         )
         leaf = positions.requires_grad_(True) if needs_leaf else positions
 
@@ -306,6 +385,18 @@ class TorchModel(nn.Module):
         strained: list[list[tuple[Any, Any, torch.Tensor]]] = []
         autodiff_total = None
         for component in components:
+            if hasattr(component, "forward_batch"):
+                ext_out = component.forward_batch(
+                    structures, forces=forces, stress=stress
+                )
+                energy_terms.append(ext_out["energy"])
+                if forces and "forces" in ext_out:
+                    force_terms.append(ext_out["forces"])
+                if stress and "stress" in ext_out:
+                    stress_terms.append(ext_out["stress"])
+                if charges and "charges" in ext_out:
+                    charge_parts.append(ext_out["charges"])
+                continue
             analytic = self._analytic(component, forces, stress)
             produces = component.capabilities.produces_charges and charges
             e_parts, f_parts, s_parts = [], [], []
@@ -364,7 +455,18 @@ class TorchModel(nn.Module):
             if strain_parts:
                 strained.append(strain_parts)
 
-        result: dict[str, torch.Tensor] = {"energy": sum(energy_terms)}
+        total_energy = sum(energy_terms)
+        if self._energy_shifts:
+            shift_vals = [
+                sum(self._energy_shifts.get(int(z), 0.0) for z in a.numbers)
+                for a in structures
+            ]
+            total_energy = total_energy + torch.as_tensor(
+                shift_vals,
+                dtype=self._placement.dtype,
+                device=self._placement.device,
+            )
+        result: dict[str, torch.Tensor] = {"energy": total_energy}
         position_gradient = None
         if autodiff_total is not None and (forces or strained):
             # One backward pass for every autodiff force and stress term.
@@ -416,6 +518,15 @@ class TorchModel(nn.Module):
                 )
             else:
                 parts.append(component)
+        if self._energy_shifts:
+            parts.append(
+                EnergyShiftPotential(
+                    self._energy_shifts,
+                    backend="torch",
+                    dtype=self._placement.dtype,
+                    device=self._placement.device,
+                )
+            )
         if len(parts) == 1:
             return parts[0]
         from arrayff.models.composite import CompositePotential

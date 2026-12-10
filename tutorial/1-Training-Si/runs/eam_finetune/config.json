@@ -1,0 +1,60 @@
+{
+ "model": {
+  "spec": "eam",
+  "species": [
+   14
+  ],
+  "frozen": [],
+  "init_from": null,
+  "eam": {
+   "potential": "Cu_zhou.eam.alloy",
+   "element_map": {
+    "1": "Si"
+   }
+  }
+ },
+ "data": {
+  "train": "data/si_train.extxyz",
+  "valid": "data/si_valid.extxyz",
+  "valid_fraction": 0.0,
+  "energy_key": "energy",
+  "forces_key": "forces",
+  "stress_key": "stress",
+  "energy_shift": "auto"
+ },
+ "loss": {
+  "energy": 1.0,
+  "forces": 10.0,
+  "stress": 0.0,
+  "type": "huber",
+  "huber_delta": 0.05,
+  "per_atom_energy": true,
+  "schedule": []
+ },
+ "train": {
+  "optimizer": "adam",
+  "lr": 0.0005,
+  "weight_decay": 0.0,
+  "epochs": 10,
+  "batch_size": 4,
+  "patience": 15,
+  "seed": 42,
+  "device": "cpu",
+  "lbfgs_max_iter": 20,
+  "grad_clip": 5.0,
+  "ema_decay": 0.995,
+  "ema_use_num_updates": true,
+  "scheduler": "cosine",
+  "scheduler_factor": 0.5,
+  "scheduler_patience": 10,
+  "scheduler_step_size": 50,
+  "min_lr": 1e-05,
+  "monitor": "loss",
+  "min_delta": 0.0,
+  "early_stopping_lr": null
+ },
+ "output": {
+  "dir": "runs/eam_finetune",
+  "export": "Si_finetuned.eam.alloy"
+ }
+}

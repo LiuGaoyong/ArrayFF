@@ -9,6 +9,7 @@ import pytest
 from ase import Atoms
 from ase.build import bulk
 
+from arrayff.data import resolve_potential
 from arrayff.io.uf3 import (
     read_uf3_json,
     read_uf3_lammps,
@@ -20,7 +21,7 @@ from arrayff.models.uf import UF2, UF3
 from arrayff.models.uf.fit import design_matrix, ridge_fit, template
 
 DATA = pathlib.Path(__file__).parent / "data" / "uf3"
-NB = DATA / "Nb.uf3"
+NB = resolve_potential("Nb.uf3", "uf3")
 NBMO = DATA / "NbMo_test.uf3"
 REFERENCE = np.load(DATA / "reference.npz")
 CASES = {

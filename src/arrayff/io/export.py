@@ -41,6 +41,7 @@ __all__ = [
 
 _FFIELD = (".ffield", ".reax")
 _MEAM = (".meam", ".library")
+_EAM = (".alloy", ".setfl", ".eam")
 
 
 def exportable_component(model: Any) -> Any:
@@ -69,6 +70,8 @@ def default_suffix(component: Any) -> str:
         return ".ffield"
     if name.startswith("MEAM"):
         return ".library"
+    if name.startswith("EAM"):
+        return ".eam.alloy"
     if name.startswith(("UF3", "UF2")):
         return ".uf3"
     return ".json"
@@ -297,10 +300,20 @@ def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
         else:
             write_uf3_json(parameters, path)
         return [path]
+    if suffix in _EAM:
+        from arrayff.io.eam_setfl import write_setfl
+
+        table = (
+            model.as_parameters()
+            if hasattr(model, "as_parameters")
+            else model.table
+        )
+        write_setfl(table, path)
+        return [path]
     if suffix == ".json":
         path.write_text(json.dumps(_json_parameters(model), indent=1))
         return [path]
     raise ValueError(
         f"unknown export format {suffix!r}; use .ffield, .meam/.library, "
-        ".uf3 or .json"
+        ".eam.alloy/.setfl, .uf3 or .json"
     )

@@ -1,0 +1,59 @@
+{
+ "model": {
+  "spec": "uf2",
+  "species": [
+   14
+  ],
+  "frozen": [],
+  "init_from": null,
+  "uf2": {
+   "r_min": 1.0,
+   "r_cut": 5.0,
+   "n_intervals": 12
+  }
+ },
+ "data": {
+  "train": "data/si_train.extxyz",
+  "valid": "data/si_valid.extxyz",
+  "valid_fraction": 0.0,
+  "energy_key": "energy",
+  "forces_key": "forces",
+  "stress_key": "stress",
+  "energy_shift": "auto"
+ },
+ "loss": {
+  "energy": 1.0,
+  "forces": 10.0,
+  "stress": 0.0,
+  "type": "mse",
+  "huber_delta": 0.01,
+  "per_atom_energy": true,
+  "schedule": []
+ },
+ "train": {
+  "optimizer": "adam",
+  "lr": 0.01,
+  "weight_decay": 0.0,
+  "epochs": 15,
+  "batch_size": 8,
+  "patience": 20,
+  "seed": 42,
+  "device": "cpu",
+  "lbfgs_max_iter": 20,
+  "grad_clip": null,
+  "ema_decay": 0.99,
+  "ema_use_num_updates": true,
+  "scheduler": "plateau",
+  "scheduler_factor": 0.5,
+  "scheduler_patience": 8,
+  "scheduler_step_size": 50,
+  "min_lr": 1e-06,
+  "monitor": "loss",
+  "min_delta": 0.0,
+  "early_stopping_lr": null
+ },
+ "output": {
+  "dir": "runs/uf2_scratch",
+  "export": "Si_uf2.uf3"
+ }
+}

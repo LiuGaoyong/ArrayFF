@@ -1,0 +1,43 @@
+# Train NequIP for Si from scratch (requires `pip install arrayff[nequip]`)
+
+model:
+  spec: nequip
+  species: [14]
+  nequip:
+    r_max: 5.0
+    model:
+      r_max: 5.0
+      num_layers: 3
+      l_max: 1
+      num_features: 16
+      chemical_symbols: [Si]
+
+data:
+  train: data/si_train.extxyz
+  valid: data/si_valid.extxyz
+  energy_shift: auto
+
+loss:
+  type: huber
+  huber_delta: 0.05
+  per_atom_energy: true
+  energy: 1.0
+  forces: 10.0
+  stress: 0.0
+
+train:
+  optimizer: adam
+  lr: 5.0e-3
+  epochs: 100
+  batch_size: 4
+  ema_decay: 0.99
+  scheduler: plateau
+  scheduler_factor: 0.6
+  scheduler_patience: 10
+  grad_clip: 10.0
+  monitor: loss
+  patience: 25
+  seed: 42
+
+output:
+  dir: runs/nequip_scratch

@@ -21,13 +21,15 @@ import numpy as np
 from ase.build import bulk
 from ase.calculators.lammpsrun import LAMMPS
 
+from arrayff.data import resolve_potential
 from arrayff.io.uf3 import UF3Parameters, read_uf3_lammps, write_uf3_lammps
 
 HERE = pathlib.Path(__file__).parent
+NB_UF3 = resolve_potential("Nb.uf3", "uf3")
 
 
 def make_alloy_potential() -> None:
-    base = read_uf3_lammps(HERE / "Nb.uf3")
+    base = read_uf3_lammps(NB_UF3)
     ((k2, c2),) = base.twobody.values()
     ((k3, c3),) = base.threebody.values()
     rng = np.random.default_rng(7)

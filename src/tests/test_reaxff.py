@@ -8,11 +8,12 @@ import numpy as np
 import pytest
 from ase import Atoms
 
+from arrayff.data import resolve_potential
 from arrayff.models.reaxff import TERMS, ReaxFF
 from arrayff.models.registry import build_potential
 
 DATA = pathlib.Path(__file__).parent / "data" / "reaxff"
-FFIELD = DATA / "ffield.reax.cho"
+FFIELD = resolve_potential("ffield.reax.cho", "reaxff")
 REFERENCE = np.load(DATA / "reference.npz")
 LAMMPS_TERMS = list(REFERENCE["term_names"])
 CASES = (

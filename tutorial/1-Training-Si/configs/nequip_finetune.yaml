@@ -1,0 +1,42 @@
+# Fine-tune NequIP for Si from a previous ArrayFF checkpoint (requires `arrayff[nequip]`)
+
+model:
+  spec: nequip
+  species: [14]
+  init_from: runs/nequip_scratch/best.pt
+  nequip:
+    r_max: 5.0
+    model:
+      r_max: 5.0
+      num_layers: 3
+      l_max: 1
+      num_features: 16
+      chemical_symbols: [Si]
+
+data:
+  train: data/si_train.extxyz
+  valid: data/si_valid.extxyz
+  energy_shift: auto
+
+loss:
+  type: mse
+  per_atom_energy: true
+  energy: 5.0
+  forces: 10.0
+  stress: 0.0
+
+train:
+  optimizer: adamw
+  lr: 5.0e-4
+  weight_decay: 1.0e-5
+  epochs: 50
+  batch_size: 4
+  ema_decay: 0.995
+  scheduler: cosine
+  min_lr: 1.0e-5
+  grad_clip: 5.0
+  patience: 15
+  seed: 42
+
+output:
+  dir: runs/nequip_finetune

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses as dc
 import math
+import pathlib
 from collections.abc import Mapping
 from typing import Any
 
@@ -66,8 +67,8 @@ class MEAMTorch(MEAM, TorchPotential):
 
     def __init__(
         self,
-        library: str,
-        meam: str | None = None,
+        library: str | pathlib.Path,
+        meam: str | pathlib.Path | None = None,
         elements: tuple[str, ...] | list[str] = ("Cu",),
         *,
         trainable: tuple[str, ...] | list[str] = TRAINABLE,

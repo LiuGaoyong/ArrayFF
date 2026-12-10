@@ -1,0 +1,67 @@
+{
+ "model": {
+  "spec": "uf3",
+  "species": [
+   14
+  ],
+  "frozen": [],
+  "init_from": null,
+  "uf3": {
+   "r_min": 1.0,
+   "r_cut": 5.0,
+   "n_intervals": 12,
+   "r_cut_3b": 4.0,
+   "n_intervals_3b": 6
+  }
+ },
+ "data": {
+  "train": "data/si_train.extxyz",
+  "valid": "data/si_valid.extxyz",
+  "valid_fraction": 0.0,
+  "energy_key": "energy",
+  "forces_key": "forces",
+  "stress_key": "stress",
+  "energy_shift": "auto"
+ },
+ "loss": {
+  "energy": 1.0,
+  "forces": 10.0,
+  "stress": 0.0,
+  "type": "huber",
+  "huber_delta": 0.05,
+  "per_atom_energy": true,
+  "schedule": [
+   {
+    "epoch": 30,
+    "energy": 5.0,
+    "forces": 10.0
+   }
+  ]
+ },
+ "train": {
+  "optimizer": "adamw",
+  "lr": 0.005,
+  "weight_decay": 1e-05,
+  "epochs": 10,
+  "batch_size": 4,
+  "patience": 20,
+  "seed": 42,
+  "device": "cpu",
+  "lbfgs_max_iter": 20,
+  "grad_clip": 10.0,
+  "ema_decay": 0.99,
+  "ema_use_num_updates": true,
+  "scheduler": "plateau",
+  "scheduler_factor": 0.5,
+  "scheduler_patience": 10,
+  "scheduler_step_size": 50,
+  "min_lr": 1e-06,
+  "monitor": "loss",
+  "min_delta": 0.0,
+  "early_stopping_lr": null
+ },
+ "output": {
+  "dir": "runs/uf3_scratch",
+  "export": "Si_uf3.uf3"
+ }
+}

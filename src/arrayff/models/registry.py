@@ -99,6 +99,10 @@ _BUILTINS: dict[str, Entry] = {
     ),
     "uf2": Entry(f"{_M}.uf.uf3:UF2", torch=f"{_M}.uf._torch:UF2Torch"),
     "uf3": Entry(f"{_M}.uf.uf3:UF3", torch=f"{_M}.uf._torch:UF3Torch"),
+    "nequip": Entry(
+        f"{_M}.external.nequip:NequIP",
+        torch=f"{_M}.external.nequip:NequIPTorch",
+    ),
 }
 
 _REGISTRY: dict[str, Entry] = dict(_BUILTINS)
