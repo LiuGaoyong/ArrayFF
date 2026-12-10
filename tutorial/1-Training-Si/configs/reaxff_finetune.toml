@@ -25,13 +25,18 @@ stress = 0.0
 [train]
 optimizer = "adam"
 lr = 5e-4
-epochs = 30
+epochs = 1000
 batch_size = 2
 grad_clip = 5.0
 ema_decay = 0.995
-scheduler = "cosine"
-min_lr = 1e-5
-patience = 15
+scheduler = "plateau"
+scheduler_factor = 0.6
+scheduler_patience = 5
+min_lr = 1e-6
+early_stopping_lr = 1e-6
+monitor = "loss"
+min_delta = 1e-3
+patience = 20
 seed = 42
 
 [output]

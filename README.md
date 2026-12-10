@@ -472,65 +472,76 @@ checkpoint fine-tuning (`--init-from` / `model.init_from`).
 Test-set errors measured in
 [`tutorial/1-Training-Si/Training_Si.ipynb`](tutorial/1-Training-Si/Training_Si.ipynb)
 on the 64-atom Silicon AIMD trajectory (`sitraj.xyz`, 77 train / 16 valid / 17
-test, `energy_shift = "auto"`, CPU, short demo epochs):
+test, `energy_shift = "auto"`, CPU) trained to convergence with the same
+stopping criteria as `mir-group/nequip-tutorial` (`max_epochs=1000`,
+`EarlyStopping(min_delta=1e-3, patience=20)`,
+`ReduceLROnPlateau(factor=0.6, patience=5, min_lr=1e-6)`):
 
 #### Accuracy (E MAE & F RMSE)
 
 | Experiment | Mode & Key Settings | Split | Epochs | E MAE (eV/atom) | F RMSE (eV/Å) |
 | --- | --- | --- | ---: | ---: | ---: |
-| `lj_scratch` | From scratch (CPU, `energy_shift="auto"`) | 77/16/17 | 15 | 4.45356 | 0.46336 |
-| `lj_finetune` | Fine-tune (`init_from`, CPU) | 77/16/17 | 10 | 3.93163 | 0.64000 |
-| `eam_scratch` | From scratch (`nr=100, nrho=100`, CPU) | 77/16/17 | 10 | 0.08671 | 0.20165 |
-| `eam_finetune` | Fine-tune (`Cu_zhou.eam.alloy`, CPU) | 77/16/17 | 10 | 2.53157 | 4.20457 |
-| `uf2_scratch` | From scratch (`n_intervals=12`, CPU) | 77/16/17 | 15 | 0.01728 | 0.16518 |
-| `uf3_scratch` | From scratch (`2B+3B`, CPU) | 77/16/17 | 10 | 0.00382 | 0.09857 |
-| `uf3_finetune` | Fine-tune (`Nb.uf3`, CPU) | 77/16/17 | 10 | 0.02864 | 0.64052 |
-| `uf3+qeq` | Composite (`uf3` + Gaussian Ewald `qeq`, CPU) | 77/16/17 | 10 | 0.00382 | 0.09857 |
-| `uf3+qeq+lj` | Composite (`uf3` + Gaussian Ewald `qeq` + `lj`, CPU) | 77/16/17 | 10 | 0.00870 | 0.17528 |
-| `reaxff_scratch` | From scratch (CPU) | 77/16/17 | 5 | 0.63424 | 0.72438 |
-| `reaxff_finetune` | Fine-tune (`ffield.reax.cho`, CPU) | 77/16/17 | 5 | 0.28296 | 0.92012 |
-| `nequip_scratch` | From scratch (`nequip==0.19.2`, `layers=2, feat=16, l_max=1`, `scale=1.0`, CPU) | 77/16/17 | 10 | 0.00163 | 0.10133 |
-| `nequip_finetune` | Fine-tune (`init_from`, `layers=2, feat=16, l_max=1`, CPU) | 77/16/17 | 5 | 0.00167 | 0.10013 |
-| `nequip official` | Reference ([`NequIP_Tutorial.ipynb`](https://github.com/mir-group/nequip-tutorial/blob/main/NequIP_Tutorial.ipynb), deeper network, force-RMS `per_type_energy_scales`, LR decay + early stop, GPU) | 88/11/11 | ≤1000 | 0.00110 | 0.04743 |
+| `lj_scratch` | From scratch (CPU, `energy_shift="auto"`) | 77/16/17 | 261 | 0.06087 | 0.49654 |
+| `lj_finetune` | Fine-tune (`init_from`, CPU) | 77/16/17 | 40 | 0.06038 | 0.49619 |
+| `eam_scratch` | From scratch (`nr=100, nrho=100`, CPU) | 77/16/17 | 133 | 0.00305 | 0.52551 |
+| `eam_finetune` | Fine-tune (`Cu_zhou.eam.alloy`, CPU) | 77/16/17 | 32 | 2.54058 | 6.02782 |
+| `uf2_scratch` | From scratch (`n_intervals=12`, CPU) | 77/16/17 | 111 | 0.01216 | 0.12853 |
+| `uf3_scratch` | From scratch (`2B+3B`, CPU) | 77/16/17 | 66 | 0.00103 | 0.06264 |
+| `uf3_finetune` | Fine-tune (`Nb.uf3`, CPU) | 77/16/17 | 360 | 0.00109 | 0.06689 |
+| `uf3+qeq` | Composite (`uf3` + Gaussian Ewald `qeq`, CPU) | 77/16/17 | 66 | 0.00103 | 0.06264 |
+| `uf3+qeq+lj` | Composite (`uf3` + Gaussian Ewald `qeq` + `lj`, CPU) | 77/16/17 | 74 | 0.00142 | 0.06524 |
+| `reaxff_scratch` | From scratch (CPU) | 77/16/17 | 484 | 0.00322 | 0.13976 |
+| `reaxff_finetune` | Fine-tune (`ffield.reax.cho`, CPU) | 77/16/17 | 463 | 0.05525 | 0.46240 |
+| `nequip_scratch` | From scratch (`nequip==0.19.2`, `layers=2, feat=16, l_max=1`, `scale=1.0`, CPU) | 77/16/17 | 142 | 0.00135 | 0.06623 |
+| `nequip_finetune` | Fine-tune (`init_from`, `layers=2, feat=16, l_max=1`, CPU) | 77/16/17 | 21 | 0.00232 | 0.06616 |
+| `nequip official` | Reference ([`NequIP_Tutorial.ipynb`](https://github.com/mir-group/nequip-tutorial/blob/main/NequIP_Tutorial.ipynb), deeper network, force-RMS `per_type_energy_scales`, GPU) | 88/11/11 | ≤1000 | 0.00110 | 0.04743 |
 
-The gap between `nequip_scratch` and `nequip official` reflects the short CPU
-demo budget (10 epochs, stopped while validation loss was still decreasing
-before LR decay), smaller network (`num_layers=2, num_features=16`), fewer
-training frames (77 vs. 88), and fixed `per_type_energy_scales=1.0` (official
-NequIP scales outputs by the training force RMS in addition to the energy
-shift).
+With identical stopping criteria (`min_delta=1e-3, patience=20, plateau factor=0.6`),
+the remaining gap between `nequip_scratch` and `nequip official` reflects the
+compact CPU network (`num_layers=2, num_features=16`), fewer training frames
+(77 vs. 88), and fixed `per_type_energy_scales=1.0` (official NequIP scales
+outputs by the training force RMS in addition to the energy shift).
 
 #### Evaluation Speed on Si Supercells (`ms/step`, CPU)
 
-Median CPU wall time (`torch` backend via `model.to_potential()`, 1 warm-up
-step + `1e-3 Å` atomic jitter) on 64-, 216- and 512-atom diamond-Si supercells
+Median CPU wall time (`torch` backend via `model.to_potential()` or compiled
+`NequIP-OAM-*-0.1.nequip.pth` models via `NequIP`, 1 warm-up step + `1e-3 Å`
+atomic jitter) on 64-, 216-, 512- and 1000-atom diamond-Si supercells
 (see [`tutorial/1-Training-Si/benchmark_speed.py`](tutorial/1-Training-Si/benchmark_speed.py)).
 
 **Energy (`energy()`, ms/step):**
 
-| Model | 64 atoms (ms) | 216 atoms (ms) | 512 atoms (ms) |
-| --- | ---: | ---: | ---: |
-| `lj` | 1.23 | 2.92 | 4.95 |
-| `eam` | 0.52 | 0.90 | 1.39 |
-| `uf2` | 0.59 | 1.22 | 2.03 |
-| `uf3` | 7.05 | 21.98 | 40.59 |
-| `uf3+qeq` | 10.64 | 33.51 | 86.18 |
-| `uf3+qeq+lj` | 16.32 | 52.67 | 201.79 |
-| `reaxff` | 5.48 | 13.90 | 22.94 |
-| `nequip` | 6.92 | 17.72 | 36.84 |
+| Model | 64 atoms (ms) | 216 atoms (ms) | 512 atoms (ms) | 1000 atoms (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| `lj` | 1.10 | 2.69 | 4.27 | 6.30 |
+| `eam` | 0.51 | 0.84 | 1.29 | 2.32 |
+| `uf2` | 0.51 | 1.08 | 1.65 | 3.36 |
+| `uf3` | 5.38 | 16.93 | 32.89 | 58.15 |
+| `uf3+qeq` | 8.49 | 27.43 | 73.48 | 224.80 |
+| `uf3+qeq+lj` | 14.01 | 41.76 | 105.91 | 312.93 |
+| `reaxff` | 4.63 | 8.79 | 13.91 | 22.04 |
+| `nequip` (`layers=2, feat=16`) | 6.25 | 15.30 | 31.43 | 59.83 |
+| `NequIP-OAM-S-0.1` | 6.50 | 15.54 | 37.38 | 63.90 |
+| `NequIP-OAM-M-0.1` | 183.62 | 474.99 | 1190.57 | 2410.55 |
+| `NequIP-OAM-L-0.1` | 825.42 | 2475.53 | 5918.11 | 11677.78 |
+| `NequIP-OAM-XL-0.1` | 2478.77 | 6630.59 | 30132.10 | 234948.86 |
 
 **Forces (`energy_and_forces()`, ms/step):**
 
-| Model | 64 atoms (ms) | 216 atoms (ms) | 512 atoms (ms) |
-| --- | ---: | ---: | ---: |
-| `lj` | 1.60 | 4.00 | 6.56 |
-| `eam` | 0.62 | 1.24 | 1.98 |
-| `uf2` | 0.70 | 1.62 | 2.53 |
-| `uf3` | 10.36 | 30.84 | 58.11 |
-| `uf3+qeq` | 14.57 | 45.54 | 117.09 |
-| `uf3+qeq+lj` | 22.68 | 101.89 | 191.22 |
-| `reaxff` | 8.39 | 16.60 | 25.76 |
-| `nequip` | 6.91 | 17.59 | 36.97 |
+| Model | 64 atoms (ms) | 216 atoms (ms) | 512 atoms (ms) | 1000 atoms (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| `lj` | 1.38 | 3.64 | 5.93 | 8.70 |
+| `eam` | 0.58 | 1.16 | 1.75 | 3.46 |
+| `uf2` | 0.64 | 1.44 | 2.21 | 4.45 |
+| `uf3` | 8.39 | 24.88 | 46.36 | 86.73 |
+| `uf3+qeq` | 12.14 | 37.37 | 98.89 | 295.10 |
+| `uf3+qeq+lj` | 19.11 | 56.75 | 143.73 | 383.61 |
+| `reaxff` | 6.34 | 12.43 | 20.52 | 31.36 |
+| `nequip` (`layers=2, feat=16`) | 6.07 | 15.09 | 31.07 | 61.73 |
+| `NequIP-OAM-S-0.1` | 5.98 | 15.53 | 36.13 | 63.14 |
+| `NequIP-OAM-M-0.1` | 139.96 | 478.67 | 1099.93 | 2307.72 |
+| `NequIP-OAM-L-0.1` | 618.68 | 2063.74 | 6290.05 | 11727.13 |
+| `NequIP-OAM-XL-0.1` | 1954.71 | 6567.62 | 28073.44 | 200116.05 |
 
 ## Status
 

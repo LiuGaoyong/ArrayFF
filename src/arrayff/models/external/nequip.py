@@ -317,15 +317,29 @@ def _load_nequip_artifact(
             cfg, device=device, species=species, r_max=r_max, dtype=dtype
         )
 
-    # Try NequIP ASE calculator loaders (0.7+ compiled, 0.6 deployed)
+    # Try NequIP ASE calculator loaders (0.7+/0.19+ integrations.ase, 0.6 ase)
     dev_str = "cpu" if device is None else str(device)
     try:
-        from nequip.ase import NequIPCalculator  # type: ignore[import-not-found]
+        try:
+            from nequip.integrations.ase import (  # type: ignore[import-not-found]
+                NequIPCalculator,
+            )
+        except ImportError:
+            from nequip.ase import (  # type: ignore[import-not-found]
+                NequIPCalculator,
+            )
 
         if hasattr(NequIPCalculator, "from_compiled_model"):
-            calc = NequIPCalculator.from_compiled_model(
-                compile_path=str(resolved), device=dev_str
-            )
+            try:
+                calc = NequIPCalculator.from_compiled_model(
+                    compile_path=str(resolved),
+                    device=dev_str,
+                    chemical_species_to_atom_type_map=True,
+                )
+            except TypeError:
+                calc = NequIPCalculator.from_compiled_model(
+                    compile_path=str(resolved), device=dev_str
+                )
             cutoff = float(
                 getattr(calc, "r_max", None)
                 or (r_max if r_max is not None else 5.0)

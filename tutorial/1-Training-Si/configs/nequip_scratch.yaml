@@ -31,15 +31,18 @@ loss:
 train:
   optimizer: adam
   lr: 5.0e-3
-  epochs: 100
+  epochs: 1000
   batch_size: 4
   ema_decay: 0.99
   scheduler: plateau
   scheduler_factor: 0.6
-  scheduler_patience: 10
+  scheduler_patience: 5
+  min_lr: 1.0e-6
+  early_stopping_lr: 1.0e-6
   grad_clip: 10.0
   monitor: loss
-  patience: 25
+  min_delta: 1.0e-3
+  patience: 20
   seed: 42
 
 output:

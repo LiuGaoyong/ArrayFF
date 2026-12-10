@@ -21,22 +21,22 @@ loss:
   energy: 1.0
   forces: 10.0
   stress: 0.0
-  schedule:
-    - epoch: 30
-      energy: 5.0
-      forces: 10.0
 
 train:
   optimizer: adamw
   lr: 5.0e-3
   weight_decay: 1.0e-5
-  epochs: 60
+  epochs: 1000
   batch_size: 4
   ema_decay: 0.99
   scheduler: plateau
-  scheduler_factor: 0.5
-  scheduler_patience: 10
+  scheduler_factor: 0.6
+  scheduler_patience: 5
+  min_lr: 1.0e-6
+  early_stopping_lr: 1.0e-6
   grad_clip: 10.0
+  monitor: loss
+  min_delta: 1.0e-3
   patience: 20
   seed: 42
 

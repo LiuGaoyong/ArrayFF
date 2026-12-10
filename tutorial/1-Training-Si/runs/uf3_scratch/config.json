@@ -30,19 +30,13 @@
   "type": "huber",
   "huber_delta": 0.05,
   "per_atom_energy": true,
-  "schedule": [
-   {
-    "epoch": 30,
-    "energy": 5.0,
-    "forces": 10.0
-   }
-  ]
+  "schedule": []
  },
  "train": {
   "optimizer": "adamw",
   "lr": 0.005,
   "weight_decay": 1e-05,
-  "epochs": 10,
+  "epochs": 1000,
   "batch_size": 4,
   "patience": 20,
   "seed": 42,
@@ -52,13 +46,13 @@
   "ema_decay": 0.99,
   "ema_use_num_updates": true,
   "scheduler": "plateau",
-  "scheduler_factor": 0.5,
-  "scheduler_patience": 10,
+  "scheduler_factor": 0.6,
+  "scheduler_patience": 5,
   "scheduler_step_size": 50,
   "min_lr": 1e-06,
   "monitor": "loss",
-  "min_delta": 0.0,
-  "early_stopping_lr": null
+  "min_delta": 0.001,
+  "early_stopping_lr": 1e-06
  },
  "output": {
   "dir": "runs/uf3_scratch",
