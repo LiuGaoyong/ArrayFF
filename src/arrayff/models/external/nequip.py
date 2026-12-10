@@ -229,12 +229,70 @@ def atoms_to_atomic_data(
     return data, pos, displacement
 
 
+def _dtype_name(dtype: Any) -> str:
+    text = str(dtype)
+    if "float32" in text:
+        return "float32"
+    return "float64"
+
+
+def _build_nequip_from_config(
+    cfg: Mapping[str, Any],
+    *,
+    species: Sequence[int | str] | None,
+    r_max: float | None,
+    dtype: Any = None,
+) -> tuple[Any, float, dict[int, int]]:
+    """Build a NequIP ``nn.Module`` from a config mapping (0.7+ and 0.6)."""
+    params = dict(cfg)
+    if r_max is not None and "r_max" not in params:
+        params["r_max"] = float(r_max)
+    type_names = params.get("type_names") or params.get("chemical_symbols")
+    if type_names is None and species:
+        type_names = [
+            s if isinstance(s, str) else chemical_symbols[int(s)]
+            for s in species
+        ]
+    cutoff = float(params.get("r_max", r_max or 5.0))
+    type_map = _normalize_type_map(type_names=type_names, species=species)
+
+    import nequip.model as nq_model  # type: ignore[import-not-found]
+
+    if hasattr(nq_model, "NequIPGNNModel"):
+        from nequip.utils.global_state import (  # type: ignore[import-not-found]
+            global_state_initialized,
+            set_global_state,
+        )
+
+        if not global_state_initialized():
+            set_global_state(allow_tf32=False)
+
+        kwargs = dict(params)
+        kwargs.pop("chemical_symbols", None)
+        if type_names is not None:
+            kwargs["type_names"] = list(type_names)
+        kwargs.setdefault("r_max", cutoff)
+        kwargs.setdefault("seed", 0)
+        kwargs.setdefault("model_dtype", _dtype_name(dtype))
+        kwargs.setdefault("avg_num_neighbors", 12.0)
+        kwargs.setdefault("per_type_energy_scales", 1.0)
+        kwargs.setdefault("per_type_energy_shifts", 0.0)
+        net = nq_model.NequIPGNNModel(**kwargs)
+        return net, cutoff, type_map
+
+    if type_names is not None and "chemical_symbols" not in params:
+        params["chemical_symbols"] = list(type_names)
+    net = nq_model.model_from_config(params)
+    return net, cutoff, type_map
+
+
 def _load_nequip_artifact(
     source: str | pathlib.Path | Mapping[str, Any],
     *,
     device: Any,
     species: Sequence[int | str] | None,
     r_max: float | None,
+    dtype: Any = None,
 ) -> tuple[Any, Any, float, dict[int, int]]:
     """Load a NequIP model or calculator from a path or config dict.
 
@@ -245,29 +303,10 @@ def _load_nequip_artifact(
     del nequip
 
     if isinstance(source, Mapping):
-        cfg = dict(source)
-        if r_max is not None and "r_max" not in cfg:
-            cfg["r_max"] = float(r_max)
-        if (
-            species
-            and "chemical_symbols" not in cfg
-            and "type_names" not in cfg
-        ):
-            cfg["chemical_symbols"] = [
-                s if isinstance(s, str) else chemical_symbols[int(s)]
-                for s in species
-            ]
-        from nequip.model import model_from_config  # type: ignore[import-not-found]
-
-        net = model_from_config(cfg)
-        cutoff = float(cfg.get("r_max", r_max or 5.0))
-        type_names = cfg.get("chemical_symbols") or cfg.get("type_names")
-        return (
-            net,
-            None,
-            cutoff,
-            _normalize_type_map(type_names=type_names, species=species),
+        net, cutoff, type_map = _build_nequip_from_config(
+            source, species=species, r_max=r_max, dtype=dtype
         )
+        return net, None, cutoff, type_map
 
     resolved = resolve_potential(source, "nequip")
     suffix = resolved.suffix.lower()
@@ -275,7 +314,7 @@ def _load_nequip_artifact(
         yaml = require("yaml", extra="yaml")
         cfg = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
         return _load_nequip_artifact(
-            cfg, device=device, species=species, r_max=r_max
+            cfg, device=device, species=species, r_max=r_max, dtype=dtype
         )
 
     # Try NequIP ASE calculator loaders (0.7+ compiled, 0.6 deployed)
@@ -378,7 +417,11 @@ class NequIP(ExternalPotential):
             self.type_map = explicit_map
         else:
             net, calc, inferred_cut, inferred_map = _load_nequip_artifact(
-                model, device=device, species=species, r_max=r_max
+                model,
+                device=device,
+                species=species,
+                r_max=r_max,
+                dtype=dtype,
             )
             self._module = net
             self._ase_calc = calc
@@ -411,6 +454,9 @@ class NequIP(ExternalPotential):
         assert self._module is not None
         if stress and any(a.cell.rank != 3 for a in structures):
             raise ValueError("stress requires a fully periodic cell")
+        # NequIP's GraphModel (StressForceOutput / ForceOutput) computes
+        # forces and stress internally; avoid wrapping a second displacement.
+        has_builtin_derivs = hasattr(self._module, "type_names")
         data, pos, displacement = atoms_to_atomic_data(
             structures,
             r_max=self.r_max,
@@ -419,8 +465,8 @@ class NequIP(ExternalPotential):
             device=self._torch_device,
             builder=self.builder,
             cache=self._neighbors,
-            requires_grad_pos=forces or stress,
-            with_displacement=stress,
+            requires_grad_pos=(forces or stress) and not has_builtin_derivs,
+            with_displacement=stress and not has_builtin_derivs,
         )
         out = self._module(data)
         if TOTAL_ENERGY_KEY in out:

@@ -461,6 +461,77 @@ start = UF3(template(["Nb"], 0.001, 8.0, 24, r_cut_3b=4.0, n_intervals_3b=8))
 model = ridge_fit(start, structures, energies, forces, stresses, alpha=1e-8)
 ```
 
+### Silicon Training Benchmark (`tutorial/1-Training-Si`)
+
+`arrayff train` accepts `.toml`, `.yaml`/`.yml` and `.json` configs, supports
+EMA (`train.ema_decay`), LR schedulers (`plateau`, `cosine`, `step`),
+MSE/MAE/Huber losses with dynamic schedules, gradient clipping, automatic
+per-species reference energy shifts (`data.energy_shift = "auto"`), and
+checkpoint fine-tuning (`--init-from` / `model.init_from`).
+
+Test-set errors measured in
+[`tutorial/1-Training-Si/Training_Si.ipynb`](tutorial/1-Training-Si/Training_Si.ipynb)
+on the 64-atom Silicon AIMD trajectory (`sitraj.xyz`, 77 train / 16 valid / 17
+test, `energy_shift = "auto"`, CPU, short demo epochs):
+
+#### Accuracy (E MAE & F RMSE)
+
+| Experiment | Mode & Key Settings | Split | Epochs | E MAE (eV/atom) | F RMSE (eV/Å) |
+| --- | --- | --- | ---: | ---: | ---: |
+| `lj_scratch` | From scratch (CPU, `energy_shift="auto"`) | 77/16/17 | 15 | 4.45356 | 0.46336 |
+| `lj_finetune` | Fine-tune (`init_from`, CPU) | 77/16/17 | 10 | 3.93163 | 0.64000 |
+| `eam_scratch` | From scratch (`nr=100, nrho=100`, CPU) | 77/16/17 | 10 | 0.08671 | 0.20165 |
+| `eam_finetune` | Fine-tune (`Cu_zhou.eam.alloy`, CPU) | 77/16/17 | 10 | 2.53157 | 4.20457 |
+| `uf2_scratch` | From scratch (`n_intervals=12`, CPU) | 77/16/17 | 15 | 0.01728 | 0.16518 |
+| `uf3_scratch` | From scratch (`2B+3B`, CPU) | 77/16/17 | 10 | 0.00382 | 0.09857 |
+| `uf3_finetune` | Fine-tune (`Nb.uf3`, CPU) | 77/16/17 | 10 | 0.02864 | 0.64052 |
+| `uf3+qeq` | Composite (`uf3` + Gaussian Ewald `qeq`, CPU) | 77/16/17 | 10 | 0.00382 | 0.09857 |
+| `uf3+qeq+lj` | Composite (`uf3` + Gaussian Ewald `qeq` + `lj`, CPU) | 77/16/17 | 10 | 0.00870 | 0.17528 |
+| `reaxff_scratch` | From scratch (CPU) | 77/16/17 | 5 | 0.63424 | 0.72438 |
+| `reaxff_finetune` | Fine-tune (`ffield.reax.cho`, CPU) | 77/16/17 | 5 | 0.28296 | 0.92012 |
+| `nequip_scratch` | From scratch (`nequip==0.19.2`, `layers=2, feat=16, l_max=1`, `scale=1.0`, CPU) | 77/16/17 | 10 | 0.00163 | 0.10133 |
+| `nequip_finetune` | Fine-tune (`init_from`, `layers=2, feat=16, l_max=1`, CPU) | 77/16/17 | 5 | 0.00167 | 0.10013 |
+| `nequip official` | Reference ([`NequIP_Tutorial.ipynb`](https://github.com/mir-group/nequip-tutorial/blob/main/NequIP_Tutorial.ipynb), deeper network, force-RMS `per_type_energy_scales`, LR decay + early stop, GPU) | 88/11/11 | ≤1000 | 0.00110 | 0.04743 |
+
+The gap between `nequip_scratch` and `nequip official` reflects the short CPU
+demo budget (10 epochs, stopped while validation loss was still decreasing
+before LR decay), smaller network (`num_layers=2, num_features=16`), fewer
+training frames (77 vs. 88), and fixed `per_type_energy_scales=1.0` (official
+NequIP scales outputs by the training force RMS in addition to the energy
+shift).
+
+#### Evaluation Speed on Si Supercells (`ms/step`, CPU)
+
+Median CPU wall time (`torch` backend via `model.to_potential()`, 1 warm-up
+step + `1e-3 Å` atomic jitter) on 64-, 216- and 512-atom diamond-Si supercells
+(see [`tutorial/1-Training-Si/benchmark_speed.py`](tutorial/1-Training-Si/benchmark_speed.py)).
+
+**Energy (`energy()`, ms/step):**
+
+| Model | 64 atoms (ms) | 216 atoms (ms) | 512 atoms (ms) |
+| --- | ---: | ---: | ---: |
+| `lj` | 1.23 | 2.92 | 4.95 |
+| `eam` | 0.52 | 0.90 | 1.39 |
+| `uf2` | 0.59 | 1.22 | 2.03 |
+| `uf3` | 7.05 | 21.98 | 40.59 |
+| `uf3+qeq` | 10.64 | 33.51 | 86.18 |
+| `uf3+qeq+lj` | 16.32 | 52.67 | 201.79 |
+| `reaxff` | 5.48 | 13.90 | 22.94 |
+| `nequip` | 6.92 | 17.72 | 36.84 |
+
+**Forces (`energy_and_forces()`, ms/step):**
+
+| Model | 64 atoms (ms) | 216 atoms (ms) | 512 atoms (ms) |
+| --- | ---: | ---: | ---: |
+| `lj` | 1.60 | 4.00 | 6.56 |
+| `eam` | 0.62 | 1.24 | 1.98 |
+| `uf2` | 0.70 | 1.62 | 2.53 |
+| `uf3` | 10.36 | 30.84 | 58.11 |
+| `uf3+qeq` | 14.57 | 45.54 | 117.09 |
+| `uf3+qeq+lj` | 22.68 | 101.89 | 191.22 |
+| `reaxff` | 8.39 | 16.60 | 25.76 |
+| `nequip` | 6.91 | 17.59 | 36.97 |
+
 ## Status
 
 | Model | Validated against | Notes |

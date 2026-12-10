@@ -3,6 +3,7 @@ test.*
 **/.DS_Store
 **/plan.md
 kim.log
+tutorial/0-Diffusion-tfMC/tfMC_zh.ipynb
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

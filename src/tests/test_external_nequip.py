@@ -188,3 +188,77 @@ def test_external_ase_potential_and_composite():
     lj = LennardJones(sigma=2.3, epsilon=0.05, cutoff=5.0)
     combo = ext + lj
     assert combo.energy(cu) == pytest.approx(e_ext + lj.energy(cu), rel=1e-12)
+
+
+@pytest.mark.slow
+def test_real_nequip_gnn_inference_and_training(tmp_path):
+    pytest.importorskip("nequip")
+    import io
+
+    from ase.io import write
+
+    from arrayff.cli.config import build_config
+    from arrayff.train import model_from_checkpoint, train
+
+    atoms = _si_crystal(seed=10)
+    cfg_dict = {
+        "r_max": 4.5,
+        "num_layers": 2,
+        "l_max": 1,
+        "num_features": 8,
+        "type_names": ["Si"],
+        "seed": 0,
+    }
+    pot = NequIP(cfg_dict, species=[14])
+    res = pot.evaluate(atoms, properties=("energy", "forces", "stress"))
+    assert np.isfinite(res["energy"])
+    assert res["forces"].shape == (len(atoms), 3)
+    assert res["stress"].shape == (3, 3)
+
+    # Finite-difference check on forces
+    step = 1e-5
+    moved = atoms.copy()
+    moved.positions[0, 0] += step
+    e_plus = pot.energy(moved)
+    moved.positions[0, 0] -= 2 * step
+    e_minus = pot.energy(moved)
+    fd_f00 = -(e_plus - e_minus) / (2 * step)
+    assert res["forces"][0, 0] == pytest.approx(fd_f00, abs=1e-5)
+
+    # End-to-end training + fine-tuning via ArrayFF Trainer
+    ref = LennardJones(sigma=2.1, epsilon=0.4, cutoff=4.5, shift=True)
+    frames = []
+    for s in range(4):
+        a = _si_crystal(seed=20 + s)
+        out = ref.evaluate(a, properties=("energy", "forces"))
+        a.info["energy"] = float(out["energy"])
+        a.arrays["forces"] = np.asarray(out["forces"], dtype=float)
+        frames.append(a)
+    xyz = tmp_path / "si.extxyz"
+    write(str(xyz), frames, format="extxyz")
+
+    cfg = build_config(
+        flags={
+            "model.spec": "nequip",
+            "model.species": [14],
+            "model.nequip": {"r_max": 4.5, "model": cfg_dict},
+            "data.train": str(xyz),
+            "data.energy_shift": "auto",
+            "train.epochs": 2,
+            "train.batch_size": 2,
+            "train.lr": 1e-2,
+            "train.ema_decay": 0.9,
+            "output.dir": str(tmp_path / "run_nequip"),
+        }
+    )
+    summary = train(cfg, stream=io.StringIO())
+    assert summary["epoch"] == 2
+    best_ckpt = tmp_path / "run_nequip" / "best.pt"
+    assert best_ckpt.is_file()
+
+    # Reload via model_from_checkpoint and run ASE calculator
+    loaded, _ = model_from_checkpoint(best_ckpt)
+    probe = frames[0].copy()
+    probe.calc = loaded.to_calculator()
+    assert np.isfinite(probe.get_potential_energy())
+    assert probe.get_forces().shape == (len(probe), 3)

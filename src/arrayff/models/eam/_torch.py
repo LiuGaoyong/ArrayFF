@@ -172,6 +172,7 @@ class EAMTorch(EAM, TorchPotential):
                 drho=drho,
                 nr=nr,
             )
+        self._element_map = None if element_map is None else dict(element_map)
         nn.Module.__init__(self)
         EAM.__init__(
             self,
@@ -277,4 +278,5 @@ class EAMTorch(EAM, TorchPotential):
             builder=self.builder,
             skin=self.skin,
             layout=self.layout,
+            element_map=self._element_map,
         )

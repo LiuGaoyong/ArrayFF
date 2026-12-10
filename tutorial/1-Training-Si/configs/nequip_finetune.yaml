@@ -8,10 +8,13 @@ model:
     r_max: 5.0
     model:
       r_max: 5.0
-      num_layers: 3
+      num_layers: 2
       l_max: 1
       num_features: 16
-      chemical_symbols: [Si]
+      parity: true
+      type_names: [Si]
+      avg_num_neighbors: 16.0
+      seed: 42
 
 data:
   train: data/si_train.extxyz
@@ -27,7 +30,7 @@ loss:
 
 train:
   optimizer: adamw
-  lr: 5.0e-4
+  lr: 1.0e-3
   weight_decay: 1.0e-5
   epochs: 50
   batch_size: 4
