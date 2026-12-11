@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import importlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from arrayff.models.uf._torch import UF2Torch, UF3Torch
+    from arrayff.models.uf.fit import design_matrix, ridge_fit
 
 from arrayff.models.uf.uf3 import UF2, UF3
 

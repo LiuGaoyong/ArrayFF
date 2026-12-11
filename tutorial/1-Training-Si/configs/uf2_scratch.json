@@ -1,0 +1,43 @@
+{
+  "model": {
+    "spec": "uf2",
+    "species": [14],
+    "uf2": {
+      "r_min": 1.0,
+      "r_cut": 5.0,
+      "n_intervals": 12
+    }
+  },
+  "data": {
+    "train": "data/si_train.extxyz",
+    "valid": "data/si_valid.extxyz",
+    "energy_shift": "auto"
+  },
+  "loss": {
+    "type": "mse",
+    "per_atom_energy": true,
+    "energy": 1.0,
+    "forces": 10.0,
+    "stress": 0.0
+  },
+  "train": {
+    "optimizer": "adam",
+    "lr": 1e-2,
+    "epochs": 1000,
+    "batch_size": 8,
+    "ema_decay": 0.99,
+    "scheduler": "plateau",
+    "scheduler_factor": 0.6,
+    "scheduler_patience": 5,
+    "min_lr": 1e-6,
+    "early_stopping_lr": 1e-6,
+    "monitor": "loss",
+    "min_delta": 1e-3,
+    "patience": 20,
+    "seed": 42
+  },
+  "output": {
+    "dir": "runs/uf2_scratch",
+    "export": "Si_uf2.uf3"
+  }
+}

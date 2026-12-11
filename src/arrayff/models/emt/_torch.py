@@ -38,7 +38,7 @@ class EMTTorch(EMT, TorchPotential):
         parameters: Mapping[Any, Any] | None = None,
         asap_cutoff: bool = False,
         max_neighbors: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
         layout: str | None = None,
         dtype: torch.dtype = torch.float64,
@@ -99,7 +99,8 @@ class EMTTorch(EMT, TorchPotential):
                 f"EMTTorch was built for elements {self.elements}, got {found}"
             )
         index = [self.elements.index(z) for z in found]
-        raw = {name: value[index] for name, value in self.values().items()}
+        raw = {"E0": -torch.exp(self.raw["E0"][index])}
+        raw.update({n: torch.exp(self.raw[n][index]) for n in _POSITIVE})
         return self._derived(np.asarray(elements), raw)
 
     def as_parameters(self) -> dict[str, tuple[float, ...]]:

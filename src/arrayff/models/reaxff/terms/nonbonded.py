@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
+import numpy as np
+
 from arrayff.core.dispatch import do
 from arrayff.core.switching import reaxff_taper
 from arrayff.core.system import System
@@ -103,7 +105,8 @@ def shielded(
     si = view.gather_i(system.species)
     sj = view.gather_j(system.species)
     r, value, slope = tapered
-    screening = (gamma[si] * gamma[sj]) ** -1.5
+    screening_grid = (gamma[:, None] * gamma[None, :]) ** -1.5
+    screening = screening_grid[si, sj]
     denominator = (r * r * r + screening) ** (1.0 / 3.0)
     return Shielded(
         taper=value,
@@ -120,6 +123,20 @@ def shielded_slope(kernel: Shielded) -> Any:
     return kernel.dtaper * inverse - kernel.taper * kernel.r * kernel.r * (
         inverse**4
     )
+
+
+def _active_rows(mask: Any) -> np.ndarray | None:
+    """Active pair indices on eager NumPy; ``None`` under tracing."""
+    if type(mask) is np.ndarray:
+        return np.flatnonzero(mask)
+    return None
+
+
+def _scatter_unique(length: int, rows: np.ndarray, values: Any) -> np.ndarray:
+    """Place ``values`` at unique indices ``rows`` in a zero-filled vector."""
+    out = np.zeros(length, dtype=values.dtype)
+    out[rows] = values
+    return out
 
 
 def van_der_waals(
@@ -143,19 +160,32 @@ def van_der_waals(
     if tapered is None:
         tapered = taper(view, swa, swb)
     r, value, dvalue = tapered
+    full_len = int(r.shape[0])
+    rows = _active_rows(value > 0.0)
+    if rows is not None:
+        if len(rows) == 0:
+            return 0.0
+        r = r[rows]
+        value = value[rows]
+        dvalue = dvalue[rows]
+        si = si[rows]
+        sj = sj[rows]
     alpha = pair["alpha"][si, sj]
     r_vdw = pair["r_vdW"][si, sj]
     if vdw_type in (1, 3):
         p_vdw1 = gp[GP.p_vdw1]
-        gamma_w = pair["gamma_w"][si, sj]
-        safe_gamma = do("where", gamma_w > 0.0, gamma_w, 1.0)
-        fn13 = (r**p_vdw1 + (1.0 / safe_gamma) ** p_vdw1) ** (1.0 / p_vdw1)
-        dfn13 = fn13 ** (1.0 - p_vdw1) * r ** (p_vdw1 - 1.0)
+        gamma_w_grid = pair["gamma_w"]
+        safe_gamma_grid = do("where", gamma_w_grid > 0.0, gamma_w_grid, 1.0)
+        inv_gamma_p = ((1.0 / safe_gamma_grid) ** p_vdw1)[si, sj]
+        fn13 = (r**p_vdw1 + inv_gamma_p) ** (1.0 / p_vdw1)
+        dfn13 = (
+            (r / fn13) ** (p_vdw1 - 1.0) if adjoint is not None else 1.0
+        )
     else:
         fn13 = r
         dfn13 = 1.0
-    exp1 = do("exp", alpha * (1.0 - fn13 / r_vdw))
     exp2 = do("exp", 0.5 * alpha * (1.0 - fn13 / r_vdw))
+    exp1 = exp2 * exp2
     depth = pair["D"][si, sj]
     energy = depth * (exp1 - 2.0 * exp2)
     slope = -depth * alpha / r_vdw * (exp1 - exp2) * dfn13
@@ -169,7 +199,10 @@ def van_der_waals(
         energy = energy + core
         slope = slope - acore / safe_rcore * core
     if adjoint is not None:
-        adjoint.add("edge_r", 0.5 * (dvalue * energy + value * slope))
+        grad_r = 0.5 * (dvalue * energy + value * slope)
+        if rows is not None:
+            grad_r = _scatter_unique(full_len, rows, grad_r)
+        adjoint.add("edge_r", grad_r)
     return 0.5 * do("sum", value * energy)
 
 
@@ -189,7 +222,7 @@ def coulomb(
     qq = view.gather_i(charges) * view.gather_j(charges)
     if adjoint is not None:
         adjoint.add("edge_r", 0.5 * C_ELE * qq * shielded_slope(kernel))
-    return 0.5 * C_ELE * do("sum", qq * kernel.taper / kernel.denominator)
+    return 0.5 * C_ELE * do("sum", qq * kernel.phi)
 
 
 def polarization(system: System, params: dict[str, Any], charges: Any) -> Any:

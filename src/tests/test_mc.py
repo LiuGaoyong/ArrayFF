@@ -18,7 +18,6 @@ from arrayff.mc import (
 )
 from arrayff.models.base import PotentialBase
 
-DATA = Path(__file__).parent / "data"
 
 class Harmonic(PotentialBase):
     """Single-particle harmonic trap ``E = 0.5 k Σ |r - c|²``."""
@@ -135,6 +134,102 @@ def test_force_bias_component_mean():
     assert xi.min() >= -1.0 and xi.max() <= 1.0
 
 
+def test_mees_eq11_moments_and_detailed_balance():
+    """Mees (2012) eq. 11 matches eq. 20 <|xi|>, eq. 16 ratio and eq. 23."""
+    from arrayff.mc import TimeStampedMove
+    from arrayff.mc.force_bias import log_mees_proposal, sample_mees_xi
+
+    rng = np.random.default_rng(7)
+    for gval in (0.0, 0.8, 1.8):
+        xi = sample_mees_xi(np.full(150_000, gval), rng)
+        assert xi.min() >= -1.0 and xi.max() <= 1.0
+        if gval == 0.0:
+            expected = 1.0 / 3.0
+        else:
+            expected = 0.5 * (
+                1.0
+                - (gval * np.cosh(gval) - np.sinh(gval))
+                / (gval * gval * np.sinh(gval))
+            )
+        assert np.isclose(np.abs(xi).mean(), expected, atol=0.006)
+        g_arr = np.full(10, gval)
+        x_arr = np.linspace(-0.8, 0.8, 10)
+        ratio = log_mees_proposal(x_arr, g_arr) - log_mees_proposal(
+            -x_arr, g_arr
+        )
+        np.testing.assert_allclose(ratio, 2.0 * g_arr * x_arr, atol=1e-12)
+
+    # Eq. 23 mass scaling default (0.5) and optional 0.25.
+    atoms = Atoms("HCu", positions=[[0, 0, 0], [1, 0, 0]])
+    m = atoms.get_masses()
+    d_half = TimeStampedMove(0.1)._deltas(atoms).ravel()
+    np.testing.assert_allclose(d_half, 0.1 * (m.min() / m) ** 0.5)
+    d_qtr = TimeStampedMove(0.1, mass_exponent=0.25)._deltas(atoms).ravel()
+    np.testing.assert_allclose(d_qtr, 0.1 * (m.min() / m) ** 0.25)
+
+
+def test_tfmc_1d_sinusoidal_tst_rate():
+    """1D sinusoidal barrier crossing rate matches TST (Mees 2012, Fig. 3)."""
+    from ase import units
+
+    from arrayff.mc import TimeStampedMove
+    from arrayff.mc.force_bias import _mean_timestep
+
+    # Table I spot check: Delta = 0.12 A, m = 50 u, T = 300 K -> 22.4 fs.
+    dt_table1 = _mean_timestep(0.12, 50.0, 1.0 / (kB * 300.0)) / units.fs
+    assert dt_table1 == pytest.approx(22.44, abs=0.05)
+
+    # Eq. 27-28: U(x) = Q/2 (1 - cos(2 pi x / R)), R=1 A, Q=0.25 eV, m=60 u.
+    period, barrier, mass, delta, temp = 1.0, 0.25, 60.0, 0.10, 700.0
+    beta = 1.0 / (kB * temp)
+
+    class Sinusoid1D(PotentialBase):
+        def __init__(self) -> None:
+            super().__init__(backend="numpy")
+
+        def evaluate(self, atoms, *, properties=("energy",), method=None):
+            x = float(atoms.positions[0, 0])
+            e = 0.5 * barrier * (1.0 - np.cos(2.0 * np.pi * x / period))
+            out: dict = {"energy": float(e)}
+            if "forces" in properties:
+                fx = -barrier * (np.pi / period) * np.sin(
+                    2.0 * np.pi * x / period
+                )
+                out["forces"] = np.array([[fx, 0.0, 0.0]])
+            return out
+
+    atoms = Atoms("Cu", positions=[[0.0, 0.0, 0.0]])
+    atoms.set_masses([mass])
+    mc = NVT(
+        atoms,
+        Sinusoid1D(),
+        temp,
+        moves=[TimeStampedMove(delta)],
+        rng=21,
+    )
+    steps = 40_000
+    crossings = 0
+    prev_well = 0
+    for _ in mc.irun(steps):
+        well = int(np.floor((mc.atoms.positions[0, 0] + 0.5 * period) / period))
+        if well != prev_well:
+            crossings += abs(well - prev_well)
+            prev_well = well
+    total_s = mc.time / (1e15 * units.fs)
+    k_sim = crossings / total_s
+
+    grid = np.linspace(-0.5 * period, 0.5 * period, 4001)
+    u_grid = 0.5 * barrier * (1.0 - np.cos(2.0 * np.pi * grid / period))
+    z_part = float(np.trapezoid(np.exp(-beta * u_grid), grid))
+    k_tst = (
+        np.sqrt(2.0 * kB * temp / (np.pi * mass))
+        * np.exp(-beta * barrier)
+        / z_part
+        * (1e15 * units.fs)
+    )
+    assert k_sim == pytest.approx(k_tst, rel=0.10)
+
+
 def test_force_bias_and_tfmc_equipartition():
     from arrayff.mc import ForceBiasMove, TimeStampedMove
 
@@ -157,11 +252,11 @@ def test_force_bias_and_tfmc_equipartition():
         moves=[TimeStampedMove(0.05)],
         rng=5,
     )
-    result = tf.run(3000, n_equil=500)
+    result = tf.run(6000, n_equil=500)
     assert np.isclose(result.mean_energy, expected, rtol=0.15)
     masses = atoms.get_masses()
     step = 0.05 / 3.0 * np.sqrt(np.pi * masses.min() / (2.0 * kB * temperature))
-    assert result.time[-1] == pytest.approx(step * (3000 + 500))
+    assert result.time[-1] == pytest.approx(step * (6000 + 500))
 
 
 def test_force_bias_metropolis_large_step():
@@ -179,6 +274,58 @@ def test_force_bias_metropolis_large_step():
     expected = 1.5 * kB * temperature
     mean = mc.run(4000, n_equil=1000).mean_energy
     assert np.isclose(mean, expected, rtol=0.15)
+
+
+def test_force_bias_respects_fix_atoms():
+    """FixAtoms pins coordinates, keeps detailed balance and excludes m_min."""
+    from ase.constraints import FixAtoms
+
+    from arrayff.mc import ForceBiasMove, TimeStampedMove
+
+    temperature = 300.0
+    center = np.array([5.0, 5.0, 5.0])
+    # Light atom (H) pinned at center, heavier atom (Cu) free in a trap.
+    atoms = Atoms(
+        "HCu",
+        positions=[center, center + np.array([0.05, 0.0, 0.0])],
+        cell=[10.0, 10.0, 10.0],
+        pbc=[True, True, False],
+    )
+    atoms.set_constraint(FixAtoms(indices=[0]))
+    pinned = atoms.positions[0].copy()
+    trap = Harmonic(k=1.0, centers=center)
+
+    # 1. Uniform tfMC keeps pinned atom fixed and uses free atom's mass.
+    tf = NVT(
+        atoms,
+        trap,
+        temperature,
+        moves=[TimeStampedMove(0.05)],
+        rng=11,
+    )
+    res_tf = tf.run(3000, n_equil=500)
+    np.testing.assert_array_equal(res_tf.current_atoms.positions[0], pinned)
+    assert not np.allclose(
+        res_tf.current_atoms.positions[1], center + np.array([0.05, 0.0, 0.0])
+    )
+    cu_mass = float(atoms.get_masses()[1])
+    expected_dt = (
+        0.05 / 3.0 * np.sqrt(np.pi * cu_mass / (2.0 * kB * temperature))
+    )
+    assert res_tf.time[-1] == pytest.approx(expected_dt * (3000 + 500))
+    assert np.isclose(res_tf.mean_energy, 1.5 * kB * temperature, rtol=0.15)
+
+    # 2. Metropolis fbMC with a large step also satisfies equipartition.
+    fb = NVT(
+        atoms,
+        trap,
+        temperature,
+        moves=[ForceBiasMove(0.4, acceptance="metropolis")],
+        rng=12,
+    )
+    res_fb = fb.run(4000, n_equil=1000)
+    np.testing.assert_array_equal(res_fb.current_atoms.positions[0], pinned)
+    assert np.isclose(res_fb.mean_energy, 1.5 * kB * temperature, rtol=0.15)
 
 
 def test_observer_and_trajectory(tmp_path):
@@ -257,21 +404,18 @@ def test_observer_forces_are_real_or_absent():
 
 def test_tfmc_matches_lammps_eam(tmp_path):
     """Equilibrium energy of Cu under tfMC agrees with LAMMPS fix tfmc."""
-    import shutil
     import subprocess
 
+    from _lammps_snapshot import require_lammps
     from ase.build import bulk
 
+    from arrayff.data import resolve_potential
     from arrayff.mc import TimeStampedMove
     from arrayff.models.eam.eam import EAM
 
-    lammps = shutil.which("lmp_serial")
-    if lammps is None:
-        pytest.skip("lmp_serial is not installed")
-    potential = (DATA / "eam" / "Cu_zhou.eam.alloy").as_posix()
+    lammps = require_lammps(pair_styles=("eam/alloy",), fix_styles=("tfmc",))
+    potential = resolve_potential("Cu_zhou.eam.alloy", "eam").as_posix()
     crystal = bulk("Cu", "fcc", a=3.615, cubic=True)
-    # This setfl file stores Cu as Z=1; the table itself is the Zhou Cu EAM.
-    crystal.numbers[:] = 1
     temperature = 600.0
     delta = 0.04
     steps = 400
@@ -339,12 +483,13 @@ def test_local_energy_matches_full_delta():
 
     from arrayff.mc import DisplacementMove, SwapMove
     from arrayff.models import EMT
+    from arrayff.data import resolve_potential
     from arrayff.models.eam.eam import EAM
     from arrayff.models.pairwise.lj import LennardJones
     from arrayff.models.uf.uf3 import UF3
 
-    uf3 = Path(__file__).parent / "data" / "uf3" / "Nb.uf3"
-    eam = (DATA / "eam" / "CuNi.eam.alloy").as_posix()
+    uf3 = resolve_potential("Nb.uf3", "uf3")
+    eam = resolve_potential("CuNi.eam.alloy", "eam").as_posix()
     copper = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
     copper.rattle(0.05, seed=1)
     niobium = bulk("Nb", "bcc", a=3.3, cubic=True).repeat((2, 2, 2))
@@ -357,10 +502,10 @@ def test_local_energy_matches_full_delta():
         (EAM(eam), alloy),
         (UF3(uf3), niobium),
     ]
-    library = (DATA / "meam" / "library.meam").as_posix()
+    library = resolve_potential("library.meam", "meam").as_posix()
     if Path(library).exists():
         from arrayff.models.meam import MEAM
-        meam = (DATA / "meam" / "Cu.meam").as_posix()
+        meam = resolve_potential("Cu.meam", "meam").as_posix()
         large = bulk("Cu", "fcc", a=3.62, cubic=True).repeat((3, 3, 3))
         large.rattle(0.05, seed=4)
         cases.append((MEAM(library, meam, ("Cu",)), large))
@@ -393,21 +538,22 @@ def test_local_cluster_paths_match_full_delta():
     """Cluster updates on a large cell (padded rows, MEAM margin-free)."""
     from ase.build import bulk
 
+    from arrayff.data import resolve_potential
     from arrayff.mc import DisplacementMove, LocalEnergy
     from arrayff.models import EMT
     from arrayff.models.eam.eam import EAM
 
-    eam = (DATA / "eam" / "CuNi.eam.alloy").as_posix()
+    eam = resolve_potential("CuNi.eam.alloy", "eam").as_posix()
     # Large enough that the cluster stays below ``max_fraction``.
     atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((8, 8, 8))
     atoms.rattle(0.05, seed=3)
-    cases = [EMT(), EAM(eam)]
-    library = (DATA / "meam" / "library.meam").as_posix()
+    cases = [EMT(backend="numpy"), EAM(eam, backend="numpy")]
+    library = resolve_potential("library.meam", "meam").as_posix()
     if Path(library).exists():
         from arrayff.models.meam import MEAM
 
-        meam = (DATA / "meam" / "Cu.meam").as_posix()
-        cases.append(MEAM(library, meam, ("Cu",)))
+        meam = resolve_potential("Cu.meam", "meam").as_posix()
+        cases.append(MEAM(library, meam, ("Cu",), backend="numpy"))
     for potential in cases:
         used = []
         cluster = LocalEnergy._cluster_energies

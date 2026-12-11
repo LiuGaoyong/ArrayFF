@@ -91,7 +91,7 @@ def test_integer_arrays_keep_their_dtype():
 
 def test_numpy_backend_rejects_devices():
     with pytest.raises(ValueError, match="CPU"):
-        EMT(device="cuda")
+        EMT(backend="numpy", device="cuda")
 
 
 @pytest.mark.parametrize("device", DEVICES)

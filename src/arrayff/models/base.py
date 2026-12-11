@@ -19,12 +19,14 @@ and derivatives, compilation and stress in
 from __future__ import annotations
 
 import abc
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar, TypeVar
 
 import numpy as np
 from ase import Atoms
+from ase.data import atomic_numbers, chemical_symbols
 
+from arrayff.core.backend import resolve_backend
 from arrayff.core.dispatch import to_backend, to_numpy
 from arrayff.core.exceptions import ScopeError
 from arrayff.core.stress import stress_finite_difference
@@ -42,6 +44,55 @@ ParamsT = TypeVar("ParamsT")
 _METHODS = ("auto", "analytic", "autodiff", "finite-difference")
 
 
+def _resolve_atomic_number(value: int | str) -> int:
+    """Convert an atomic number or chemical symbol to a positive integer Z."""
+    if isinstance(value, bool):
+        raise TypeError(f"element must be an int or symbol, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        z = int(value)
+        if z <= 0:
+            raise ValueError(f"atomic number must be positive, got {z}")
+        return z
+    if isinstance(value, str):
+        if value not in atomic_numbers:
+            raise ValueError(f"unknown chemical symbol {value!r}")
+        return int(atomic_numbers[value])
+    raise TypeError(f"element must be an int or symbol, got {value!r}")
+
+
+def _parse_element_map(
+    element_map: Mapping[int | str, int | str] | None,
+) -> tuple[dict[int, int], dict[int, str]]:
+    """Invert ``{potential_key: atom_element}`` into lookup dicts by atom Z."""
+    if not element_map:
+        return {}, {}
+    z_lookup: dict[int, int] = {}
+    symbol_lookup: dict[int, str] = {}
+    seen: set[int] = set()
+    for source, target in element_map.items():
+        atom_z = _resolve_atomic_number(target)
+        if atom_z in seen:
+            raise ValueError(
+                f"duplicate element_map target for atomic number Z={atom_z}"
+            )
+        seen.add(atom_z)
+        if isinstance(source, bool):
+            raise TypeError(
+                f"element_map key must be an int or str, got {source!r}"
+            )
+        if isinstance(source, (int, np.integer)):
+            z_lookup[atom_z] = int(source)
+        elif isinstance(source, str):
+            symbol_lookup[atom_z] = source
+            if source in atomic_numbers:
+                z_lookup[atom_z] = int(atomic_numbers[source])
+        else:
+            raise TypeError(
+                f"element_map key must be an int or str, got {source!r}"
+            )
+    return z_lookup, symbol_lookup
+
+
 class PotentialBase(abc.ABC):
     """Minimal protocol for anything that can be added to a potential."""
 
@@ -49,24 +100,31 @@ class PotentialBase(abc.ABC):
     dtype: Any
     supports_charges: bool = False
     capabilities: Capabilities = Capabilities()
+    _auto_jit: ClassVar[bool] = True
 
     def __init__(
         self,
         *,
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
     ) -> None:
-        if backend == "numpy" and device not in (None, "cpu"):
+        resolved_backend, resolved_jit = resolve_backend(
+            backend,
+            device=device,
+            jit=jit,
+            auto_jit=self._auto_jit,
+        )
+        if resolved_backend == "numpy" and device not in (None, "cpu"):
             raise ValueError(
                 f"the numpy backend runs on the CPU only, got device={device!r}"
             )
-        self.backend = backend
+        self.backend = resolved_backend
         self.dtype = dtype
         self.device = device
-        self.jit = bool(jit)
+        self.jit = resolved_jit
         if method not in _METHODS:
             raise ValueError(
                 f"method must be one of {_METHODS}, got {method!r}"
@@ -219,15 +277,16 @@ class Potential[ParamsT](PotentialBase):
         self,
         cutoff: float,
         *,
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
         layout: str | None = None,
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         super().__init__(
             backend=backend,
@@ -244,10 +303,34 @@ class Potential[ParamsT](PotentialBase):
             raise ValueError("layout must be 'edges' or 'padded'")
         self.layout = layout
         self.skin = float(skin)
+        self._z_lookup, self._symbol_lookup = _parse_element_map(element_map)
         self._neighbors = NeighborCache(self.skin)
         self._evaluator = Evaluator(
-            self, backend=backend, jit=jit, to_backend=self._to_backend
+            self,
+            backend=self.backend,
+            jit=self.jit,
+            to_backend=self._to_backend,
         )
+
+    def _map_elements(self, elements: np.ndarray) -> np.ndarray:
+        """Map ``Atoms`` atomic numbers to potential table atomic numbers."""
+        if not self._z_lookup:
+            return elements
+        return np.array(
+            [self._z_lookup.get(int(z), int(z)) for z in elements],
+            dtype=elements.dtype,
+        )
+
+    def _map_symbols(self, elements: np.ndarray) -> list[str]:
+        """Map ``Atoms`` atomic numbers to potential element symbol keys."""
+        out: list[str] = []
+        for raw in elements:
+            z = int(raw)
+            if z in self._symbol_lookup:
+                out.append(self._symbol_lookup[z])
+            else:
+                out.append(chemical_symbols[self._z_lookup.get(z, z)])
+        return out
 
     # -- kernels (implemented by subclasses) ----------------------------------
     @abc.abstractmethod
@@ -317,9 +400,14 @@ class Potential[ParamsT](PotentialBase):
 
     def _table(self, atoms: Atoms) -> Neighbors:
         """Return the neighbour tables, cached according to ``skin``."""
+        needs_extend = (
+            type(self)._extend_neighbors is not Potential._extend_neighbors
+        )
 
         def build(cutoff: float) -> Neighbors:
             nbrs = Neighbors(pairs=self._build_table(atoms, cutoff))
+            if not needs_extend:
+                return nbrs
             return self._extend_neighbors(System.from_atoms(atoms), nbrs)
 
         return self._neighbors.get(
@@ -364,15 +452,15 @@ class Potential[ParamsT](PotentialBase):
         system = System.collate(
             atoms_list, self.backend, dtype=self.dtype, device=self.device
         )
+        n_atoms = [len(atoms) for atoms in atoms_list]
+        offsets = [0]
+        for count in n_atoms[:-1]:
+            offsets.append(offsets[-1] + count)
         tables = [self._pair_table(atoms) for atoms in atoms_list]
-        pairs = concatenate_tables(
-            tables,
-            system.atom_offsets().tolist(),
-            n_atoms=[len(atoms) for atoms in atoms_list],
-        )
-        nbrs = self._extend_neighbors(
-            System.collate(atoms_list), Neighbors(pairs=pairs)
-        )
+        pairs = concatenate_tables(tables, offsets, n_atoms=n_atoms)
+        nbrs = Neighbors(pairs=pairs)
+        if type(self)._extend_neighbors is not Potential._extend_neighbors:
+            nbrs = self._extend_neighbors(System.collate(atoms_list), nbrs)
         return system, nbrs, self.element_parameters(system.elements)
 
     @staticmethod
@@ -457,19 +545,21 @@ class Potential[ParamsT](PotentialBase):
         self, atoms: Atoms, step: float = 1e-5
     ) -> np.ndarray:
         def energy(moved: Atoms) -> float:
-            self.clear_cache()
+            self._neighbors.clear()
             return self.energy(moved, method="auto")
 
         try:
             return stress_finite_difference(energy, atoms, step)
         finally:
-            self.clear_cache()
+            self._neighbors.clear()
 
 
 def _to_numpy_result(result: dict[str, Any], *, single: bool) -> dict[str, Any]:
     converted: dict[str, Any] = {}
     for name, value in result.items():
         array = np.asarray(to_numpy(value))
+        if not array.flags.writeable:
+            array = array.copy()
         if single and name == "energy":
             converted[name] = float(array.reshape(-1)[0])
         elif single and name == "stress":

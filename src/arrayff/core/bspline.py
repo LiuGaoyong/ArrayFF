@@ -55,6 +55,49 @@ def is_uniform(knots: np.ndarray, rtol: float = 1e-6) -> bool:
     return bool(np.allclose(steps, spacing, rtol=rtol, atol=0.0))
 
 
+#: Monomial coefficients ``M[case, power, basis]`` of the four non-zero cubic
+#: B-splines on a uniform clamped knot vector with ``n_intervals >= 4``.
+#: ``case`` is 0 (interval 0), 1 (interval 1), 2 (interior), 3 (n-2), 4 (n-1).
+_CLAMPED_CUBIC_POLY = np.ascontiguousarray(
+    np.array(
+        [
+            [
+                [12.0, -36.0, 36.0, -12.0],
+                [0.0, 36.0, -54.0, 21.0],
+                [0.0, 0.0, 18.0, -11.0],
+                [0.0, 0.0, 0.0, 2.0],
+            ],
+            [
+                [3.0, -9.0, 9.0, -3.0],
+                [7.0, 3.0, -15.0, 7.0],
+                [2.0, 6.0, 6.0, -6.0],
+                [0.0, 0.0, 0.0, 2.0],
+            ],
+            [
+                [2.0, -6.0, 6.0, -2.0],
+                [8.0, 0.0, -12.0, 6.0],
+                [2.0, 6.0, 6.0, -6.0],
+                [0.0, 0.0, 0.0, 2.0],
+            ],
+            [
+                [2.0, -6.0, 6.0, -2.0],
+                [8.0, 0.0, -12.0, 6.0],
+                [2.0, 6.0, 6.0, -7.0],
+                [0.0, 0.0, 0.0, 3.0],
+            ],
+            [
+                [2.0, -6.0, 6.0, -2.0],
+                [7.0, -3.0, -15.0, 11.0],
+                [3.0, 9.0, 9.0, -21.0],
+                [0.0, 0.0, 0.0, 12.0],
+            ],
+        ],
+        dtype=float,
+    ).transpose(0, 2, 1)
+    / 12.0
+)
+
+
 @dc.dataclass(frozen=True)
 class SplineTable:
     """Stacked knot vectors of several splines.
@@ -67,6 +110,9 @@ class SplineTable:
         ``(R,)`` first knot, interior spacing and last knot.
     n_intervals:
         ``(R,)`` int number of intervals.
+    poly:
+        ``(5, 4, 4)`` analytic cubic polynomial coefficients when every row
+        has ``n_intervals >= 4``, otherwise empty ``(0, 4, 4)``.
     """
 
     knots: Any
@@ -74,6 +120,7 @@ class SplineTable:
     spacing: Any
     stop: Any
     n_intervals: Any
+    poly: Any = dc.field(default_factory=lambda: np.empty((0, 4, 4)))
 
     @property
     def n_basis(self) -> np.ndarray:
@@ -100,13 +147,96 @@ def spline_table(knot_vectors: Sequence[np.ndarray]) -> SplineTable:
         stop.append(knots[-4])
         spacing.append((knots[-4] - knots[3]) / n)
         count.append(n)
+    poly = (
+        _CLAMPED_CUBIC_POLY.copy()
+        if min(count) >= 4
+        else np.empty((0, 4, 4), dtype=float)
+    )
     return SplineTable(
         knots=np.stack(rows),
         start=np.asarray(start),
         spacing=np.asarray(spacing),
         stop=np.asarray(stop),
         n_intervals=np.asarray(count, dtype=np.int64),
+        poly=poly,
     )
+
+
+def _is_numpy_bspline(x: Any, table: SplineTable) -> bool:
+    return (
+        type(x) is np.ndarray
+        and type(table.poly) is np.ndarray
+        and table.poly.shape[0] == 5
+    )
+
+
+def _bspline_basis_numpy(
+    x: np.ndarray,
+    table: SplineTable,
+    rows: np.ndarray,
+    with_derivative: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Zero-gather interior cubic B-spline fast path for eager NumPy."""
+    single = table.start.shape[0] == 1
+    if single:
+        start: Any = float(table.start[0])
+        spacing: Any = float(table.spacing[0])
+        last: Any = int(table.n_intervals[0]) - 1
+        stop: Any = float(table.stop[0])
+    else:
+        start = table.start[rows]
+        spacing = table.spacing[rows]
+        last = table.n_intervals[rows] - 1
+        stop = table.stop[rows]
+
+    inside = x < stop
+    u = np.where(inside, (x - start) / spacing, 0.0)
+    interval = np.clip(np.floor(u).astype(np.int64), 0, last)
+    t = u - interval
+    s = 1.0 - t
+    t2 = t * t
+    s2 = s * s
+
+    values = np.empty(x.shape + (4,), dtype=x.dtype)
+    values[..., 0] = (1.0 / 6.0) * s2 * s
+    values[..., 1] = (2.0 / 3.0) - t2 + 0.5 * t2 * t
+    values[..., 2] = (2.0 / 3.0) - s2 + 0.5 * s2 * s
+    values[..., 3] = (1.0 / 6.0) * t2 * t
+
+    derivatives: np.ndarray | None = None
+    if with_derivative:
+        inv_sp = 1.0 / spacing if single else (1.0 / spacing)
+        derivatives = np.empty(x.shape + (4,), dtype=x.dtype)
+        derivatives[..., 0] = (-0.5 * s2) * inv_sp
+        derivatives[..., 1] = (t * (1.5 * t - 2.0)) * inv_sp
+        derivatives[..., 2] = (s * (2.0 - 1.5 * s)) * inv_sp
+        derivatives[..., 3] = (0.5 * t2) * inv_sp
+
+    # Overwrite only the boundary intervals (interval < 2 or > last - 2).
+    bnd_mask = (interval < 2) | (interval > last - 2)
+    if np.any(bnd_mask):
+        bi = interval[bnd_mask]
+        bl = last if single else last[bnd_mask]
+        left_c = np.minimum(bi, 2)
+        rem = bl - bi
+        right_c = np.where(rem < 2, 2 - rem, 0)
+        m = table.poly[left_c + right_c]
+        tb = t[bnd_mask, None]
+        c0, c1, c2, c3 = m[:, 0, :], m[:, 1, :], m[:, 2, :], m[:, 3, :]
+        values[bnd_mask] = c0 + tb * (c1 + tb * (c2 + tb * c3))
+        if derivatives is not None:
+            sp_b = spacing if single else spacing[bnd_mask, None]
+            derivatives[bnd_mask] = (
+                c1 + tb * (2.0 * c2 + (3.0 * tb) * c3)
+            ) / sp_b
+
+    if not np.all(inside):
+        out_mask = ~inside
+        values[out_mask] = 0.0
+        if derivatives is not None:
+            derivatives[out_mask] = 0.0
+
+    return interval, values, derivatives
 
 
 def bspline_basis(
@@ -125,6 +255,8 @@ def bspline_basis(
     basis functions; points before the first knot extrapolate the first
     polynomial piece.
     """
+    if _is_numpy_bspline(x, table):
+        return _bspline_basis_numpy(x, table, rows, with_derivative)
     start = table.start[rows]
     spacing = table.spacing[rows]
     last = table.n_intervals[rows] - 1
@@ -137,6 +269,30 @@ def bspline_basis(
     interval = do("astype", do("floor", u), "int64")
     interval = do("where", interval < 0, 0 * interval, interval)
     interval = do("where", interval > last, last, interval)
+
+    if table.poly.shape[0] == 5:
+        t = u - interval
+        zero_i = 0 * interval
+        left_c = do("where", interval < 2, interval, zero_i + 2)
+        rem = last - interval
+        right_c = do("where", rem < 2, 2 - rem, zero_i)
+        m = table.poly[left_c + right_c]
+        c0 = m[..., 0, :]
+        c1 = m[..., 1, :]
+        c2 = m[..., 2, :]
+        c3 = m[..., 3, :]
+        t_col = t[..., None]
+        raw_val = c0 + t_col * (c1 + t_col * (c2 + t_col * c3))
+        mask_col = inside[..., None]
+        values = do("where", mask_col, raw_val, 0.0)
+        derivatives = None
+        if with_derivative:
+            raw_der = (
+                c1 + t_col * (2.0 * c2 + (3.0 * t_col) * c3)
+            ) / spacing[..., None]
+            derivatives = do("where", mask_col, raw_der, 0.0)
+        return interval, values, derivatives
+
     k = interval + 3
 
     def knot(offset: int) -> Any:

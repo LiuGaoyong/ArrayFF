@@ -75,7 +75,10 @@ class UF3Parameters:
                 for k, (kn, c) in self.twobody.items()
             },
             threebody={
-                k: (tuple(np.array(x) for x in kn), np.array(c))
+                k: (
+                    (np.array(kn[0]), np.array(kn[1]), np.array(kn[2])),
+                    np.array(c),
+                )
                 for k, (kn, c) in self.threebody.items()
             },
             onebody=dict(self.onebody),

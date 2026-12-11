@@ -16,7 +16,6 @@ from arrayff.core.system import System
 from arrayff.models.reaxff.bond_order import Adjoint, BondState
 from arrayff.models.reaxff.params import GP
 from arrayff.models.reaxff.terms.angles import (
-    bond_angle,
     cos_gradient,
     ratio_slope,
 )
@@ -78,17 +77,29 @@ def torsions(
         ),
         bo_ij * bo_jk * bo_kl > thb_cut,
     )
+    quad_i, quad_j, quad_k, quad_l = quads.i, quads.j, quads.k, quads.l
+    rows = _active_rows(active)
+    if rows is not None:
+        if len(rows) == 0:
+            zero_e = do("sum", bo_ij * 0.0)
+            return {"torsion": zero_e, "conjugation": zero_e}
+        active = active[rows]
+        a, c, b = a[rows], c[rows], b[rows]
+        bo_ij, bo_jk, bo_kl = bo_ij[rows], bo_jk[rows], bo_kl[rows]
+        quad_i, quad_j = quad_i[rows], quad_j[rows]
+        quad_k, quad_l = quad_k[rows], quad_l[rows]
+
     boa_ij, boa_jk, boa_kl = bo_ij - thb_cut, bo_jk - thb_cut, bo_kl - thb_cut
     d_ji, d_jk, d_kl = state.vectors[a], state.vectors[c], state.vectors[b]
+    r_ij, r_jk, r_kl = state.r[a], state.r[c], state.r[b]
+    r_jk2 = r_jk * r_jk
+    ac, cb, ab = _dot(d_ji, d_jk), _dot(d_jk, d_kl), _dot(d_ji, d_kl)
 
-    cos_ijk, _ = bond_angle(d_ji, d_jk)
-    cos_jkl, _ = bond_angle(-d_jk, d_kl)
+    cos_ijk = do("clip", ac / (r_ij * r_jk), -1.0, 1.0)
+    cos_jkl = do("clip", -cb / (r_jk * r_kl), -1.0, 1.0)
     sin_ijk = do("sqrt", 1.0 - cos_ijk * cos_ijk)
     sin_jkl = do("sqrt", 1.0 - cos_jkl * cos_jkl)
 
-    r_jk2 = _dot(d_jk, d_jk)
-    ac, cb, ab = _dot(d_ji, d_jk), _dot(d_jk, d_kl), _dot(d_ji, d_kl)
-    r_jk = do("sqrt", r_jk2)
     cross_jk_kl = _cross(d_jk, d_kl)
     triple = _dot(d_ji, cross_jk_kl)
     unnorm_cos = -ac * cb + r_jk2 * ab
@@ -104,16 +115,16 @@ def torsions(
     cos2omega = 2.0 * cos_omega * cos_omega - 1.0
     cos3omega = cos_omega * (4.0 * cos_omega * cos_omega - 3.0)
 
-    delta_j = state.delta_boc[quads.j]
-    delta_k = state.delta_boc[quads.k]
+    delta_j = state.delta_boc[quad_j]
+    delta_k = state.delta_boc[quad_k]
     p_tor2, p_tor3, p_tor4 = gp[GP.p_tor2], gp[GP.p_tor3], gp[GP.p_tor4]
     p_cot2 = gp[GP.p_cot2]
     exp_tor3 = do("exp", -p_tor3 * (delta_j + delta_k))
     exp_tor4 = do("exp", p_tor4 * (delta_j + delta_k))
     f11 = (2.0 + exp_tor3) / (1.0 + exp_tor3 + exp_tor4)
 
-    si, sj = species[quads.i], species[quads.j]
-    sk, sl = species[quads.k], species[quads.l]
+    si, sj = species[quad_i], species[quad_j]
+    sk, sl = species[quad_k], species[quad_l]
     # One flat index into the (S, S, S, S) tables, each gathered once.
     # The tables span the species of ``system`` (a static numpy array, so
     # the size stays a Python int under tracing).
@@ -131,21 +142,23 @@ def torsions(
     exp_tor1 = do(
         "exp", parameter("p_tor1") * (2.0 - state.bo_pi[c] - f11) ** 2
     )
-    fn10 = (
-        (1.0 - do("exp", -p_tor2 * boa_ij))
-        * (1.0 - do("exp", -p_tor2 * boa_jk))
-        * (1.0 - do("exp", -p_tor2 * boa_kl))
-    )
+    exps = [do("exp", -p_tor2 * boa) for boa in (boa_ij, boa_jk, boa_kl)]
+    ones = [1.0 - e for e in exps]
+    fn10 = ones[0] * ones[1] * ones[2]
     cv = 0.5 * (
         parameter("V1") * (1.0 + cos_omega)
         + parameter("V2") * exp_tor1 * (1.0 - cos2omega)
         + parameter("V3") * (1.0 + cos3omega)
     )
     torsion = fn10 * sin_ijk * sin_jkl * cv
-    fn12 = (
-        do("exp", -p_cot2 * (boa_ij - 1.5) ** 2)
-        * do("exp", -p_cot2 * (boa_jk - 1.5) ** 2)
-        * do("exp", -p_cot2 * (boa_kl - 1.5) ** 2)
+    fn12 = do(
+        "exp",
+        -p_cot2
+        * (
+            (boa_ij - 1.5) ** 2
+            + (boa_jk - 1.5) ** 2
+            + (boa_kl - 1.5) ** 2
+        ),
     )
     conjugation = (
         parameter("p_cot1")
@@ -158,31 +171,7 @@ def torsions(
     }
     if adjoint is None:
         return energies
-    centre_j, centre_k = quads.j, quads.k
-    rows = _active_rows(active)
-    if rows is not None:
-        # Every derivative below is masked by ``active``: drop the other
-        # rows (the masked zeros they would add change no sum).
-        (
-            active, a, c, b, centre_j, centre_k, flat,
-            boa_ij, boa_jk, boa_kl, d_ji, d_jk, d_kl,
-            sin_ijk, sin_jkl, cos_omega, cos2omega, degenerate, norm2,
-            unnorm_cos, unnorm_sin, ac, cb, ab, r_jk, r_jk2, triple,
-            cross_jk_kl, exp_tor1, exp_tor3, exp_tor4, f11, fn10, fn12, cv,
-            conjugation,
-        ) = (
-            value[rows]
-            for value in (
-                active, a, c, b, centre_j, centre_k, flat,
-                boa_ij, boa_jk, boa_kl, d_ji, d_jk, d_kl,
-                sin_ijk, sin_jkl, cos_omega, cos2omega, degenerate, norm2,
-                unnorm_cos, unnorm_sin, ac, cb, ab, r_jk, r_jk2, triple,
-                cross_jk_kl, exp_tor1, exp_tor3, exp_tor4, f11, fn10, fn12,
-                cv, conjugation,
-            )
-        )
-        # ``parameter`` reads the reassigned ``flat``; drop the full gathers.
-        gathered.clear()
+    centre_j, centre_k = quad_j, quad_k
 
     def masked(value: Any) -> Any:
         return do("where", active, value, 0.0)
@@ -190,8 +179,6 @@ def torsions(
     sines = sin_ijk * sin_jkl
     p_cot1 = parameter("p_cot1")
     # Scalar derivatives of torsion + conjugation.
-    exps = [do("exp", -p_tor2 * boa) for boa in (boa_ij, boa_jk, boa_kl)]
-    ones = [1.0 - e for e in exps]
     g_boa = [
         masked(
             cv * sines * p_tor2 * exps[0] * ones[1] * ones[2]

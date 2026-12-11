@@ -113,35 +113,56 @@ def _torch_special(name: str):
 
 
 def _torch_reduction(torch_name: str):
-    def fn(a: Any, axis: Any = None, keepdims: bool = False, **kw: Any) -> Any:
+    def factory() -> Any:
         import torch
 
         reduce = getattr(torch, torch_name)
-        if axis is None:
-            if not keepdims:
-                return reduce(a, **kw)
-            axis = tuple(range(a.ndim))
-        return reduce(a, dim=axis, keepdim=keepdims, **kw)
+
+        def fn(
+            a: Any, axis: Any = None, keepdims: bool = False, **kw: Any
+        ) -> Any:
+            if axis is None:
+                if not keepdims:
+                    return reduce(a, **kw)
+                axis = tuple(range(a.ndim))
+            return reduce(a, dim=axis, keepdim=keepdims, **kw)
+
+        return fn
+
+    return factory
+
+
+def _torch_concatenate_factory() -> Any:
+    import torch
+
+    cat = torch.cat
+
+    def fn(arrays: Any, axis: int = 0) -> Any:
+        return cat(arrays, dim=axis)
 
     return fn
 
 
-def _torch_concatenate(arrays: Any, axis: int = 0) -> Any:
+def _torch_stack_factory() -> Any:
     import torch
 
-    return torch.cat(arrays, dim=axis)
+    stack = torch.stack
+
+    def fn(arrays: Any, axis: int = 0) -> Any:
+        return stack(arrays, dim=axis)
+
+    return fn
 
 
-def _torch_stack(arrays: Any, axis: int = 0) -> Any:
+def _torch_clip_factory() -> Any:
     import torch
 
-    return torch.stack(arrays, dim=axis)
+    clamp = torch.clamp
 
+    def fn(a: Any, a_min: Any = None, a_max: Any = None) -> Any:
+        return clamp(a, a_min, a_max)
 
-def _torch_clip(a: Any, a_min: Any = None, a_max: Any = None) -> Any:
-    import torch
-
-    return torch.clamp(a, a_min, a_max)
+    return fn
 
 
 #: NumPy-signature torch functions for the :func:`do` fast path.  autoray
@@ -154,16 +175,16 @@ _TORCH_NATIVE: dict[str, Any] = {
     "sum": _torch_reduction("sum"),
     "max": _torch_reduction("amax"),
     "min": _torch_reduction("amin"),
-    "concatenate": _torch_concatenate,
-    "stack": _torch_stack,
-    "clip": _torch_clip,
+    "concatenate": _torch_concatenate_factory,
+    "stack": _torch_stack_factory,
+    "clip": _torch_clip_factory,
 }
 
 
 def _torch_impl(name: str) -> Any:
     """Implementation of ``name`` for the torch fast path of :func:`do`."""
     if ("torch", name) not in _FUNCTIONS and name in _TORCH_NATIVE:
-        return _TORCH_NATIVE[name]
+        return _TORCH_NATIVE[name]()
     register_autograd_alias()  # torch scipy.special names
     return get_function("torch", name)
 
@@ -201,8 +222,18 @@ def _contains_autograd(value: Any) -> bool:
     return False
 
 
+_PLAIN_TYPES = (np.ndarray, int, float, bool, str, type(None))
+_NUMPY_LIKE_CREATION = frozenset(
+    {"zeros", "ones", "empty", "full", "eye", "arange"}
+)
+
+
 def _is_plain(value: Any) -> bool:
-    return isinstance(value, (np.ndarray, int, float, bool, str, type(None)))
+    if isinstance(value, _PLAIN_TYPES):
+        return True
+    if type(value) in (list, tuple):
+        return all(isinstance(item, _PLAIN_TYPES) for item in value)
+    return False
 
 
 #: ``(backend, name) -> implementation``.  Cleared when a function is
@@ -227,7 +258,7 @@ def _torch_tensor() -> Any:
     return _TORCH_TENSOR
 
 
-def do(fn: str, *args: Any, like: str | None = None, **kwargs: Any) -> Any:
+def do(fn: str, *args: Any, like: Any = None, **kwargs: Any) -> Any:
     """Dispatch ``fn`` to the backend of the given arrays.
 
     Parameters
@@ -237,39 +268,48 @@ def do(fn: str, *args: Any, like: str | None = None, **kwargs: Any) -> Any:
     like:
         Force a backend instead of inferring it from ``args``.
     """
-    if (
-        like is None
-        and args
-        and type(args[0]) is np.ndarray
-        and all(_is_plain(arg) for arg in args)
-    ):
-        # NumPy fast path: kernels issue hundreds of small calls per
-        # evaluation, and autoray's inference plus the autograd probe cost
-        # more than the operation itself on small arrays.
+    if like is None and args:
+        first = args[0]
+        if type(first) is str and len(args) > 1:
+            first = args[1]
+        elif type(first) in (list, tuple) and first:
+            first = first[0]
+        if type(first) is np.ndarray:
+            plain = True
+            for arg in args:
+                if not _is_plain(arg):
+                    plain = False
+                    break
+            if plain:
+                # NumPy fast path: kernels issue hundreds of small calls per
+                # evaluation, and autoray's inference plus the autograd probe
+                # cost more than the operation itself on small arrays.
+                impl = _DO_CACHE.get(("numpy", fn))
+                if impl is None:
+                    register_autograd_alias()
+                    impl = get_function("numpy", fn)
+                    _DO_CACHE["numpy", fn] = impl
+                return impl(*args, **kwargs)
+        tensor = _torch_tensor()
+        if tensor is not None and isinstance(first, tensor):
+            # Torch fast path.  Besides skipping autoray's inference, it
+            # keeps ``torch.compile`` from breaking the graph inside
+            # ``do``: string operations in the backend probes cannot be
+            # traced, and every break became a separately guarded frame.
+            impl = _TORCH_FUNCS.get(fn)
+            if impl is None:
+                impl = _torch_impl(fn)
+                _TORCH_FUNCS[fn] = impl
+            return impl(*args, **kwargs)
+    elif type(like) is np.ndarray and fn in _NUMPY_LIKE_CREATION:
         impl = _DO_CACHE.get(("numpy", fn))
         if impl is None:
             register_autograd_alias()
             impl = get_function("numpy", fn)
             _DO_CACHE["numpy", fn] = impl
+        if "dtype" not in kwargs:
+            return impl(*args, dtype=like.dtype, **kwargs)
         return impl(*args, **kwargs)
-    if like is None and args:
-        tensor = _torch_tensor()
-        if tensor is not None:
-            # Torch fast path.  Besides skipping autoray's inference, it
-            # keeps ``torch.compile`` from breaking the graph inside
-            # ``do``: string operations in the backend probes cannot be
-            # traced, and every break became a separately guarded frame.
-            first = args[0]
-            if type(first) is str and len(args) > 1:  # einsum subscripts
-                first = args[1]
-            if type(first) in (list, tuple) and first:  # stack, concatenate
-                first = first[0]
-            if isinstance(first, tensor):
-                impl = _TORCH_FUNCS.get(fn)
-                if impl is None:
-                    impl = _torch_impl(fn)
-                    _TORCH_FUNCS[fn] = impl
-                return impl(*args, **kwargs)
     register_autograd_alias()
     if (
         like is None
@@ -367,25 +407,52 @@ def _numpy_segment_sum(
 ) -> np.ndarray:
     data = np.asarray(data)
     segment_ids = np.asarray(segment_ids)
-    if data.dtype.kind != "f" or len(data) == 0:
+    if data.dtype.kind != "f" or len(data) == 0 or num_segments == 0:
         out = np.zeros((num_segments,) + data.shape[1:], dtype=data.dtype)
-        np.add.at(out, segment_ids, data)
+        if len(data) > 0:
+            np.add.at(out, segment_ids, data)
         return out
-    # ``bincount`` is an order of magnitude faster than ``np.add.at``.
     flat = data.reshape(len(data), -1)
     if flat.shape[1] == 1:
         out = np.bincount(
             segment_ids, weights=flat[:, 0], minlength=num_segments
         )
     else:
-        # Contiguous columns: bincount on a strided view copies each one.
-        columns = np.ascontiguousarray(flat.T)
-        out = np.empty((flat.shape[1], num_segments))
-        for k, column in enumerate(columns):
-            out[k] = np.bincount(
-                segment_ids, weights=column, minlength=num_segments
-            )
-        out = out.T
+        # Sorted segment_ids (e.g. neighbor-list source indices) can be
+        # reduced across all columns in one C pass via ``np.add.reduceat``,
+        # avoiding the ``(E, C)`` transpose copy and per-column bincount loop.
+        n_rows = len(segment_ids)
+        probe = min(n_rows, 32)
+        if (
+            n_rows >= 256
+            and segment_ids[0] <= segment_ids[-1]
+            and np.all(segment_ids[: probe - 1] <= segment_ids[1:probe])
+            and np.all(segment_ids[:-1] <= segment_ids[1:])
+        ):
+            counts = np.bincount(segment_ids, minlength=num_segments)
+            nonzero = counts > 0
+            if np.all(nonzero):
+                starts = np.empty(num_segments, dtype=np.intp)
+                starts[0] = 0
+                np.cumsum(counts[:-1], out=starts[1:])
+                out = np.add.reduceat(flat, starts, axis=0)
+            else:
+                nz_counts = counts[nonzero]
+                starts = np.empty(len(nz_counts), dtype=np.intp)
+                starts[0] = 0
+                np.cumsum(nz_counts[:-1], out=starts[1:])
+                out = np.zeros((num_segments, flat.shape[1]), dtype=data.dtype)
+                if len(starts) > 0:
+                    out[nonzero] = np.add.reduceat(flat, starts, axis=0)
+        else:
+            # Contiguous columns: bincount on a strided view copies each one.
+            columns = np.ascontiguousarray(flat.T)
+            out = np.empty((flat.shape[1], num_segments))
+            for k, column in enumerate(columns):
+                out[k] = np.bincount(
+                    segment_ids, weights=column, minlength=num_segments
+                )
+            out = out.T
     return out.reshape((num_segments,) + data.shape[1:]).astype(
         data.dtype, copy=False
     )

@@ -11,17 +11,19 @@ from __future__ import annotations
 
 import dataclasses as dc
 import pathlib
+from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import numpy as np
-from ase.data import chemical_symbols
 
 from arrayff.core.bspline import spline_table
 from arrayff.core.dispatch import do, segment_sum
 from arrayff.core.system import System, graph_sum, graph_volume
+from arrayff.data import resolve_potential
 from arrayff.io.uf3 import UF3Parameters, read_uf3
 from arrayff.models.base import Capabilities, Potential
 from arrayff.models.uf._terms import (
+    pack_triple_cells,
     three_body,
     three_body_forces,
     three_body_virial,
@@ -55,6 +57,7 @@ class UF3(Potential[dict[str, Any]]):
     """
 
     name = "uf3"
+    data_subdir: ClassVar[str] = "uf3"
     bodies: ClassVar[int] = 3
     default_layout = "edges"
     pads_pairs = True
@@ -66,21 +69,24 @@ class UF3(Potential[dict[str, Any]]):
         self,
         potential: str | pathlib.Path | UF3Parameters,
         *,
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
         max_neighbors: int | None = None,
         max_triplets: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
         layout: str | None = None,
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         if isinstance(potential, UF3Parameters):
             parameters = potential.copy()
         else:
-            parameters = read_uf3(potential)
+            parameters = read_uf3(
+                resolve_potential(potential, self.data_subdir)
+            )
         self.parameters = parameters
         self.max_triplets = max_triplets
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
@@ -96,6 +102,7 @@ class UF3(Potential[dict[str, Any]]):
             jit=jit,
             method=method,
             layout=layout,
+            element_map=element_map,
         )
 
     # -- tables ------------------------------------------------------------
@@ -124,6 +131,7 @@ class UF3(Potential[dict[str, Any]]):
         self.cutoff3 = 0.0
         self.triple_tables = None
         self.triple_coeff = None
+        self._shared_radial_knots = False
         if self.triple_keys:
             axes = [[], [], []]
             blocks = []
@@ -136,6 +144,15 @@ class UF3(Potential[dict[str, Any]]):
                 axes[axis].append(axes[axis][0])
             blocks.append(np.zeros_like(blocks[0]))
             self.triple_tables = tuple(spline_table(a) for a in axes)
+            t_ij, t_ik = self.triple_tables[0], self.triple_tables[1]
+            self._shared_radial_knots = bool(
+                np.all(t_ij.knots == t_ij.knots[0])
+                and np.array_equal(t_ij.knots, t_ik.knots)
+                and np.all(t_ij.start == t_ij.start[0])
+                and np.all(t_ij.spacing == t_ij.spacing[0])
+                and np.all(t_ij.stop == t_ij.stop[0])
+                and np.all(t_ij.n_intervals == t_ij.n_intervals[0])
+            )
             sizes = [int(t.n_basis.max()) for t in self.triple_tables]
             # The ij and ik axes share one padded size so that rows with two
             # neighbours of the same element can be symmetrised.
@@ -153,7 +170,7 @@ class UF3(Potential[dict[str, Any]]):
         self.cutoff_total = max(self.cutoff2, self.cutoff3)
 
     def _rows(self, elements: np.ndarray) -> dict[str, np.ndarray]:
-        symbols = [chemical_symbols[int(z)] for z in elements]
+        symbols = self._map_symbols(elements)
         missing = [s for s in symbols if s not in self.parameters.elements]
         if missing:
             raise KeyError(
@@ -240,16 +257,42 @@ class UF3(Potential[dict[str, Any]]):
                 knots_ij=table(self.triple_tables[0]),
                 knots_ik=table(self.triple_tables[1]),
                 knots_jk=table(self.triple_tables[2]),
+                cutoff3=self.cutoff3,
+                any_swap=bool(np.any(rows["triple_swap"])),
+                filter_active=(
+                    self.backend != "jax"
+                    and not self.jit
+                    and self.max_triplets is None
+                ),
+                shared_radial_knots=self._shared_radial_knots,
             )
         self._param_cache[key] = params
         return params
 
+    _cache_coefficients: bool = True
+
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
+        if self._cache_coefficients:
+            key = tuple(int(z) for z in elements)
+            cached = self._param_cache.get(key)
+            if cached is not None and "pair_coeff" in cached:
+                return cached
+            params = dict(self._static_parameters(elements))
+            pair_coeff, triple_coeff = self._coefficients()
+            params["pair_coeff"] = pair_coeff
+            if triple_coeff is not None:
+                cells, strides = pack_triple_cells(triple_coeff)
+                params["triple_cells"] = cells
+                params["triple_strides"] = strides
+            self._param_cache[key] = params
+            return params
         params = dict(self._static_parameters(elements))
         pair_coeff, triple_coeff = self._coefficients()
         params["pair_coeff"] = pair_coeff
         if triple_coeff is not None:
-            params["triple_coeff"] = triple_coeff
+            cells, strides = pack_triple_cells(triple_coeff)
+            params["triple_cells"] = cells
+            params["triple_strides"] = strides
         return params
 
     # -- neighbour tables --------------------------------------------------
@@ -282,7 +325,7 @@ class UF3(Potential[dict[str, Any]]):
                 system, nbrs, params, pair.view, with_derivative=False
             )
             energies = energies + segment_sum(
-                triple.value, nbrs.triplets.center, system.n_atoms
+                triple.value, triple.center, system.n_atoms
             )
         return energies
 
@@ -304,7 +347,7 @@ class UF3(Potential[dict[str, Any]]):
                 system, nbrs, params, view, with_derivative=derivative
             )
             energies = energies + segment_sum(
-                triple.value, nbrs.triplets.center, system.n_atoms
+                triple.value, triple.center, system.n_atoms
             )
         out: dict[str, Any] = {}
         if "energy" in want:

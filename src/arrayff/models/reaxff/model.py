@@ -26,16 +26,17 @@ from __future__ import annotations
 import dataclasses as dc
 import hashlib
 import pathlib
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, ClassVar
 
 import numpy as np
 from ase import Atoms, units
-from ase.data import chemical_symbols
 
 from arrayff.core import ad
 from arrayff.core.dispatch import do, segment_sum, to_numpy
 from arrayff.core.exceptions import ScopeError
 from arrayff.core.system import System, graph_volume
+from arrayff.data import resolve_potential
 from arrayff.io.reaxff_ffield import ReaxFFParameters, read_ffield
 from arrayff.models.base import Capabilities, Potential
 from arrayff.models.electrostatics.eem import EEM
@@ -130,7 +131,9 @@ def _reaxff_terms(
         raise ScopeError("ReaxFF evaluates one structure at a time")
     view = pair_view(system, nbrs.pairs)
     topology = nbrs.extras
-    state = bond_state(system, view, topology, params, bond_cut=model.bond_cut)
+    state = bond_state(
+        system, view, topology, params, bond_cut=model.bond_cut, keep=gradient
+    )
     adjoint = None
     if gradient:
         adjoint = Adjoint(
@@ -211,9 +214,9 @@ def _reaxff_terms(
     if electrostatic:
         assert tapered is not None
         kernel = shielded(system, view, params, tapered)
-        matrix = model._charge_matrix(system, view, kernel, params)
-        charges = model._eem._solve(
-            matrix, params["atom"]["chi"][system.species]
+        chi = params["atom"]["chi"][system.species]
+        charges, solver_ctx = model._solve_charges(
+            system, view, kernel, params, chi
         )
         full = model.charge_response == "relaxed"
         if not full:
@@ -232,7 +235,7 @@ def _reaxff_terms(
                 view,
                 params,
                 kernel,
-                matrix,
+                solver_ctx,
                 charges,
                 selected,
                 adjoint,
@@ -251,7 +254,7 @@ def _charge_response(
     view: Any,
     params: dict[str, Any],
     kernel: Shielded,
-    matrix: Any,
+    solver_ctx: Any,
     charges: Any,
     selected: set[str],
     adjoint: Adjoint,
@@ -273,8 +276,8 @@ def _charge_response(
         g = g + EV_TO_KCAL * (
             atom["chi"][species] + 2.0 * atom["eta"][species] * charges
         )
-    # ``_solve(A, c)`` returns ``x`` with ``A x + mu 1 = -c``, ``sum x = 0``.
-    response = model._eem._solve(matrix, -g)
+    # ``_solve_with_context(..., -g)`` solves ``A x + mu 1 = g``, ``sum x = 0``.
+    response = model._solve_with_context(solver_ctx, -g)
     adjoint.add(
         "edge_r",
         -_QEQ_KE
@@ -310,6 +313,7 @@ class ReaxFF(Potential[dict[str, Any]]):
     """
 
     name = "reaxff"
+    data_subdir: ClassVar[str] = "reaxff"
     default_layout = "edges"
     supports_charges = True
 
@@ -323,14 +327,17 @@ class ReaxFF(Potential[dict[str, Any]]):
         thb_cut: float = 0.001,
         thb_cutsq: float = 0.00001,
         nonb_cut: float | None = None,
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
         charge_response: str = "frozen",
+        solver_method: str = "auto",
+        cg_threshold: int = 64,
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         if charges not in ("qeq", "eem", "none"):
             raise ValueError(
@@ -341,11 +348,22 @@ class ReaxFF(Potential[dict[str, Any]]):
                 "charge_response must be 'frozen' or 'relaxed', got "
                 f"{charge_response!r}"
             )
+        if solver_method not in ("auto", "dense", "cg"):
+            raise ValueError(
+                "solver_method must be 'auto', 'dense' or 'cg', got "
+                f"{solver_method!r}"
+            )
         self.charge_response = charge_response
+        self.solver_method = solver_method
+        self.cg_threshold = int(cg_threshold)
+        if solver_method == "cg" and jit is None:
+            jit = False
         if isinstance(ffield, ReaxFFParameters):
             self.forcefield = ffield
         else:
-            self.forcefield = read_ffield(ffield)
+            self.forcefield = read_ffield(
+                resolve_potential(ffield, self.data_subdir)
+            )
         general = self.forcefield.general
         self.swa = float(general[GP.swa])
         self.swb = float(general[GP.swb] if nonb_cut is None else nonb_cut)
@@ -372,6 +390,7 @@ class ReaxFF(Potential[dict[str, Any]]):
             jit=jit,
             method=method,
             layout="edges",
+            element_map=element_map,
         )
         self._eem = EEM(
             chi=0.0,
@@ -379,6 +398,8 @@ class ReaxFF(Potential[dict[str, Any]]):
             kernel=ReaxFFShieldedKernel(1.0, cutoff=self.swb, inner=self.swa),
             solver="direct",
             ke=_QEQ_KE,
+            backend=self.backend,
+            jit=False,
         )
         self._tables: dict[tuple[int, ...], Any] = {}
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
@@ -388,7 +409,7 @@ class ReaxFF(Potential[dict[str, Any]]):
         key = tuple(int(z) for z in elements)
         cached = self._tables.get(key)
         if cached is None:
-            symbols = [chemical_symbols[z] for z in key]
+            symbols = self._map_symbols(elements)
             tables = element_tables(self.forcefield, symbols)
             bo_cut = 0.01 * float(self.forcefield.general[GP.bo_cut])
             radius = bond_radius(tables["pair"], bo_cut, self.bond_cut)
@@ -436,7 +457,10 @@ class ReaxFF(Potential[dict[str, Any]]):
         return self._numpy_tables(elements)[1]
 
     def _extend_neighbors(self, system: System, nbrs: Neighbors) -> Neighbors:
+        from arrayff.neighbors._table import NeighborEdgeList
+
         pairs = nbrs.pairs.to_backend("numpy")
+        assert isinstance(pairs, NeighborEdgeList)
         view = pair_view(system, pairs)
         tables, _ = self._numpy_tables(system.elements)
         radius = self._bond_radius(system.elements)
@@ -484,6 +508,73 @@ class ReaxFF(Potential[dict[str, Any]]):
         hardness = (2.0 * params["atom"]["eta"])[system.species]
         return _QEQ_KE * coulomb_matrix + do("diag", hardness)
 
+    def _use_cg(self, system: System) -> bool:
+        if self.solver_method == "cg":
+            return True
+        if self.solver_method == "dense":
+            return False
+        return (
+            system.n_atoms >= self.cg_threshold
+            and not self._compiles
+            and self.backend != "jax"
+        )
+
+    def _solve_charges(
+        self,
+        system: System,
+        view: Any,
+        kernel: Shielded,
+        params: dict[str, Any],
+        rhs: Any,
+    ) -> tuple[Any, Any]:
+        """Solve the charge system; return ``(charges, context)``."""
+        if self._use_cg(system):
+            hardness = (2.0 * params["atom"]["eta"])[system.species]
+
+            def matvec(v: Any) -> Any:
+                return hardness * v + _QEQ_KE * view.to_atoms(
+                    kernel.phi * view.gather_j(v)
+                )
+
+            ctx = ("cg", matvec, hardness)
+            return self._eem._solve_cg_operator(matvec, hardness, rhs), ctx
+
+        matrix = self._charge_matrix(system, view, kernel, params)
+        if (
+            self.backend == "numpy"
+            and type(matrix) is np.ndarray
+            and type(rhs) is np.ndarray
+        ):
+            from scipy.linalg import LinAlgError, cho_factor, cho_solve
+
+            try:
+                fac = cho_factor(matrix, check_finite=False)
+                n = matrix.shape[0]
+                rhs_mat = np.column_stack((-rhs, np.ones(n, dtype=rhs.dtype)))
+                sol = cho_solve(fac, rhs_mat, check_finite=False)
+                y, z = sol[:, 0], sol[:, 1]
+                z_sum = float(z.sum())
+                lam = float(y.sum()) / z_sum
+                return y - lam * z, ("cho", fac, z, z_sum)
+            except LinAlgError:
+                pass
+        return self._eem._solve_dense(matrix, rhs), ("dense", matrix)
+
+    def _solve_with_context(self, ctx: Any, rhs: Any) -> Any:
+        kind = ctx[0]
+        if kind == "cg":
+            _, matvec, hardness = ctx
+            return self._eem._solve_cg_operator(matvec, hardness, rhs)
+        if kind == "cho":
+            from scipy.linalg import cho_solve
+
+            _, fac, z, z_sum = ctx
+            y = cho_solve(fac, -rhs, check_finite=False)
+            lam = float(y.sum()) / z_sum
+            return y - lam * z
+        _, matrix = ctx
+        return self._eem._solve_dense(matrix, rhs)
+
     def charges_arrays(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
     ) -> Any:
@@ -491,9 +582,8 @@ class ReaxFF(Potential[dict[str, Any]]):
         view = pair_view(system, nbrs.pairs)
         swa, swb = self._taper_radii(params)
         kernel = shielded(system, view, params, taper(view, swa, swb))
-        matrix = self._charge_matrix(system, view, kernel, params)
-        charges = self._eem._solve(
-            matrix, params["atom"]["chi"][system.species]
+        charges, _ = self._solve_charges(
+            system, view, kernel, params, params["atom"]["chi"][system.species]
         )
         return ad.stop_gradient(charges)
 
@@ -558,11 +648,8 @@ class ReaxFF(Potential[dict[str, Any]]):
                 total = sum(terms.values())
                 out["energy"] = do("reshape", KCAL * total, (1,))
             if "forces" in want:
-                # One sum: +g on the centre, -g on the neighbour.
-                out["forces"] = segment_sum(
-                    do("concatenate", [gradient, -gradient], axis=0),
-                    do("concatenate", [view.centre, view.neighbour], axis=0),
-                    view.n_atoms,
+                out["forces"] = view.to_atoms(gradient) - segment_sum(
+                    gradient, view.neighbour, view.n_atoms
                 )
             if "stress" in want:
                 virial = do(

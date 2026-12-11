@@ -73,11 +73,13 @@ class DisplacementMove(Move):
             return None
         index = int(rng.integers(0, len(atoms)))
         previous = atoms.positions[index].copy()
-        atoms.positions[index] = previous + rng.uniform(
-            -self.max_step, self.max_step, size=3
-        )
-        if atoms.pbc.any():
-            atoms.wrap()
+        pos = previous + rng.uniform(-self.max_step, self.max_step, size=3)
+        if atoms.pbc.any() and atoms.cell.rank > 0:
+            scaled = atoms.cell.scaled_positions(pos[None])[0]
+            pbc = np.asarray(atoms.pbc, dtype=bool)
+            scaled[pbc] -= np.floor(scaled[pbc])
+            pos = scaled @ atoms.cell.array
+        atoms.positions[index] = pos
         return index, previous
 
     def revert(self, atoms: Atoms, trial: Any) -> None:
@@ -95,9 +97,13 @@ class SwapMove(Move):
     def propose(
         self, atoms: Atoms, rng: np.random.Generator, ensemble: Any = None
     ) -> Any:
-        if len(atoms) < 2:
+        n = len(atoms)
+        if n < 2:
             return None
-        i, j = (int(v) for v in rng.choice(len(atoms), size=2, replace=False))
+        i = int(rng.integers(0, n))
+        j = int(rng.integers(0, n - 1))
+        if j >= i:
+            j += 1
         numbers = atoms.numbers
         numbers[i], numbers[j] = numbers[j], numbers[i]
         return i, j
@@ -180,12 +186,13 @@ class InsertDeleteMove(Move):
         self, atoms: Atoms, rng: np.random.Generator, ensemble: Any = None
     ) -> Any:
         n = len(atoms)
-        can_insert = self.max_n is None or n < self.max_n
-        can_delete = n > self.min_n
-        if not can_insert and not can_delete:
+        if rng.random() < 0.5:
+            if self.max_n is not None and n >= self.max_n:
+                return None
+            return self._insert(atoms, rng)
+        if n <= self.min_n:
             return None
-        insert = can_insert and (not can_delete or rng.random() < 0.5)
-        return self._insert(atoms, rng) if insert else self._delete(atoms, rng)
+        return self._delete(atoms, rng)
 
     def _insert(self, atoms: Atoms, rng: np.random.Generator) -> Any:
         z = int(rng.choice(self.elements))

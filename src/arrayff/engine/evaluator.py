@@ -135,6 +135,7 @@ class Evaluator:
         #: ``(table, padded table)`` of the last compiled call.
         self._padded: tuple[Any, Any] | None = None
         self._edge_capacity = 0
+        self._strain_basis_cache: dict[tuple[Any, str], Any] = {}
 
     @property
     def compiles(self) -> bool:
@@ -161,7 +162,7 @@ class Evaluator:
         pairs = getattr(nbrs, "pairs", None)
         if type(pairs) not in (NeighborEdgeList, NeighborPaddedTable):
             return nbrs
-        if any(
+        if pairs is None or any(
             getattr(nbrs, name, None) is not None
             for name in ("triplets", "quadruplets", "reciprocal", "extras")
         ):
@@ -355,7 +356,7 @@ class Evaluator:
             jitted = self._jit_energy_forces_stress(system, nbrs, params)
         if jitted is not None:
             out.update(jitted)
-        elif both and not self.compiles:
+        elif both:
             out.update(self._energy_forces_stress(system, nbrs, params))
         else:
             if "energy" in want or "forces" in want:
@@ -410,32 +411,50 @@ class Evaluator:
         def energy_kernel(*args: Any) -> Any:
             return total_fn(*treedef.unflatten(args))
 
+        need_forces = "forces" in want
         if compiled is None:
             if self.backend == "jax":
+                if need_forces:
 
-                def kernel(*args: Any) -> tuple[Any, Any]:
-                    total, gradient = ad.value_and_grad(
-                        lambda p: energy_kernel(p, *args[1:])
-                    )(args[0])
-                    return total, -gradient
+                    def kernel(*args: Any) -> tuple[Any, Any]:
+                        total, gradient = ad.value_and_grad(
+                            lambda p: energy_kernel(p, *args[1:])
+                        )(args[0])
+                        return total, -gradient
 
-                compiled = autojit(kernel, backend="jax")
+                    compiled = autojit(kernel, backend="jax")
+                else:
+                    compiled = autojit(energy_kernel, backend="jax")
             else:
                 compiled = autojit(energy_kernel, backend="torch")
             self._cache[key] = compiled
         try:
             if self.backend == "jax":
-                total, forces = compiled(*leaves)
+                if need_forces:
+                    total, forces = compiled(*leaves)
+                else:
+                    total, forces = compiled(*leaves), None
             else:
                 import torch
 
-                positions = leaves[0].detach().clone().requires_grad_(True)
-                total = compiled(positions, *leaves[1:])
-                forces = None
-                if "forces" in want:
-                    (gradient,) = torch.autograd.grad(total, positions)
+                params_need_grad = any(
+                    getattr(leaf, "requires_grad", False) for leaf in leaves[1:]
+                )
+                if need_forces:
+                    positions = leaves[0].detach().clone().requires_grad_(True)
+                    total = compiled(positions, *leaves[1:])
+                    (gradient,) = torch.autograd.grad(
+                        total,
+                        positions,
+                        create_graph=params_need_grad,
+                        retain_graph=params_need_grad,
+                    )
                     forces = -gradient
-                total = total.detach()
+                else:
+                    total = compiled(*leaves)
+                    forces = None
+                if not params_need_grad:
+                    total = total.detach()
         except Exception as exc:  # pragma: no cover - backend dependent
             self._warn(exc)
             self._cache[key] = FAILED
@@ -508,14 +527,21 @@ class Evaluator:
             else:
                 import torch
 
+                params_need_grad = any(
+                    getattr(leaf, "requires_grad", False) for leaf in leaves[1:]
+                )
                 positions = leaves[0].detach().clone().requires_grad_(True)
                 strain = zero.detach().clone().requires_grad_(True)
                 total = compiled(strain, positions, *leaves[1:])
                 g_pos, derivative = torch.autograd.grad(
-                    total, (positions, strain)
+                    total,
+                    (positions, strain),
+                    create_graph=params_need_grad,
+                    retain_graph=params_need_grad,
                 )
                 forces = -g_pos
-                total = total.detach()
+                if not params_need_grad:
+                    total = total.detach()
         except Exception as exc:  # pragma: no cover - backend dependent
             self._warn(exc)
             self._cache[key] = FAILED
@@ -562,12 +588,25 @@ class Evaluator:
         return strained
 
     def _strain_basis(self, like: Any) -> Any:
-        return to_backend(
+        if self.backend == "jax":
+            return to_backend(
+                strain_basis(),
+                self.backend,
+                dtype=dtype_of(like),
+                device=device_of(like),
+            )
+        key = (dtype_of(like), str(device_of(like)))
+        cached = self._strain_basis_cache.get(key)
+        if cached is not None:
+            return cached
+        basis = to_backend(
             strain_basis(),
             self.backend,
             dtype=dtype_of(like),
             device=device_of(like),
         )
+        self._strain_basis_cache[key] = basis
+        return basis
 
     def _sigma(self, system: System, derivative: Any) -> Any:
         """Stress ``(B, 3, 3)`` from ``dE/d strain (B, 6)``."""

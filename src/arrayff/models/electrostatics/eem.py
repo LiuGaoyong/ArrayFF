@@ -51,15 +51,19 @@ class EEM(Electrostatics):
         solver: Any = "auto",
         ewald_accuracy: float = 1e-6,
         ewald_cutoff: float = 10.0,
+        pme_threshold: int = 512,
+        pme_grid_spacing: float | None = None,
         shielded_cutoff: float = 20.0,
         charge_response: str = "frozen",
         ke: float | None = None,
         solver_method: str = "dense",
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
+        skin: float = 0.0,
+        builder: str = "auto",
     ) -> None:
         if shielding <= 0.0:
             raise ValueError("shielding must be positive")
@@ -70,12 +74,16 @@ class EEM(Electrostatics):
             solver=solver,
             ewald_accuracy=ewald_accuracy,
             ewald_cutoff=ewald_cutoff,
+            pme_threshold=pme_threshold,
+            pme_grid_spacing=pme_grid_spacing,
             solver_method=solver_method,
             backend=backend,
             dtype=dtype,
             device=device,
             jit=jit,
             method=method,
+            skin=skin,
+            builder=builder,
             **options,
         )
         self.chi = chi

@@ -2,28 +2,35 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 import numpy as np
 import pytest
+from _lammps_snapshot import (
+    assert_frames_match,
+    load_snapshot,
+    require_lammps,
+    run_lammps_single_point,
+    unpack_frames,
+)
 from ase.build import bulk
 from ase.io import write
 
+from arrayff.data import resolve_potential
 from arrayff.models.meam.meam import MEAM
 
-DATA = Path(__file__).parent / "data" / "meam"
-LIBRARY = DATA / "library.meam"
-CU = DATA / "Cu.meam"
-NI = DATA / "Ni.meam"
+LIBRARY = resolve_potential("library.meam", "meam")
+CU = resolve_potential("Cu.meam", "meam")
+NI = resolve_potential("Ni.meam", "meam")
+
 
 def _lammps(atoms, library: str, meam: str, element: str):
     """Return LAMMPS ``(energy, forces, per-atom energies)``."""
-    lammps = shutil.which("lmp_serial")
-    if lammps is None or not Path(library).exists():
-        pytest.skip("lmp_serial or the MEAM library is not installed")
+    lammps = require_lammps(pair_styles=("meam",))
+    if not Path(library).exists():
+        pytest.skip("MEAM library file is not installed")
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         write(root / "data.lmp", atoms, format="lammps-data", masses=True)
@@ -64,9 +71,7 @@ def _lammps(atoms, library: str, meam: str, element: str):
 
 def _assert_matches_lammps(atoms, model, library, meam, element):
     energy, forces, energies = _lammps(atoms, library, meam, element)
-    result = model.evaluate(
-        atoms, properties=("energy", "forces", "energies")
-    )
+    result = model.evaluate(atoms, properties=("energy", "forces", "energies"))
     assert result["energy"] == pytest.approx(energy, abs=1e-7)
     np.testing.assert_allclose(result["forces"], forces, atol=1e-6)
     np.testing.assert_allclose(result["energies"], energies, atol=1e-7)
@@ -92,9 +97,7 @@ def test_rattled_copper_matches_lammps_and_finite_differences():
     atoms = bulk("Cu", "fcc", a=3.62, cubic=True)
     atoms.rattle(0.15, seed=4)
     model = MEAM(LIBRARY, CU, ("Cu",))
-    forces = _assert_matches_lammps(atoms, model, LIBRARY, CU, "Cu")[
-        "forces"
-    ]
+    forces = _assert_matches_lammps(atoms, model, LIBRARY, CU, "Cu")["forces"]
     step = 1e-5
     numeric = np.zeros(3)
     for axis in range(3):
@@ -245,9 +248,10 @@ def test_meam_torch_training_lowers_loss():
             energy = module(atoms)
             forces = module.forces_tensor(atoms)
             total = total + (energy - target["energy"]) ** 2 / len(atoms)
-            total = total + (
-                (forces - torch.as_tensor(target["forces"])) ** 2
-            ).mean()
+            total = (
+                total
+                + ((forces - torch.as_tensor(target["forces"])) ** 2).mean()
+            )
         return total
 
     optimizer = torch.optim.Adam(
@@ -370,9 +374,7 @@ def test_g_slope_matches_autodiff_over_gamma(ibar):
     ibars = np.full(gamma.shape, ibar)
     value, slope = _g_terms(gamma, ibars, (ibar,))
     np.testing.assert_allclose(value, _g(gamma, ibars, (ibar,)), atol=1e-14)
-    expected = autograd.elementwise_grad(
-        lambda x: _g(x, ibars, (ibar,))
-    )(gamma)
+    expected = autograd.elementwise_grad(lambda x: _g(x, ibars, (ibar,)))(gamma)
     np.testing.assert_allclose(slope, expected, rtol=1e-12, atol=1e-12)
 
 
@@ -530,9 +532,7 @@ def test_prune_without_ellipse_keeps_the_rc_triplets():
     )
     vectors = np.asarray(view.vectors)
     for margin in (0.0, model.skin):
-        fast = meam._prune_triplets(
-            triplets, vectors, model.rc, np.inf, margin
-        )
+        fast = meam._prune_triplets(triplets, vectors, model.rc, np.inf, margin)
         general = meam._prune_triplets(
             triplets, vectors, model.rc, 1e300, margin
         )
@@ -558,3 +558,153 @@ def test_triplets_are_built_lazily_on_the_pair_table():
     )
     model.clear_cache()
     assert model._table(atoms) is not full
+
+
+@pytest.mark.parametrize(
+    ("lib", "meam_f", "elems", "kind"),
+    [
+        (
+            "library_2nn.meam",
+            "MoCoNiVFeAlCr_2nn.meam",
+            ("Mo", "Co", "Ni", "V", "Fe", "Al", "Cr"),
+            "mo_bcc",
+        ),
+        (
+            "library_2nn.meam",
+            "MoCoNiVFeAlCr_2nn.meam",
+            ("Mo", "Co", "Ni", "V", "Fe", "Al", "Cr"),
+            "moco_b2",
+        ),
+        ("library.meam", "SiC.meam", ("Si", "C"), "sic_dia"),
+        ("library.meam", None, ("Si",), "si_dia"),
+        ("library.meam", None, ("Mg",), "mg_hcp"),
+    ],
+)
+def test_meam_2nn_and_lattices_analytic_vs_autodiff(
+    lib: str, meam_f: str | None, elems: tuple[str, ...], kind: str
+) -> None:
+    if kind == "mo_bcc":
+        atoms = bulk("Mo", "bcc", a=3.15, cubic=True).repeat((2, 2, 2))
+    elif kind == "moco_b2":
+        atoms = bulk("Mo", "bcc", a=2.95, cubic=True).repeat((2, 2, 2))
+        atoms.set_chemical_symbols(
+            ["Mo" if i % 2 == 0 else "Co" for i in range(len(atoms))]
+        )
+    elif kind == "sic_dia":
+        atoms = bulk("SiC", "zincblende", a=4.36, cubic=True)
+    elif kind == "si_dia":
+        atoms = bulk("Si", "diamond", a=5.43, cubic=True)
+    else:
+        atoms = bulk("Mg", "hcp", a=3.20, c=5.21).repeat((2, 2, 2))
+    atoms.positions += np.random.default_rng(7).normal(
+        scale=0.05, size=atoms.positions.shape
+    )
+    pot = MEAM(lib, meam_f, elements=elems, backend="numpy")
+    res_a = pot.evaluate(
+        atoms,
+        properties=("energy", "energies", "forces", "stress"),
+        method="analytic",
+    )
+    res_ad = pot.evaluate(
+        atoms, properties=("energy", "forces", "stress"), method="autodiff"
+    )
+    assert np.isclose(
+        float(res_a["energy"]), float(np.sum(res_a["energies"])), atol=1e-12
+    )
+    assert np.isclose(
+        float(res_a["energy"]), float(res_ad["energy"]), atol=1e-12
+    )
+    assert np.allclose(res_a["forces"], res_ad["forces"], atol=1e-12)
+    assert np.allclose(res_a["stress"], res_ad["stress"], atol=1e-11)
+
+
+@pytest.mark.parametrize(
+    ("case", "lib", "meam_f", "elems"),
+    [
+        ("meam_cu_1nn", "library.meam", "Cu.meam", ("Cu",)),
+        ("meam_ni_1nn", "library.meam", "Ni.meam", ("Ni",)),
+        (
+            "meam_mo_2nn",
+            "library_2nn.meam",
+            "MoCoNiVFeAlCr_2nn.meam",
+            ("Mo", "Co", "Ni", "V", "Fe", "Al", "Cr"),
+        ),
+        (
+            "meam_moco_2nn",
+            "library_2nn.meam",
+            "MoCoNiVFeAlCr_2nn.meam",
+            ("Mo", "Co", "Ni", "V", "Fe", "Al", "Cr"),
+        ),
+        ("meam_sic", "library.meam", "SiC.meam", ("Si", "C")),
+        ("meam_mg_hcp", "library.meam", None, ("Mg",)),
+    ],
+)
+def test_meam_matches_lammps_snapshot(
+    case: str, lib: str, meam_f: str | None, elems: tuple[str, ...]
+) -> None:
+    frames = unpack_frames(load_snapshot(__file__), case)
+    pot = MEAM(lib, meam_f, elements=elems, backend="numpy")
+    assert_frames_match(pot, frames, energy_atol=1e-7, force_atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("lib", "meam_f", "elems", "specs", "kind"),
+    [
+        (
+            "library_2nn.meam",
+            "MoCoNiVFeAlCr_2nn.meam",
+            ("Mo", "Co", "Ni", "V", "Fe", "Al", "Cr"),
+            ["Mo"],
+            "mo_bcc",
+        ),
+        (
+            "library_2nn.meam",
+            "MoCoNiVFeAlCr_2nn.meam",
+            ("Mo", "Co", "Ni", "V", "Fe", "Al", "Cr"),
+            ["Mo", "Co"],
+            "moco_b2",
+        ),
+        ("library.meam", "SiC.meam", ("Si", "C"), ["Si", "C"], "sic_dia"),
+        ("library.meam", None, ("Mg",), ["Mg"], "mg_hcp"),
+    ],
+)
+def test_meam_2nn_and_lattices_match_lammps(
+    lib: str,
+    meam_f: str | None,
+    elems: tuple[str, ...],
+    specs: list[str],
+    kind: str,
+) -> None:
+    cmd = require_lammps(pair_styles=("meam",))
+    if kind == "mo_bcc":
+        atoms = bulk("Mo", "bcc", a=3.15, cubic=True).repeat((2, 2, 2))
+    elif kind == "moco_b2":
+        atoms = bulk("Mo", "bcc", a=2.95, cubic=True).repeat((2, 2, 2))
+        atoms.set_chemical_symbols(
+            ["Mo" if i % 2 == 0 else "Co" for i in range(len(atoms))]
+        )
+    elif kind == "sic_dia":
+        atoms = bulk("SiC", "zincblende", a=4.36, cubic=True)
+    else:
+        atoms = bulk("Mg", "hcp", a=3.20, c=5.21).repeat((2, 2, 2))
+    atoms.positions += np.random.default_rng(7).normal(
+        scale=0.05, size=atoms.positions.shape
+    )
+    pot = MEAM(lib, meam_f, elements=elems, backend="numpy")
+    e, f = pot.energy_and_forces(atoms)
+    lib_p = resolve_potential(lib, "meam")
+    meam_p = (
+        "NULL" if meam_f is None else str(resolve_potential(meam_f, "meam"))
+    )
+    pe, fl, _ = run_lammps_single_point(
+        cmd,
+        atoms,
+        (
+            "pair_style meam\n"
+            f"pair_coeff * * {lib_p} {' '.join(elems)} "
+            f"{meam_p} {' '.join(specs)}"
+        ),
+        specorder=specs,
+    )
+    assert np.isclose(float(e), pe, atol=1e-7, rtol=1e-7)
+    assert np.allclose(f, fl, atol=1e-6)

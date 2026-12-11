@@ -13,14 +13,22 @@ differentiable on every backend.
 
 from __future__ import annotations
 
-from typing import Any
+import pathlib
+from collections.abc import Mapping
+from typing import Any, ClassVar
 
 import numpy as np
 
 from arrayff.core.dispatch import do
-from arrayff.core.interp import spline_coefficients, spline_rows
+from arrayff.core.interp import (
+    spline_coefficients,
+    spline_rows,
+    spline_rows_at,
+    spline_segment,
+)
 from arrayff.core.system import System, graph_sum, graph_volume
-from arrayff.io.eam_setfl import EAMTable, read_setfl
+from arrayff.data import resolve_potential
+from arrayff.io.eam_setfl import EAMTable, read_eam
 from arrayff.models.base import Potential
 from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import pair_view
@@ -32,24 +40,31 @@ class EAM(Potential[dict[str, Any]]):
     """Tabulated EAM potential read from an ``setfl`` file."""
 
     name = "eam"
+    data_subdir: ClassVar[str] = "eam"
     pads_pairs = True
 
     def __init__(
         self,
-        potential: str,
+        potential: str | pathlib.Path | EAMTable,
         cutoff: float | None = None,
         *,
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
         layout: str | None = None,
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
-        self.table: EAMTable = read_setfl(potential)
+        if isinstance(potential, EAMTable):
+            self.table = potential
+        else:
+            self.table = read_eam(
+                resolve_potential(potential, self.data_subdir)
+            )
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
         super().__init__(
             cutoff or self.table.cutoff,
@@ -62,6 +77,7 @@ class EAM(Potential[dict[str, Any]]):
             jit=jit,
             method=method,
             layout=layout,
+            element_map=element_map,
         )
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
@@ -69,18 +85,25 @@ class EAM(Potential[dict[str, Any]]):
         cached = self._param_cache.get(key)
         if cached is not None:
             return cached
-        index = np.array([self.table.index_of(int(z)) for z in elements])
+        mapped = self._map_elements(elements)
+        index = np.array([self.table.index_of(int(z)) for z in mapped])
         size = len(elements)
         rphi = self.table.rphi[np.ix_(index, index)].reshape(size * size, -1)
+        is_fs = self.table.is_fs
+        if is_fs:
+            density = self.table.density[np.ix_(index, index)].reshape(
+                size * size, -1
+            )
+        else:
+            density = self.table.density[index]
         dr, drho = self.table.dr, self.table.drho
         result = {
             "size": size,
+            "is_fs": is_fs,
             "embedded": self._to_backend(
                 spline_coefficients(self.table.embedded[index], drho)
             ),
-            "density": self._to_backend(
-                spline_coefficients(self.table.density[index], dr)
-            ),
+            "density": self._to_backend(spline_coefficients(density, dr)),
             "rphi": self._to_backend(spline_coefficients(rphi, dr)),
             "nr": self.table.nr,
             "dr": dr,
@@ -108,24 +131,36 @@ class EAM(Potential[dict[str, Any]]):
             do("logical_and", view.r < self.cutoff, view.r > 0.0)
         )
         r_safe = do("where", inside, view.r, self.cutoff)
+        inv_r = 1.0 / r_safe
         pair_rows = species_i * params["size"] + species_j
-        spline = dict(with_slope=with_derivatives)
         dr = params["dr"]
+        k_r, s_r = spline_segment(params["rphi"].shape[1], r_safe, 0.0, dr)
 
+        is_fs = bool(params.get("is_fs", False))
+        den_rows_j = (
+            species_j * params["size"] + species_i if is_fs else species_j
+        )
         # phi_ab(r) = (r * phi)(r) / r
-        rphi = spline_rows(params["rphi"], pair_rows, r_safe, 0.0, dr, **spline)
-        density_j = spline_rows(
-            params["density"], species_j, r_safe, 0.0, dr, **spline
+        rphi = spline_rows_at(
+            params["rphi"], pair_rows, k_r, s_r, with_slope=with_derivatives
+        )
+        density_j = spline_rows_at(
+            params["density"], den_rows_j, k_r, s_r, with_slope=with_derivatives
         )
         if with_derivatives:
             rphi, drphi = rphi
             density_j, density_slope_j = density_j
-        pair = do("where", inside, rphi / r_safe, 0.0)
+        pair = do("where", inside, rphi * inv_r, 0.0)
 
-        # rho_i = sum_j rho_{a_j}(r_ij)
+        # rho_i = sum_j rho_{a_j -> a_i}(r_ij)
         density = view.to_atoms(do("where", inside, density_j, 0.0))
         embedding = spline_rows(
-            params["embedded"], species, density, 0.0, params["drho"], **spline
+            params["embedded"],
+            species,
+            density,
+            0.0,
+            params["drho"],
+            with_slope=with_derivatives,
         )
         if with_derivatives:
             embedding, d_embedded = embedding
@@ -133,17 +168,22 @@ class EAM(Potential[dict[str, Any]]):
         if not with_derivatives:
             return energies, view, None
 
-        # rho_{a_i}(r_ij) enters rho_j: F'_j pairs with the centre's density.
-        _, density_slope_i = spline_rows(
-            params["density"], species_i, r_safe, 0.0, dr, with_slope=True
-        )
-        dphi = drphi / r_safe - rphi / (r_safe * r_safe)  # type: ignore
+        # rho_{a_i -> a_j}(r_ij) enters rho_j: F'_j pairs with the centre's
+        # density contribution.
+        if params["size"] == 1:
+            density_slope_i = density_slope_j  # type: ignore
+        else:
+            den_rows_i = pair_rows if is_fs else species_i
+            density_slope_i = spline_rows_at(
+                params["density"], den_rows_i, k_r, s_r, slope_only=True
+            )
+        dphi = (drphi - rphi * inv_r) * inv_r  # type: ignore
         dE_dr = (
             dphi
             + view.gather_i(d_embedded) * density_slope_j  # type: ignore
             + view.gather_j(d_embedded) * density_slope_i  # type: ignore
         )
-        coefficient = do("where", inside, dE_dr / r_safe, 0.0)
+        coefficient = do("where", inside, dE_dr * inv_r, 0.0)
         return energies, view, coefficient
 
     def per_atom_energy(

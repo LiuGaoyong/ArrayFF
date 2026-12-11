@@ -7,15 +7,14 @@ import pytest
 from ase.build import bulk
 from ase.calculators.emt import EMT as AseEMT
 
-from arrayff.models.electrostatics import QEqCalculator
-from arrayff.models import EMTCalculator, LJCalculator
+from arrayff import ArrayFFCalculator
 from arrayff.models import EMT, LennardJones
 
 
 def test_lj_calculator_matches_potential():
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True).repeat((2, 2, 2))
     reference = LennardJones()
-    atoms.calc = LJCalculator()
+    atoms.calc = ArrayFFCalculator("lj")
     assert atoms.get_potential_energy() == pytest.approx(
         reference.energy(atoms), rel=1e-12
     )
@@ -26,7 +25,7 @@ def test_lj_calculator_matches_potential():
 
 def test_emt_calculator_matches_ase():
     atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
-    atoms.calc = EMTCalculator()
+    atoms.calc = ArrayFFCalculator("emt")
     energy = atoms.get_potential_energy()
     forces = atoms.get_forces()
     assert energy == pytest.approx(EMT().energy(atoms), abs=1e-12)
@@ -39,7 +38,9 @@ def test_qeq_calculator_exposes_charges():
     from ase import Atoms
 
     atoms = Atoms("OH2", positions=[[0, 0, 0], [0.96, 0, 0], [-0.24, 0.93, 0]])
-    atoms.calc = QEqCalculator(chi={8: 8.5, 1: 4.5}, J={8: 10.0, 1: 12.0})
+    atoms.calc = ArrayFFCalculator(
+        "qeq", chi={8: 8.5, 1: 4.5}, J={8: 10.0, 1: 12.0}
+    )
     atoms.get_potential_energy()
     charges = atoms.calc.results["charges"]
     assert charges.shape == (3,)
@@ -51,7 +52,7 @@ def test_calculator_runs_optimizer_step():
 
     atoms = bulk("Cu", "fcc", a=3.6, cubic=True)
     atoms.rattle(0.05, seed=1)
-    atoms.calc = EMTCalculator()
+    atoms.calc = ArrayFFCalculator("emt")
     initial = atoms.get_potential_energy()
     FIRE(atoms, logfile=None).run(steps=3)
     assert atoms.get_potential_energy() < initial
@@ -61,7 +62,7 @@ def test_calculator_properties_are_dynamic():
     from ase.build import bulk
 
     atoms = bulk("Ar", "fcc", a=5.26, cubic=True)
-    atoms.calc = LJCalculator()
+    atoms.calc = ArrayFFCalculator("lj")
     assert "charges" not in atoms.calc.implemented_properties
     atoms.get_potential_energy()
     assert "forces" not in atoms.calc.results

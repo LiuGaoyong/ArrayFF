@@ -1,0 +1,18 @@
+{
+ "model": "lj",
+ "form": "kim",
+ "epsilon": {
+  "14": 0.06935639074681005
+ },
+ "sigma": {
+  "14": 2.3934609709126997
+ },
+ "cutoff": {
+  "14": 7.91118
+ },
+ "shift": true,
+ "mixing": {
+  "sigma": "arithmetic",
+  "epsilon": "geometric"
+ }
+}

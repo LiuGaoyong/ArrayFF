@@ -86,7 +86,7 @@ def stress_autodiff(
             do("matmul", positions, deform), do("matmul", cell, deform)
         )
 
-    derivative = to_numpy(ad.jacrev(strained)(zero))
+    derivative = to_numpy(ad.grad(strained)(zero))
     return voigt_derivative_to_stress(derivative, volume)
 
 

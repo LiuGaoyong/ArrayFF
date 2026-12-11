@@ -14,7 +14,6 @@ per-atom energies expose ``results["energies"]``.
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Iterable
 from typing import Any
 
@@ -24,15 +23,7 @@ from ase.stress import full_3x3_to_voigt_6_stress
 
 from arrayff.models.registry import build_potential
 
-__all__ = [
-    "ArrayFFCalculator",
-    "EAMCalculator",
-    "EMTCalculator",
-    "LJ93Calculator",
-    "LJCalculator",
-    "MorseCalculator",
-    "QEqCalculator",
-]
+__all__ = ["ArrayFFCalculator"]
 
 #: Keywords consumed by :class:`ase.calculators.calculator.Calculator`.
 _CALCULATOR_PARAMETERS = {
@@ -153,58 +144,3 @@ class ArrayFFCalculator(Calculator):
             if prop in result:
                 self.results[prop] = result[prop]
 
-
-def _deprecated(name: str, spec: str) -> None:
-    warnings.warn(
-        f"{name} is deprecated; use ArrayFFCalculator({spec!r}, ...)",
-        DeprecationWarning,
-        stacklevel=3,
-    )
-
-
-class LJCalculator(ArrayFFCalculator):
-    """Deprecated alias of ``ArrayFFCalculator("lj", ...)``."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        _deprecated(type(self).__name__, "lj")
-        super().__init__("lj", **kwargs)
-
-
-class LJ93Calculator(ArrayFFCalculator):
-    """Deprecated alias of ``ArrayFFCalculator("lj93", ...)``."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        _deprecated(type(self).__name__, "lj93")
-        super().__init__("lj93", **kwargs)
-
-
-class MorseCalculator(ArrayFFCalculator):
-    """Deprecated alias of ``ArrayFFCalculator("morse", ...)``."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        _deprecated(type(self).__name__, "morse")
-        super().__init__("morse", **kwargs)
-
-
-class EMTCalculator(ArrayFFCalculator):
-    """Deprecated alias of ``ArrayFFCalculator("emt", ...)``."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        _deprecated(type(self).__name__, "emt")
-        super().__init__("emt", **kwargs)
-
-
-class EAMCalculator(ArrayFFCalculator):
-    """Deprecated alias of ``ArrayFFCalculator("eam", potential=...)``."""
-
-    def __init__(self, potential: str, **kwargs: Any) -> None:
-        _deprecated(type(self).__name__, "eam")
-        super().__init__("eam", potential=potential, **kwargs)
-
-
-class QEqCalculator(ArrayFFCalculator):
-    """Deprecated alias of ``ArrayFFCalculator("qeq", ...)``."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        _deprecated(type(self).__name__, "qeq")
-        super().__init__("qeq", **kwargs)

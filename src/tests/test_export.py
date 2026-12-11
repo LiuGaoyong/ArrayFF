@@ -9,14 +9,15 @@ import pytest
 from ase import Atoms
 from ase.build import bulk
 
+from arrayff.data import data_dir, resolve_potential
 from arrayff.io.export import export, read_parameters_json
 
 torch = pytest.importorskip("torch")
 
 TESTS = pathlib.Path(__file__).parent
-FFIELD = TESTS / "data" / "reaxff" / "ffield.reax.cho"
-NBMO = TESTS / "data" / "uf3" / "NbMo_test.uf3"
-MEAM_DIR = TESTS / 'data' / 'meam'
+FFIELD = resolve_potential("ffield.reax.cho", "reaxff")
+NBMO = TESTS / "test_uf3.uf3"
+MEAM_DIR = data_dir("meam")
 
 
 def _nudge(module) -> None:

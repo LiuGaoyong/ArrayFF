@@ -16,7 +16,6 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from arrayff.core.atoms import atoms_to_arrays
 from arrayff.core.dispatch import do, dtype_of, segment_sum, to_backend
 from arrayff.core.tree import static_field
 
@@ -77,17 +76,22 @@ class System:
         dtype: Any = None,
         device: Any = None,
     ) -> System:
-        positions, numbers, cell, _ = atoms_to_arrays(
-            atoms, backend, dtype, device
-        )
         elements, species = np.unique(
             np.asarray(atoms.numbers, dtype=np.int64), return_inverse=True
         )
         options = dict(dtype=dtype, device=device)
+        positions = to_backend(
+            np.asarray(atoms.positions, dtype=np.float64), backend, **options
+        )
+        cell = to_backend(
+            np.asarray(atoms.cell.array, dtype=np.float64).reshape(1, 3, 3),
+            backend,
+            **options,
+        )
         return cls(
             positions=positions,
             species=to_backend(species.astype(np.int64), backend, **options),
-            cell=do("reshape", cell, (1, 3, 3)),
+            cell=cell,
             elements=elements,
             pbc=np.asarray(atoms.pbc, dtype=bool).reshape(1, 3),
         )
@@ -167,11 +171,8 @@ def lattice_shift(shift: Any, system: System, atom_index: Any) -> Any:
     shift = do("astype", shift, dtype_of(system.positions))
     padded = len(shift.shape) == 3
     if system.n_graphs == 1:
-        cell = system.cell[0]
-        if padded:
-            return do("einsum", "nmk,kl->nml", shift, cell)
-        return do("einsum", "ek,kl->el", shift, cell)
+        return do("matmul", shift, system.cell[0])
     cells = system.cell[system.batch[atom_index]]
     if padded:
-        return do("einsum", "nmk,nkl->nml", shift, cells)
-    return do("einsum", "ek,ekl->el", shift, cells)
+        return do("matmul", shift, cells)
+    return do("matmul", shift[:, None, :], cells)[:, 0, :]

@@ -16,9 +16,11 @@ from arrayff.core.dispatch import do
 
 __all__ = [
     "MIXERS",
+    "Buckingham",
     "GeneralizedLJ",
     "Morse",
     "PairForm",
+    "ZBL",
 ]
 
 
@@ -54,7 +56,7 @@ class PairForm(abc.ABC):
         """Combine per-species parameters into per-pair parameters."""
         rules = rules or {}
         mixed: dict[str, Any] = {}
-        for name in self.param_names:
+        for name in first:
             rule = rules.get(name, self.default_mixing.get(name, "arithmetic"))
             try:
                 mixer = MIXERS[rule]
@@ -72,6 +74,12 @@ class PairForm(abc.ABC):
     @abc.abstractmethod
     def d_energy_dr(self, r: Any, params: dict[str, Any]) -> Any:
         """Return the analytic derivative ``d energy / d r``."""
+
+    def energy_and_derivative(
+        self, r: Any, params: dict[str, Any]
+    ) -> tuple[Any, Any]:
+        """Return ``(energy, d energy / d r)`` together."""
+        return self.energy(r, params), self.d_energy_dr(r, params)
 
     def cutoff_energy(self, rc: Any, params: dict[str, Any]) -> Any:
         """Energy at the cutoff, used for the shifted convention."""
@@ -102,24 +110,38 @@ class GeneralizedLJ(PairForm):
         self.n = int(n)
         self.name = f"lj{m}-{n}"
 
+    def _powers(self, x: Any) -> tuple[Any, Any]:
+        if self.m == 12 and self.n == 6:
+            x2 = x * x
+            x6 = x2 * x2 * x2
+            return x6 * x6, x6
+        if self.m == 9 and self.n == 3:
+            x3 = x * x * x
+            return x3 * x3 * x3, x3
+        return x**self.m, x**self.n
+
     def energy(self, r: Any, params: dict[str, Any]) -> Any:
-        x = params["r0"] / r
+        xm, xn = self._powers(params["r0"] / r)
         prefactor = params["depth"]
         return prefactor * (
-            (self.n / (self.m - self.n)) * x**self.m
-            - (self.m / (self.m - self.n)) * x**self.n
+            (self.n / (self.m - self.n)) * xm
+            - (self.m / (self.m - self.n)) * xn
         )
 
     def d_energy_dr(self, r: Any, params: dict[str, Any]) -> Any:
-        x = params["r0"] / r
-        prefactor = params["depth"]
+        xm, xn = self._powers(params["r0"] / r)
         factor = self.m * self.n / (self.m - self.n)
-        return (
-            -prefactor
-            * (params["r0"] / (r * r))
-            * factor
-            * (x ** (self.m - 1) - x ** (self.n - 1))
-        )
+        return -params["depth"] * factor * (xm - xn) / r
+
+    def energy_and_derivative(
+        self, r: Any, params: dict[str, Any]
+    ) -> tuple[Any, Any]:
+        xm, xn = self._powers(params["r0"] / r)
+        depth = params["depth"]
+        inv_diff = 1.0 / (self.m - self.n)
+        val = depth * ((self.n * inv_diff) * xm - (self.m * inv_diff) * xn)
+        deriv = -depth * (self.m * self.n * inv_diff) * (xm - xn) / r
+        return val, deriv
 
 
 class Morse(PairForm):
@@ -145,3 +167,153 @@ class Morse(PairForm):
             * params["depth"]
             * (exponent - exponent * exponent)
         )
+
+    def energy_and_derivative(
+        self, r: Any, params: dict[str, Any]
+    ) -> tuple[Any, Any]:
+        exponent = do("exp", -params["a"] * (r - params["r0"]))
+        exp2 = exponent * exponent
+        depth = params["depth"]
+        val = depth * (exp2 - 2.0 * exponent)
+        deriv = 2.0 * params["a"] * depth * (exponent - exp2)
+        return val, deriv
+
+
+class Buckingham(PairForm):
+    r"""Buckingham potential ``A * exp(-r / rho) - C / r^6``."""
+
+    name = "buck"
+    param_names = ("A", "rho", "C")
+    default_mixing = {
+        "A": "geometric",
+        "rho": "arithmetic",
+        "C": "geometric",
+    }
+
+    def energy(self, r: Any, params: dict[str, Any]) -> Any:
+        rep = params["A"] * do("exp", -r / params["rho"])
+        r2 = r * r
+        inv_r6 = 1.0 / (r2 * r2 * r2)
+        return rep - params["C"] * inv_r6
+
+    def d_energy_dr(self, r: Any, params: dict[str, Any]) -> Any:
+        rep = params["A"] * do("exp", -r / params["rho"])
+        r2 = r * r
+        inv_r7 = 1.0 / (r2 * r2 * r2 * r)
+        return -rep / params["rho"] + 6.0 * params["C"] * inv_r7
+
+    def energy_and_derivative(
+        self, r: Any, params: dict[str, Any]
+    ) -> tuple[Any, Any]:
+        rep = params["A"] * do("exp", -r / params["rho"])
+        r2 = r * r
+        inv_r6 = 1.0 / (r2 * r2 * r2)
+        c_inv_r6 = params["C"] * inv_r6
+        val = rep - c_inv_r6
+        deriv = -rep / params["rho"] + 6.0 * c_inv_r6 / r
+        return val, deriv
+
+
+#: LAMMPS ``metal`` units Coulomb constant (eV * Angstrom / e^2).
+ZBL_KE = 14.399645
+#: ZBL universal screening length prefactor (Angstrom).
+ZBL_A0 = 0.46850
+#: ZBL universal screening exponent on atomic number.
+ZBL_EXP = 0.23
+_ZBL_C = (0.18175, 0.50986, 0.28022, 0.02817)
+_ZBL_D = (3.19980, 0.94229, 0.40290, 0.20162)
+
+
+class ZBL(PairForm):
+    r"""Ziegler-Biersack-Littmark universal screened nuclear repulsion.
+
+    Matches LAMMPS ``pair_style zbl inner outer``: an additive polynomial
+    switch over ``[inner, outer]`` drives the energy, first derivative and
+    second derivative smoothly to zero at ``outer``.
+    """
+
+    name = "zbl"
+    param_names = ("pref", "inv_a")
+    default_mixing: dict[str, str] = {}
+
+    def __init__(self, inner: float, outer: float) -> None:
+        if not 0.0 < inner < outer:
+            raise ValueError(
+                f"ZBL requires 0 < inner < outer, got {inner}, {outer}"
+            )
+        self.inner = float(inner)
+        self.outer = float(outer)
+
+    @staticmethod
+    def _raw_terms(
+        r: Any, pref: Any, inv_a: Any
+    ) -> tuple[Any, Any, Any]:
+        inv_r = 1.0 / r
+        inv_r2 = inv_r * inv_r
+        phi: Any = 0.0
+        dphi: Any = 0.0
+        d2phi: Any = 0.0
+        for ci, di in zip(_ZBL_C, _ZBL_D):
+            k = di * inv_a
+            term = ci * do("exp", -k * r)
+            phi = phi + term
+            dphi = dphi - k * term
+            d2phi = d2phi + (k * k) * term
+        e = pref * phi * inv_r
+        de = pref * (dphi * inv_r - phi * inv_r2)
+        d2e = pref * (
+            d2phi * inv_r - 2.0 * dphi * inv_r2 + 2.0 * phi * inv_r2 * inv_r
+        )
+        return e, de, d2e
+
+    def _switch_coeffs(
+        self, pref: Any, inv_a: Any
+    ) -> tuple[Any, Any, Any]:
+        delta = self.outer - self.inner
+        ec, dec, d2ec = self._raw_terms(self.outer, pref, inv_a)
+        a_coef = (-3.0 * dec + delta * d2ec) / (delta * delta)
+        b_coef = (2.0 * dec - delta * d2ec) / (delta * delta * delta)
+        c_coef = (
+            -ec + 0.5 * delta * dec - (delta * delta / 12.0) * d2ec
+        )
+        return a_coef, b_coef, c_coef
+
+    def energy_and_derivative(
+        self, r: Any, params: dict[str, Any]
+    ) -> tuple[Any, Any]:
+        pref = params["pref"]
+        inv_a = params["inv_a"]
+        e, de, _ = self._raw_terms(r, pref, inv_a)
+        if "a_coef" in params:
+            a_coef = params["a_coef"]
+            b_coef = params["b_coef"]
+            c_coef = params["c_coef"]
+        else:
+            a_coef, b_coef, c_coef = self._switch_coeffs(pref, inv_a)
+        t = do("where", r > self.inner, r - self.inner, 0.0)
+        t2 = t * t
+        t3 = t2 * t
+        val = e + (a_coef / 3.0) * t3 + (b_coef / 4.0) * (t3 * t) + c_coef
+        deriv = de + a_coef * t2 + b_coef * t3
+        return val, deriv
+
+    def energy(self, r: Any, params: dict[str, Any]) -> Any:
+        pref = params["pref"]
+        inv_a = params["inv_a"]
+        phi: Any = 0.0
+        for ci, di in zip(_ZBL_C, _ZBL_D):
+            phi = phi + ci * do("exp", -(di * inv_a) * r)
+        e = pref * phi / r
+        if "a_coef" in params:
+            a_coef = params["a_coef"]
+            b_coef = params["b_coef"]
+            c_coef = params["c_coef"]
+        else:
+            a_coef, b_coef, c_coef = self._switch_coeffs(pref, inv_a)
+        t = do("where", r > self.inner, r - self.inner, 0.0)
+        t3 = t * t * t
+        return e + (a_coef / 3.0) * t3 + (b_coef / 4.0) * (t3 * t) + c_coef
+
+    def d_energy_dr(self, r: Any, params: dict[str, Any]) -> Any:
+        _, deriv = self.energy_and_derivative(r, params)
+        return deriv

@@ -1,0 +1,44 @@
+# Fine-tune ReaxFF for Si from bundled ffield.reax.cho via element_map (TOML config)
+
+[model]
+spec = "reaxff"
+species = [14]
+
+[model.reaxff]
+ffield = "ffield.reax.cho"
+charges = "none"
+trainable = ["atom", "bond", "angle"]
+element_map = { C = "Si" }
+
+[data]
+train = "data/si_train.extxyz"
+valid = "data/si_valid.extxyz"
+energy_shift = "auto"
+
+[loss]
+type = "huber"
+huber_delta = 0.1
+energy = 1.0
+forces = 10.0
+stress = 0.0
+
+[train]
+optimizer = "adam"
+lr = 5e-4
+epochs = 1000
+batch_size = 2
+grad_clip = 5.0
+ema_decay = 0.995
+scheduler = "plateau"
+scheduler_factor = 0.6
+scheduler_patience = 5
+min_lr = 1e-6
+early_stopping_lr = 1e-6
+monitor = "loss"
+min_delta = 1e-3
+patience = 20
+seed = 42
+
+[output]
+dir = "runs/reaxff_finetune"
+export = "Si_reaxff_finetuned.ffield"

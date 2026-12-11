@@ -9,7 +9,8 @@ the parameters inside the kernel, so it follows them during training.
 from __future__ import annotations
 
 import dataclasses as dc
-import math
+import pathlib
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -18,7 +19,7 @@ from torch import nn
 
 from arrayff.io.meam_library import MEAMElement, MEAMFile
 from arrayff.models._torch import TorchPotential
-from arrayff.models.meam.meam import _CMAX, _CMIN, MEAM
+from arrayff.models.meam.meam import _CMAX, _CMIN, MEAM, _nearest_factor
 
 __all__ = ["MEAMTorch", "TRAINABLE"]
 
@@ -36,15 +37,6 @@ TRAINABLE = (
 )
 #: Groups that must stay positive; they are stored as logarithms.
 _POSITIVE = ("alpha", "esub", "asub", "re", "rozero")
-
-
-def _nearest_factor(lattice: str) -> float:
-    """``re / alat`` of the reference lattice."""
-    if lattice == "fcc":
-        return 1.0 / math.sqrt(2.0)
-    if lattice == "bcc":
-        return math.sqrt(3.0) / 2.0
-    raise NotImplementedError(f"MEAM lattice {lattice!r} is not implemented")
 
 
 class MEAMTorch(MEAM, TorchPotential):
@@ -65,11 +57,12 @@ class MEAMTorch(MEAM, TorchPotential):
 
     def __init__(
         self,
-        library: str,
-        meam: str | None = None,
+        library: str | pathlib.Path,
+        meam: str | pathlib.Path | None = None,
         elements: tuple[str, ...] | list[str] = ("Cu",),
         *,
         trainable: tuple[str, ...] | list[str] = TRAINABLE,
+        element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -81,7 +74,13 @@ class MEAMTorch(MEAM, TorchPotential):
             )
         nn.Module.__init__(self)
         MEAM.__init__(
-            self, library, meam, elements, backend="torch", dtype=dtype
+            self,
+            library,
+            meam,
+            elements,
+            backend="torch",
+            dtype=dtype,
+            element_map=element_map,
         )
         self.trainable_groups = tuple(trainable)
         if {"cmin", "cmax"} & set(self.trainable_groups):
@@ -146,7 +145,7 @@ class MEAMTorch(MEAM, TorchPotential):
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
         params = dict(MEAM.element_parameters(self, elements))
-        slots = [self._slot[int(z)] for z in elements]
+        slots = [self._slot_of(int(z)) for z in elements]
         index = torch.as_tensor(slots, device=self._placement.device)
         for name in ("alpha", "beta", "esub", "asub", "re", "rozero"):
             params[name] = self._value(name)[index]

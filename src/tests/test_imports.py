@@ -41,7 +41,7 @@ def test_numpy_dispatch_without_autoray():
         "assert dispatch.ar is None\n"
         "atoms = bulk('Cu', 'fcc', a=3.6, cubic=True).repeat((2, 2, 2))\n"
         "atoms.rattle(0.02, seed=1)\n"
-        "for calc in (EMT(), LennardJones()):\n"
+        "for calc in (EMT(backend='numpy'), LennardJones(backend='numpy')):\n"
         "    out = calc.evaluate(atoms, properties=('energy', 'forces',"
         " 'stress'))\n"
         "    print(repr(out['energy']), out['forces'].tolist(),"

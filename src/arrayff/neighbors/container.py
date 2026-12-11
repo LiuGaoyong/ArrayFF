@@ -70,6 +70,12 @@ class Neighbors:
             cell=np.asarray(to_numpy(system.cell), dtype=float),
             elements=system.elements,
             pbc=system.pbc,
+            batch=(
+                None
+                if system.batch is None
+                else np.asarray(to_numpy(system.batch), dtype=int)
+            ),
+            n_graphs=system.n_graphs,
         )
         table = _numpy_table(self.pairs)
         view = pair_view(geometry, table)

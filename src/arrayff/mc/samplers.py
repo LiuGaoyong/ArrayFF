@@ -172,7 +172,6 @@ class MonteCarlo(Dynamics):
             self._pending_forces = np.asarray(result["forces"], dtype=float)
             return float(result["energy"]) - self.energy
         if self._local.applies(move):
-            self._local.ensure(self.atoms)
             delta = self._local.try_delta(self.atoms, move, trial)
             if delta is not None:
                 self._used_local = True
@@ -256,10 +255,13 @@ class MonteCarlo(Dynamics):
         while self.nsteps < self.max_steps:
             self.step()
             self.nsteps += 1
-            self._sync_calc()
+            if self.observers:
+                self._sync_calc()
             self.log()
             self.call_observers()
             yield self.nsteps >= self.max_steps
+        if not self.observers:
+            self._sync_calc()
 
     def run(
         self,

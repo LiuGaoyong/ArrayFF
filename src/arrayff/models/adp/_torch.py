@@ -1,0 +1,149 @@
+"""Trainable PyTorch module for Angular Dependent Potential (ADP)."""
+
+from __future__ import annotations
+
+import pathlib
+from collections.abc import Mapping
+from typing import Any
+
+import numpy as np
+import torch
+from torch import nn
+
+from arrayff.io.adp import ADPTable
+from arrayff.models._torch import TorchPotential
+from arrayff.models.adp.adp import ADP
+from arrayff.models.eam._torch import _torch_spline_coefficients
+
+__all__ = ["ADPTorch"]
+
+
+class ADPTorch(ADP, TorchPotential):
+    """Trainable PyTorch module for tabulated ADP potentials."""
+
+    def __init__(
+        self,
+        potential: str | pathlib.Path | ADPTable = "AlCu.adp",
+        cutoff: float | None = None,
+        *,
+        max_neighbors: int | None = None,
+        builder: str = "auto",
+        skin: float = 0.5,
+        element_map: Mapping[int | str, int | str] | None = None,
+        dtype: torch.dtype = torch.float64,
+        device: Any = None,
+    ) -> None:
+        nn.Module.__init__(self)
+        ADP.__init__(
+            self,
+            potential,
+            cutoff,
+            backend="torch",
+            dtype=dtype,
+            max_neighbors=max_neighbors,
+            builder=builder,
+            skin=skin,
+            element_map=element_map,
+        )
+        self.elements = [int(z) for z in self.table.z]
+        self.embedded_param = nn.Parameter(
+            torch.as_tensor(
+                np.array(self.table.embedded, dtype=float), dtype=dtype
+            )
+        )
+        self.density_param = nn.Parameter(
+            torch.as_tensor(
+                np.array(self.table.density, dtype=float), dtype=dtype
+            )
+        )
+        self.rphi_param = nn.Parameter(
+            torch.as_tensor(np.array(self.table.rphi, dtype=float), dtype=dtype)
+        )
+        self.u_param = nn.Parameter(
+            torch.as_tensor(np.array(self.table.u, dtype=float), dtype=dtype)
+        )
+        self.w_param = nn.Parameter(
+            torch.as_tensor(np.array(self.table.w, dtype=float), dtype=dtype)
+        )
+        end_mask = np.ones(self.table.nr, dtype=float)
+        end_mask[-1] = 0.0
+        self.register_buffer(
+            "_cutoff_mask", torch.as_tensor(end_mask, dtype=dtype)
+        )
+        self._init_placement(dtype, device)
+
+    def _effective_tables(
+        self,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+    ]:
+        emb = self.embedded_param
+        den = self.density_param * self._cutoff_mask[None, :]
+        rphi = (
+            0.5
+            * (self.rphi_param + self.rphi_param.transpose(0, 1))
+            * self._cutoff_mask[None, None, :]
+        )
+        u = (
+            0.5
+            * (self.u_param + self.u_param.transpose(0, 1))
+            * self._cutoff_mask[None, None, :]
+        )
+        w = (
+            0.5
+            * (self.w_param + self.w_param.transpose(0, 1))
+            * self._cutoff_mask[None, None, :]
+        )
+        return emb, den, rphi, u, w
+
+    def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
+        mapped = self._map_elements(elements)
+        index = [self.table.index_of(int(z)) for z in mapped]
+        size = len(elements)
+        idx = torch.as_tensor(
+            index, dtype=torch.long, device=self._placement.device
+        )
+        emb, den, rphi, u, w = self._effective_tables()
+        dr, drho = self.table.dr, self.table.drho
+
+        def sel_pair(t: torch.Tensor) -> torch.Tensor:
+            return (
+                t.index_select(0, idx)
+                .index_select(1, idx)
+                .reshape(size * size, -1)
+            )
+
+        return {
+            "size": size,
+            "embedded": _torch_spline_coefficients(
+                emb.index_select(0, idx), drho
+            ),
+            "density": _torch_spline_coefficients(den.index_select(0, idx), dr),
+            "rphi": _torch_spline_coefficients(sel_pair(rphi), dr),
+            "u": _torch_spline_coefficients(sel_pair(u), dr),
+            "w": _torch_spline_coefficients(sel_pair(w), dr),
+            "nr": self.table.nr,
+            "dr": dr,
+            "nrho": self.table.nrho,
+            "drho": drho,
+        }
+
+    def as_parameters(self) -> ADPTable:
+        emb, den, rphi, u, w = self._effective_tables()
+        return ADPTable(
+            elements=self.table.elements,
+            z=np.array(self.table.z, dtype=int),
+            nrho=self.table.nrho,
+            drho=self.table.drho,
+            nr=self.table.nr,
+            dr=self.table.dr,
+            cutoff=self.cutoff,
+            embedded=emb.detach().cpu().numpy().copy(),
+            density=den.detach().cpu().numpy().copy(),
+            rphi=rphi.detach().cpu().numpy().copy(),
+            u=u.detach().cpu().numpy().copy(),
+            w=w.detach().cpu().numpy().copy(),
+        )
+
+    def forward(self, atoms: Any) -> torch.Tensor:
+        return self.energy_tensor(atoms)
