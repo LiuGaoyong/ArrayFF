@@ -1,4 +1,4 @@
-"""MEAM with reference-structure pair potentials and elliptical screening.
+"""MEAM (1NN and 2NN) with reference-structure pair potentials and screening.
 
 The kernel runs on the cached pair table and on the
 :class:`~arrayff.neighbors._manybody.TripletList` built from it, and goes
@@ -8,15 +8,12 @@ stay differentiable in the parameters; ``method="autodiff"`` differentiates
 the energy instead.  Per-atom energies are the embedding energy plus half of
 every screened pair.
 
-* ``rho^(0..3)`` partial densities and ``G(Gamma)`` follow LAMMPS
-  ``pair_style meam`` (``ibar`` and ``augt1``).  ``t`` of the centre atom
-  is used for ``Gamma``.
-* The pair potential is the one implied by the fcc / bcc reference crystal
-  of the centre atom: an atom with ``Z`` neighbours at ``r`` has the Rose
-  energy.
-* ``S_ij`` multiplies ``s_ijk`` over every third atom ``k`` inside the
-  ellipse ``C = Cmax``.  ``k`` lies within ``sqrt(ebound) * r_ij`` of both
-  ends, so the table radius is ``rc * sqrt(max ebound)``.
+Supports:
+* 1NN and 2NN (``nn2=1``) reference-crystal pair potentials (Lee & Baskes);
+* Reference lattices ``fcc``, ``bcc``, ``hcp``, ``dia``, ``sc``, ``dim``,
+  ``b1``, ``b2``, ``l12`` (pure elements and binary alloy reference pairs);
+* ``erose_form`` (0, 1, 2) with ``attrac`` / ``repuls`` anharmonic terms;
+* ``ialloy`` (0, 1, 2) angular weighting, ``augt1`` and ``ibar`` (0/1/3/4/-5).
 """
 
 from __future__ import annotations
@@ -29,6 +26,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 from ase import Atoms
+from ase.data import chemical_symbols
 
 from arrayff.core.dispatch import do, segment_sum
 from arrayff.core.system import System, graph_sum, graph_volume
@@ -47,57 +45,119 @@ __all__ = ["MEAM"]
 
 _CMIN = 2.0
 _CMAX = 2.8
+#: Number of 2NN recursion terms matching LAMMPS ``meam_setup_done.cpp``.
+_NN2_TERMS = 10
 
 
-def _units(lattice: str) -> np.ndarray:
-    """Unit vectors to the nearest neighbours of the reference lattice."""
-    if lattice == "fcc":
-        vectors = []
-        for axis in range(3):
-            for left in (-1.0, 1.0):
-                for right in (-1.0, 1.0):
-                    vector = np.zeros(3)
-                    vector[(axis + 1) % 3] = left
-                    vector[(axis + 2) % 3] = right
-                    vectors.append(vector / math.sqrt(2.0))
-        return np.asarray(vectors)
-    if lattice == "bcc":
-        return np.array(
-            [
-                [sx, sy, sz]
-                for sx in (-1.0, 1.0)
-                for sy in (-1.0, 1.0)
-                for sz in (-1.0, 1.0)
-            ]
-        ) / math.sqrt(3.0)
-    raise NotImplementedError(f"MEAM lattice {lattice!r} is not implemented")
+@dc.dataclass(frozen=True)
+class _LatticeSpec:
+    """Geometric constants of a MEAM reference crystal."""
+
+    re_factor: float  # re / alat
+    z1: float
+    z2: float
+    a2: float  # r2 / r1
+    cref: float  # screening ellipse parameter C for 2NN atoms
+    nscr: int  # number of 1NN atoms screening each 2NN bond
+    s1: float
+    s2: float
+    s3: float
+
+
+_LATTICE_SPECS: dict[str, _LatticeSpec] = {
+    "fcc": _LatticeSpec(
+        1.0 / math.sqrt(2.0), 12.0, 6.0, math.sqrt(2.0), 1.0, 4, 0.0, 0.0, 0.0
+    ),
+    "bcc": _LatticeSpec(
+        math.sqrt(3.0) / 2.0,
+        8.0,
+        6.0,
+        2.0 / math.sqrt(3.0),
+        2.0,
+        4,
+        0.0,
+        0.0,
+        0.0,
+    ),
+    "hcp": _LatticeSpec(
+        1.0, 12.0, 6.0, math.sqrt(2.0), 1.0, 4, 0.0, 0.0, 1.0 / 3.0
+    ),
+    "dia": _LatticeSpec(
+        math.sqrt(3.0) / 4.0,
+        4.0,
+        12.0,
+        math.sqrt(8.0 / 3.0),
+        0.5,
+        1,
+        0.0,
+        0.0,
+        32.0 / 9.0,
+    ),
+    "sc": _LatticeSpec(1.0, 6.0, 12.0, math.sqrt(2.0), 1.0, 2, 0.0, 0.0, 0.0),
+    "dim": _LatticeSpec(1.0, 1.0, 0.0, 1.0, 2.0, 0, 1.0, 2.0 / 3.0, 0.4),
+    "b1": _LatticeSpec(0.5, 6.0, 12.0, math.sqrt(2.0), 1.0, 2, 0.0, 0.0, 0.0),
+    "b2": _LatticeSpec(
+        math.sqrt(3.0) / 2.0,
+        8.0,
+        6.0,
+        2.0 / math.sqrt(3.0),
+        2.0,
+        4,
+        0.0,
+        0.0,
+        0.0,
+    ),
+    "l12": _LatticeSpec(
+        1.0 / math.sqrt(2.0), 12.0, 6.0, math.sqrt(2.0), 1.0, 4, 0.0, 0.0, 0.0
+    ),
+}
+
+
+def _lattice_spec(lattice: str) -> _LatticeSpec:
+    key = lattice.lower()
+    if key not in _LATTICE_SPECS:
+        raise NotImplementedError(
+            f"MEAM lattice {lattice!r} is not implemented"
+        )
+    return _LATTICE_SPECS[key]
+
+
+def _nearest_factor(lattice: str) -> float:
+    """``re / alat`` of the reference lattice."""
+    return _lattice_spec(lattice).re_factor
 
 
 def _nearest(element: MEAMElement) -> float:
-    if element.lattice == "fcc":
-        return element.alat / math.sqrt(2.0)
-    if element.lattice == "bcc":
-        return element.alat * math.sqrt(3.0) / 2.0
-    raise NotImplementedError(element.lattice)
+    return element.alat * _nearest_factor(element.lattice)
 
 
 def _shell_sums(lattice: str) -> tuple[float, float, float]:
-    """``(s1, s2, s3)``: angular sums of the reference shell.
+    """``(s1, s2, s3)``: angular sums of the reference shell."""
+    spec = _lattice_spec(lattice)
+    return spec.s1, spec.s2, spec.s3
 
-    For equal weights ``w`` on every neighbour the partial densities are
-    ``rho_l = w_l^2 * s_l``.
-    """
-    units = _units(lattice)
-    first = units.sum(axis=0)
-    second = units.T @ units
-    third = np.einsum("ja,jb,jc->abc", units, units, units)
-    s1 = float(first @ first)
-    s2 = float(np.sum(second**2) - len(units) ** 2 / 3.0)
-    s3 = float(np.sum(third**2) - 0.6 * s1)
-    return s1, s2, s3
+
+def _fcut_scalar(x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    tail = 1.0 - x
+    inner = 1.0 - tail * tail * tail * tail
+    return inner * inner
+
+
+def _screen_2nn(cref: float, nscr: int, cmin: float, cmax: float) -> float:
+    """Reference-crystal 2NN screening factor ``S_2nn``."""
+    if nscr <= 0 or cmax <= cmin:
+        return 0.0
+    s = _fcut_scalar((cref - cmin) / (cmax - cmin))
+    return float(s**nscr)
 
 
 def _ebound(cmax: float) -> float:
+    if cmax <= 2.0:
+        return 1.0
     return cmax * cmax / (4.0 * (cmax - 1.0))
 
 
@@ -108,29 +168,15 @@ def _prune_triplets(
     bound: float,
     margin: float,
 ) -> TripletList:
-    """Drop the triplets whose ``s_ijk`` cannot matter (numpy, build time).
-
-    A triplet carries the bond ``i -> first`` screened by ``second`` and
-    the bond ``i -> second`` screened by ``first``.  One direction is dead
-    while its bond is at least ``rc`` long (``fc = dfc = 0`` multiply every
-    use of that ``S_ij``) or a screening distance squared exceeds
-    ``bound * r_ij^2`` (``s_ijk = 1``, all slopes 0, see
-    :func:`_switch_terms`).  A triplet goes when both directions are dead
-    for every distance within ``margin`` (the Verlet skin) of today's, so
-    the pruned table stays exact while the neighbour cache reuses it.
-    """
+    """Drop the triplets whose ``s_ijk`` cannot matter (numpy, build time)."""
     if len(triplets) == 0:
         return triplets
     first = np.asarray(triplets.edge_first)
     second = np.asarray(triplets.edge_second)
-    # Relative slack for rounding (also in float32 kernels); errs on keep.
     slack = 1e-4
     length = np.sqrt(np.einsum("ij,ij->i", vectors, vectors))
-    # Per edge: can it be a bond inside rc, and the distance beyond which
-    # a third atom is outside its ellipse (``far`` is ``d > reach``).
     near = length - margin < rc * (1.0 + slack)
     if math.isinf(bound):
-        # No ellipse test: only ``rc`` decides, so skip the gap distances.
         index = np.flatnonzero(near[first] | near[second])
         if len(index) == len(first):
             return triplets
@@ -163,21 +209,10 @@ def _take_triplets(triplets: TripletList, index: np.ndarray) -> TripletList:
 
 
 # -- kernels (backend agnostic, ``do`` only) ---------------------------------
-# A single forward pass.  Each ``*_terms`` helper returns its value together
-# with the hand-written derivative the closed-form forces need, or ``None``
-# in place of the derivative when ``slopes=False`` (energies and the
-# autodiff path).  :func:`_meam_terms` chains them (embedding -> partial
-# densities -> edge weights and unit vectors, pair term, cutoff, and the
-# screening factors of every triplet); ``per_atom_energy`` and ``analytic``
-# both call it, so the energy has one source.
 
 
 def _cutoff_terms(r, rc, delr, slopes=True) -> tuple[Any, Any]:
-    """``fc`` and ``d fc / dr``.
-
-    ``fc`` is 1 below ``rc - delr``, ``(1 - (1 - x)^4)^2`` across, 0 beyond
-    ``rc``.
-    """
+    """``fc`` and ``d fc / dr``."""
     x = (rc - r) / delr
     live = (x > 0.0) & (x < 1.0)
     x = do("where", x < 0.0, x * 0.0, do("where", x > 1.0, x * 0.0 + 1.0, x))
@@ -190,10 +225,7 @@ def _cutoff_terms(r, rc, delr, slopes=True) -> tuple[Any, Any]:
 
 
 def _g_terms(gamma, ibar, choices, slopes=True) -> tuple[Any, Any]:
-    """``G(Gamma)`` for every ``ibar`` form present and ``dG / dGamma``.
-
-    The forms follow the LAMMPS docs.
-    """
+    """``G(Gamma)`` for every ``ibar`` form present and ``dG / dGamma``."""
 
     def one(value: int) -> tuple[Any, Any]:
         if value in (0, 4):
@@ -208,7 +240,13 @@ def _g_terms(gamma, ibar, choices, slopes=True) -> tuple[Any, Any]:
             g = do("exp", 0.5 * gamma)
             return g, (0.5 * g if slopes else None)
         if value == 3:
-            decay = do("exp", -gamma)
+            arg = do(
+                "where",
+                -gamma > 100.0,
+                gamma * 0.0 + 100.0,
+                do("where", -gamma < -100.0, gamma * 0.0 - 100.0, -gamma),
+            )
+            decay = do("exp", arg)
             denominator = 1.0 + decay
             if not slopes:
                 return 2.0 / denominator, None
@@ -246,9 +284,8 @@ def _g(gamma: Any, ibar: Any, choices: tuple[int, ...]) -> Any:
 def _background_terms(
     rho0, rho1, rho2, rho3, t, ibar, choices, slopes=True
 ) -> tuple[Any, Any, Any]:
-    """``rho0 G(Gamma)`` (zero where there is no density) and its
-    derivatives in ``rho0`` and in ``rho1`` .. ``rho3``."""
-    occupied = rho0 > 0.0
+    """``rho0 G(Gamma)`` and its derivatives in ``rho0`` and ``rho1..3``."""
+    occupied = rho0 > 1e-30
     safe = do("where", occupied, rho0, rho0 * 0.0 + 1.0)
     gamma = (t[..., 1] * rho1 + t[..., 2] * rho2 + t[..., 3] * rho3) / (
         safe * safe
@@ -279,34 +316,83 @@ def _embedding_terms(
     return value, slope
 
 
+def _rose_terms(
+    r, re, alpha, esub, attrac, repuls, erose_form, slopes=True
+) -> tuple[Any, Any]:
+    """Universal Rose equation of state and ``d E_u / d r``."""
+    rr = r / re
+    astar = alpha * (rr - 1.0)
+    decay = do("exp", -astar)
+    d = do("where", astar < 0.0, repuls, attrac)
+    a2 = astar * astar
+    a3 = a2 * astar
+    if erose_form == 2:
+        poly = 1.0 + astar + d * a3
+        val = -esub * poly * decay
+        if not slopes:
+            return val, None
+        dpoly_da = 1.0 + 3.0 * d * a2
+        dval = -esub * (dpoly_da - poly) * decay * (alpha / re)
+        return val, dval
+    # erose_form == 0 (default) or 1
+    inv_rr = 1.0 / rr
+    a3_term = d * a3 * inv_rr
+    poly = 1.0 + astar + a3_term
+    val = -esub * poly * decay
+    if not slopes:
+        return val, None
+    da_dr = alpha / re
+    dpoly_dr = da_dr + d * (
+        3.0 * a2 * da_dr * inv_rr - a3 * (inv_rr * inv_rr / re)
+    )
+    dval = -esub * (dpoly_dr - poly * da_dr) * decay
+    return val, dval
+
+
 def _shell_terms(
     r, species, params, rc, delr, choices, slopes=True, cutoff=None
 ) -> tuple[Any, Any]:
-    """Background density of the reference shell of ``species`` at ``r``,
-    and its derivative in ``r``."""
+    """Background density of the pure-element reference crystal at ``r``.
+
+    Follows LAMMPS ``meam_setup_done.cpp``: no pair cutoff ``fc`` enters the
+    reference crystal density, and when ``nn2`` is active the 2NN shell
+    ``z2 * s2nn * rho0(a2 * r)`` is included.
+    """
     re = params["re"][species]
     rozero = params["rozero"][species]
     beta = params["beta"][species]
-    fc, dfc = _cutoff_terms(r, rc, delr, slopes) if cutoff is None else cutoff
     scaled = r / re - 1.0
     z = params["z"][species]
-    if params.get("zero_angular_ref", False):
-        base0 = rozero * do("exp", -beta[..., 0] * scaled)
-        value = z * base0 * fc
-        if not slopes:
-            return value, None
-        dw0 = base0 * (dfc - beta[..., 0] / re * fc)
-        return value, z * dw0
-    w, dw = [], []
-    for k in range(4):
-        base = rozero * do("exp", -beta[..., k] * scaled)
-        w.append(base * fc)
+    z2 = params["z2"][species]
+    a2 = params["a2"][species]
+    s2nn = params["s2nn"][species]
+    has_nn2 = bool(params.get("has_nn2", False))
+
+    base0 = rozero * do("exp", -beta[..., 0] * scaled)
+    rho0 = z * base0
+    drho0 = -z * (beta[..., 0] / re) * base0 if slopes else None
+    if has_nn2:
+        scaled2 = (a2 * r) / re - 1.0
+        base0_2 = rozero * do("exp", -beta[..., 0] * scaled2)
+        z2s = z2 * s2nn
+        rho0 = rho0 + z2s * base0_2
         if slopes:
-            dw.append(base * (dfc - beta[..., k] / re * fc))
+            drho0 = drho0 - z2s * (beta[..., 0] * a2 / re) * base0_2
+
+    if params.get("zero_angular_ref", False):
+        return rho0, drho0
+
+    w = [base0]
+    dw = [-(beta[..., 0] / re) * base0] if slopes else []
+    for k in range(1, 4):
+        base = rozero * do("exp", -beta[..., k] * scaled)
+        w.append(base)
+        if slopes:
+            dw.append(-(beta[..., k] / re) * base)
     sums = [params[name][species] for name in ("s1", "s2", "s3")]
     rho = [s * w[k + 1] ** 2 for k, s in enumerate(sums)]
     value, d0, dl = _background_terms(
-        z * w[0],
+        rho0,
         rho[0],
         rho[1],
         rho[2],
@@ -317,59 +403,299 @@ def _shell_terms(
     )
     if not slopes:
         return value, None
-    slope = d0 * z * dw[0]
+    slope = d0 * drho0
     for k, s in enumerate(sums):
         slope = slope + dl[k] * 2.0 * s * w[k + 1] * dw[k + 1]
     return value, slope
 
 
 def _reference_density(params, rc, delr, choices):
-    """``(S,)`` background density of each element's reference crystal.
+    """``(S,)`` equilibrium reference background density ``rho0_ref``.
 
-    It is the shell density at ``r = re``, computed from ``params`` so it
-    follows (and is differentiable in) ``re``, ``rozero``, ``beta``, ``t``.
+    Matches LAMMPS ``meam_setup_done.cpp``: ``rho0_re`` includes the 2NN shell
+    when active; for ``ibar <= 0`` ``rho_ref0 = rho0_re``, while for
+    ``ibar > 0`` it is multiplied by ``G(Gamma_ref)`` where ``Gamma_ref`` uses
+    the 1NN coordination ``Z1^2`` denominator.
     """
-    return _shell_terms(
-        params["re"], params["index"], params, rc, delr, choices, False
-    )[0]
+    rozero = params["rozero"]
+    z1 = params["z"]
+    rho0_re = z1 * rozero
+    if params.get("has_nn2", False):
+        a2 = params["a2"]
+        beta0 = params["beta"][..., 0]
+        rho0_re = rho0_re + (
+            params["z2"]
+            * params["s2nn"]
+            * rozero
+            * do("exp", -beta0 * (a2 - 1.0))
+        )
+    if params.get("zero_angular_ref", False):
+        return rho0_re
+    t = params["t"]
+    gam_ref = (
+        t[..., 1] * params["s1"]
+        + t[..., 2] * params["s2"]
+        + t[..., 3] * params["s3"]
+    ) / (z1 * z1)
+    g_ref = _g(gam_ref, params["ibar"], choices)
+    return do("where", params["ibar"] > 0, rho0_re * g_ref, rho0_re)
+
+
+def _psi_single_terms(
+    r, species, params, reference, rc, delr, choices, slopes=True
+) -> tuple[Any, Any]:
+    """``(2 / Z1) * (E_u(r) - F(rho_ref(r)))`` and its derivative in ``r``."""
+    rho, drho = _shell_terms(r, species, params, rc, delr, choices, slopes)
+    esub = params["esub"][species]
+    embedding, slope = _embedding_terms(
+        rho, reference, params["asub"][species], esub, slopes
+    )
+    rose, drose = _rose_terms(
+        r,
+        params["re"][species],
+        params["alpha"][species],
+        esub,
+        params["attrac_self"][species],
+        params["repuls_self"][species],
+        int(params.get("erose_form", 0)),
+        slopes,
+    )
+    factor = 2.0 / params["z"][species]
+    if not slopes:
+        return factor * (rose - embedding), None
+    return factor * (rose - embedding), factor * (drose - slope * drho)
 
 
 def _phi_terms(
     r, species, params, reference, rc, delr, choices, slopes=True, cutoff=None
 ) -> tuple[Any, Any]:
-    """Pair potential of the reference crystal of ``species`` and its
-    derivative in ``r``.
+    """Pure-element pair potential ``phi_{aa}(r)`` and ``d phi / d r``.
 
-    ``reference`` is the reference density of ``species`` (per entry).
+    When 2NN is enabled (``has_nn2=True``), evaluates the 11-term Lee & Baskes
+    series ``sum_{k=0}^{10} (-Z2 S_2nn / Z1)^k psi(a2^k r)``.
     """
-    rho, drho = _shell_terms(
-        r, species, params, rc, delr, choices, slopes, cutoff=cutoff
+    phi, dphi = _psi_single_terms(
+        r, species, params, reference, rc, delr, choices, slopes
     )
-    esub = params["esub"][species]
-    embedding, slope = _embedding_terms(
-        rho, reference, params["asub"][species], esub, slopes
+    if not params.get("has_nn2", False):
+        return phi, dphi
+    z1 = params["z"][species]
+    z2 = params["z2"][species]
+    a2 = params["a2"][species]
+    s2nn = params["s2nn"][species]
+    ratio = -(z2 * s2nn) / z1
+    scale_r = a2
+    weight = ratio
+    for _ in range(_NN2_TERMS):
+        rk = scale_r * r
+        pk, dpk = _psi_single_terms(
+            rk, species, params, reference, rc, delr, choices, slopes
+        )
+        phi = phi + weight * pk
+        if slopes:
+            dphi = dphi + (weight * scale_r) * dpk
+        scale_r = scale_r * a2
+        weight = weight * ratio
+    return phi, dphi
+
+
+def _alloy_shell_terms(
+    r,
+    centre,
+    neighbour,
+    z1,
+    z2,
+    a2,
+    s2_self,
+    s1_lat,
+    s2_lat,
+    s3_lat,
+    params,
+    choices,
+    slopes=True,
+) -> tuple[Any, Any]:
+    """Reference background density of ``centre`` in an AB reference crystal.
+
+    1NN shell consists of ``z1`` atoms of ``neighbour`` at ``r``; when 2NN is
+    active, the 2NN shell consists of ``z2 * s2_self`` atoms of ``centre`` at
+    ``a2 * r``.
+    """
+    re_n = params["re"][neighbour]
+    ro_n = params["rozero"][neighbour]
+    beta_n = params["beta"][neighbour]
+    sc_n = r / re_n - 1.0
+    base0_n = ro_n * do("exp", -beta_n[..., 0] * sc_n)
+    rho0 = z1 * base0_n
+    drho0 = -z1 * (beta_n[..., 0] / re_n) * base0_n if slopes else None
+
+    if params.get("has_nn2", False):
+        re_c = params["re"][centre]
+        ro_c = params["rozero"][centre]
+        beta0_c = params["beta"][centre][..., 0]
+        sc_c = (a2 * r) / re_c - 1.0
+        base0_c = ro_c * do("exp", -beta0_c * sc_c)
+        z2s = z2 * s2_self
+        rho0 = rho0 + z2s * base0_c
+        if slopes:
+            drho0 = drho0 - z2s * (beta0_c * a2 / re_c) * base0_c
+
+    w = [base0_n]
+    dw = [-(beta_n[..., 0] / re_n) * base0_n] if slopes else []
+    for k in range(1, 4):
+        bk = ro_n * do("exp", -beta_n[..., k] * sc_n)
+        w.append(bk)
+        if slopes:
+            dw.append(-(beta_n[..., k] / re_n) * bk)
+
+    sums = (s1_lat, s2_lat, s3_lat)
+    rho = [s * (w[k + 1] ** 2) for k, s in enumerate(sums)]
+    # In AB reference crystal, ialloy==0 averages over 1NN neighbours, so the
+    # centre's effective t in the AB reference lattice is the neighbour's t;
+    # ialloy==2 uses the centre's own t.
+    t_ref = (
+        params["t"][neighbour]
+        if int(params.get("ialloy", 0)) == 0
+        else params["t"][centre]
     )
-    re = params["re"][species]
-    alpha = params["alpha"][species]
-    astar = alpha * (r / re - 1.0)
-    decay = do("exp", -astar)
-    rose = -esub * (1.0 + astar) * decay
-    factor = 2.0 / params["z"][species]
+    value, d0, dl = _background_terms(
+        rho0,
+        rho[0],
+        rho[1],
+        rho[2],
+        t_ref,
+        params["ibar"][centre],
+        choices,
+        slopes,
+    )
     if not slopes:
-        return factor * (rose - embedding), None
-    drose = esub * alpha / re * astar * decay
-    return factor * (rose - embedding), factor * (drose - slope * drho)
+        return value, None
+    slope = d0 * drho0
+    for k, s in enumerate(sums):
+        slope = slope + dl[k] * 2.0 * s * w[k + 1] * dw[k + 1]
+    return value, slope
+
+
+def _phi_pair_terms(
+    r, centre, neighbour, params, reference, rc, delr, choices, slopes=True
+) -> tuple[Any, Any]:
+    """Pair potential ``phi_{ab}(r)`` for pure and alloy pairs."""
+    phi_same, dphi_same = _phi_terms(
+        r, centre, params, reference[centre], rc, delr, choices, slopes
+    )
+    if not params.get("has_alloy_pairs", False):
+        return phi_same, dphi_same
+
+    same = centre == neighbour
+    z1 = params["pair_z1"][centre, neighbour]
+    z2 = params["pair_z2"][centre, neighbour]
+    a2 = params["pair_a2"][centre, neighbour]
+    s2_c = params["pair_s2_a"][centre, neighbour]
+    s2_n = params["pair_s2_b"][centre, neighbour]
+    s1_l = params["pair_s1"][centre, neighbour]
+    s2_l = params["pair_s2"][centre, neighbour]
+    s3_l = params["pair_s3"][centre, neighbour]
+
+    rho_c, drho_c = _alloy_shell_terms(
+        r,
+        centre,
+        neighbour,
+        z1,
+        z2,
+        a2,
+        s2_c,
+        s1_l,
+        s2_l,
+        s3_l,
+        params,
+        choices,
+        slopes,
+    )
+    rho_n, drho_n = _alloy_shell_terms(
+        r,
+        neighbour,
+        centre,
+        z1,
+        z2,
+        a2,
+        s2_n,
+        s1_l,
+        s2_l,
+        s3_l,
+        params,
+        choices,
+        slopes,
+    )
+    emb_c, demb_c = _embedding_terms(
+        rho_c,
+        reference[centre],
+        params["asub"][centre],
+        params["esub"][centre],
+        slopes,
+    )
+    emb_n, demb_n = _embedding_terms(
+        rho_n,
+        reference[neighbour],
+        params["asub"][neighbour],
+        params["esub"][neighbour],
+        slopes,
+    )
+    rose_ab, drose_ab = _rose_terms(
+        r,
+        params["pair_re"][centre, neighbour],
+        params["pair_alpha"][centre, neighbour],
+        params["pair_ec"][centre, neighbour],
+        params["pair_attrac"][centre, neighbour],
+        params["pair_repuls"][centre, neighbour],
+        int(params.get("erose_form", 0)),
+        slopes,
+    )
+    inv_z1 = 1.0 / z1
+    phi_ab = inv_z1 * (2.0 * rose_ab - emb_c - emb_n)
+    dphi_ab = (
+        inv_z1 * (2.0 * drose_ab - demb_c * drho_c - demb_n * drho_n)
+        if slopes
+        else None
+    )
+
+    if params.get("has_nn2", False):
+        r2 = a2 * r
+        phi_cc, dphi_cc = _phi_terms(
+            r2, centre, params, reference[centre], rc, delr, choices, slopes
+        )
+        phi_nn, dphi_nn = _phi_terms(
+            r2,
+            neighbour,
+            params,
+            reference[neighbour],
+            rc,
+            delr,
+            choices,
+            slopes,
+        )
+        pref2 = 0.5 * z2 * inv_z1
+        phi_ab = phi_ab - pref2 * (s2_c * phi_cc + s2_n * phi_nn)
+        if slopes:
+            dphi_ab = dphi_ab - (pref2 * a2) * (s2_c * dphi_cc + s2_n * dphi_nn)
+
+    phi = do("where", same, phi_same, phi_ab)
+    if not slopes:
+        return phi, None
+    dphi = do("where", same, dphi_same, dphi_ab)
+    return phi, dphi
 
 
 def _switch_terms(xik, xjk, cmin, cmax, slopes=True) -> tuple[Any, Any, Any]:
-    """``s_ijk`` and its derivatives in ``xik`` and ``xjk``.
-
-    ``s_ijk`` is 1 outside the ellipse and the switch of ``C`` inside it.
-    """
+    """``s_ijk`` and its derivatives in ``xik`` and ``xjk``."""
     difference = xik - xjk
     square = difference * difference
     denominator = 1.0 - square
-    bound = cmax * cmax / (4.0 * (cmax - 1.0))
+    safe_cm = do("where", cmax > 2.0, cmax, cmax * 0.0 + 2.0)
+    bound = do(
+        "where",
+        cmax > 2.0,
+        safe_cm * safe_cm / (4.0 * (safe_cm - 1.0)),
+        cmax * 0.0 + 1.0,
+    )
     outside = (denominator <= 1e-8) | (xik > bound) | (xjk > bound)
     safe = do("where", outside, denominator * 0.0 + 1.0, denominator)
     numerator = 2.0 * (xik + xjk) - square - 1.0
@@ -394,8 +720,7 @@ def _switch_terms(xik, xjk, cmin, cmax, slopes=True) -> tuple[Any, Any, Any]:
 def _screening_terms(
     view, nbrs, species, params, slopes=True
 ) -> tuple[Any, Any]:
-    """``S_ij`` of every edge (1 when no third atom is near the bond), plus
-    the triplet terms its derivative needs (``None`` without slopes)."""
+    """``S_ij`` of every edge plus triplet derivative cache."""
     triplets = nbrs.triplets
     count = int(view.r.shape[0])
     if triplets is None or int(triplets.center.shape[0]) == 0:
@@ -413,7 +738,6 @@ def _screening_terms(
     s_first = species[triplets.first]
     s_second = species[triplets.second]
     cmin, cmax = params["cmin"], params["cmax"]
-    # Bond i->first screened by second, and bond i->second by first.
     one, a1, b1 = _switch_terms(
         r2 / r1,
         r12 / r1,
@@ -451,12 +775,7 @@ def _screening(view, nbrs, species, params):
 
 
 def _screening_gradient(g_screen, screen, terms, count):
-    """``(E, 3)`` gradient on the edge vectors through ``S_ij``.
-
-    ``g_screen`` is ``dE / dS`` per edge.  ``dS_ij / ds_ijk = S_ij / s_ijk``
-    (zero when ``S_ij = 0``); each ``s_ijk`` depends on the squared lengths
-    of ``i -> j``, ``i -> k`` and ``j -> k``, so it moves all three atoms.
-    """
+    """``(E, 3)`` gradient on the edge vectors through ``S_ij``."""
     (first, second, d_first, d_second, gap, r1, r2, r12), slopes = terms
     a1, b1, a2, b2, blocked, safe = slopes
     weight = g_screen * screen
@@ -476,11 +795,7 @@ def _screening_gradient(g_screen, screen, terms, count):
 
 
 def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
-    """``(energies (N,), dE / d(edge vector) (E, 3), pair view)``.
-
-    With ``derivatives=False`` the gradient is ``None`` and no slope is
-    computed; the energies are the same expressions either way.
-    """
+    """``(energies (N,), dE / d(edge vector) (E, 3), pair view)``."""
     species = system.species
     view = pair_view(system, nbrs.pairs)
     r = view.r
@@ -502,8 +817,6 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
     ux, uy, uz = unit[:, 0], unit[:, 1], unit[:, 2]
     uxx, uyy, uzz = ux * ux, uy * uy, uz * uz
     uxy, uxz, uyz = ux * uy, ux * uz, uy * uz
-    # Exploit total symmetry of u_a u_b (6 unique) and u_a u_b u_c (10 unique)
-    # to cut tensor2/tensor3 scatter-gather bandwidth by 33% / 63%.
     u2_sym = do("stack", [uxx, uyy, uzz, uxy, uxz, uyz], axis=-1)
     u3_sym = do(
         "stack",
@@ -553,12 +866,43 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
         + 6.0 * t3_sq[:, 9]
         - 0.6 * do("sum", linear3 * linear3, axis=-1)
     )
+
+    ialloy = int(params.get("ialloy", 0))
+    use_avg_t = params.get("has_alloy_pairs", False) and ialloy != 2
+    t_nb = params["t"][neighbour]
+    if use_avg_t:
+        occupied = rho0 > 0.0
+        safe_r0 = do("where", occupied, rho0, rho0 * 0.0 + 1.0)
+        if ialloy == 0:
+            t_num = view.to_atoms(w[0][:, None] * t_nb)
+            t_eff = do(
+                "where",
+                occupied[:, None],
+                t_num / safe_r0[:, None],
+                params["t"][species],
+            )
+            t_den_1 = None
+        else:
+            # ialloy == 1: sum(t_j^2 w0) / sum(t_j w0)
+            t_den_1 = view.to_atoms(w[0][:, None] * t_nb)
+            t_num_1 = view.to_atoms(w[0][:, None] * (t_nb * t_nb))
+            nonzero_d = do("abs", t_den_1) > 1e-30
+            safe_d = do("where", nonzero_d, t_den_1, t_den_1 * 0.0 + 1.0)
+            t_eff = do(
+                "where", nonzero_d, t_num_1 / safe_d, params["t"][species]
+            )
+    else:
+        t_eff = params["t"][species]
+        t_den_1 = None
+        occupied = None
+        safe_r0 = None
+
     background, d0, dl = _background_terms(
         rho0,
         rho1,
         rho2,
         rho3,
-        params["t"][species],
+        t_eff,
         params["ibar"][species],
         choices,
         derivatives,
@@ -571,25 +915,43 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
         params["esub"][species],
         derivatives,
     )
-    phi, dphi = _phi_terms(
-        r,
-        centre,
-        params,
-        reference[centre],
-        rc,
-        delr,
-        choices,
-        derivatives,
-        cutoff=(fc, dfc),
+    phi, dphi = _phi_pair_terms(
+        r, centre, neighbour, params, reference, rc, delr, choices, derivatives
     )
     energies = embedding + view.to_atoms(0.5 * phi * weight)
     if not derivatives:
         return energies, None, view
-    # dE / d rho_l of the centre atom, gathered onto its edges.
+
     f0 = view.gather_i(slope * d0)
     f1 = view.gather_i(slope * dl[0])
     f2 = view.gather_i(slope * dl[1])
     f3 = view.gather_i(slope * dl[2])
+
+    # Extra chain-rule term through t_eff(w0) when ialloy == 0 or 1.
+    if use_avg_t:
+        assert occupied is not None and safe_r0 is not None
+        gamma = (
+            t_eff[:, 1] * rho1 + t_eff[:, 2] * rho2 + t_eff[:, 3] * rho3
+        ) / (safe_r0 * safe_r0)
+        _, dg = _g_terms(gamma, params["ibar"][species], choices, True)
+        pref_t = do("where", occupied, slope * dg / safe_r0, rho0 * 0.0)
+        pref_edge = view.gather_i(pref_t)
+        r_list = [view.gather_i(rho1), view.gather_i(rho2), view.gather_i(rho3)]
+        t_i = view.gather_i(t_eff)
+        if ialloy == 0:
+            inv_r0_e = view.gather_i(
+                do("where", occupied, 1.0 / safe_r0, rho0 * 0.0)
+            )
+            dt_w0 = (t_nb - t_i) * inv_r0_e[:, None]
+        else:
+            assert t_den_1 is not None
+            d_edge = view.gather_i(t_den_1)
+            nz = do("abs", d_edge) > 1e-30
+            sd = do("where", nz, d_edge, d_edge * 0.0 + 1.0)
+            dt_w0 = do("where", nz, t_nb * (t_nb - t_i) / sd, t_nb * 0.0)
+        for k_ord in range(3):
+            f0 = f0 + pref_edge * r_list[k_ord] * dt_w0[:, k_ord + 1]
+
     a = view.gather_i(linear)
     b_sym = view.gather_i(tensor2)
     b00, b11, b22 = b_sym[:, 0], b_sym[:, 1], b_sym[:, 2]
@@ -650,9 +1012,9 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
         g_r = g_r - g_w[order] * beta[..., order] / re * w[order]
     g_r = g_r + g_weight * screen * dfc
     along = do("sum", g_unit * unit, axis=-1)
-    gradient = g_r[:, None] * unit + (
-        g_unit - along[:, None] * unit
-    ) / r[:, None]
+    gradient = (
+        g_r[:, None] * unit + (g_unit - along[:, None] * unit) / r[:, None]
+    )
     if terms is not None:
         gradient = gradient + _screening_gradient(
             g_weight * fc, screen, terms, count
@@ -661,15 +1023,7 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
 
 
 class MEAM(Potential[dict[str, Any]]):
-    """MEAM from a LAMMPS library and an optional parameter file.
-
-    Parameters
-    ----------
-    library, meam:
-        Paths of ``library.meam`` and the parameter file (``Cu.meam``).
-    elements:
-        Library names in pair-coeff order, e.g. ``("Cu",)``.
-    """
+    """MEAM (1NN / 2NN) from a LAMMPS library and an optional parameter file."""
 
     name = "meam"
     data_subdir: ClassVar[str] = "meam"
@@ -700,9 +1054,7 @@ class MEAM(Potential[dict[str, Any]]):
             resolve_potential(library, self.data_subdir)
         )
         meam_path = (
-            None
-            if meam is None
-            else resolve_potential(meam, self.data_subdir)
+            None if meam is None else resolve_potential(meam, self.data_subdir)
         )
         self.file = read_meam_file(meam_path)
         self.element_names = tuple(elements)
@@ -723,13 +1075,8 @@ class MEAM(Potential[dict[str, Any]]):
         largest = max(
             [_CMAX, *(float(value) for value in self.file.cmax.values())]
         )
-        # Screening atoms sit within sqrt(ebound) * r_ij <= that of the
-        # centre, so the table must reach that far.
         reach = self.rc * math.sqrt(max(1.0, _ebound(largest)))
-        #: Prune triplets on the ellipse too (``False``: on ``rc`` alone,
-        #: for trainable Cmin / Cmax), see :func:`_prune_triplets`.
         self._prune_ellipse = True
-        #: Pair table the cached triplet tables were built for, see _table.
         self._triplets_for: Neighbors | None = None
         self._extended: Neighbors | None = None
         self._choices = tuple(
@@ -757,6 +1104,10 @@ class MEAM(Potential[dict[str, Any]]):
             if name in self._name_slot:
                 return self._name_slot[name]
         mapped = self._z_lookup.get(z, z)
+        if 0 < mapped < len(chemical_symbols):
+            sym = chemical_symbols[mapped]
+            if sym in self._name_slot:
+                return self._name_slot[sym]
         if mapped in self._slot:
             return self._slot[mapped]
         raise KeyError(
@@ -773,6 +1124,36 @@ class MEAM(Potential[dict[str, Any]]):
             values[1] = values[1] + 0.6 * values[3]
         return values
 
+    def _lookup_pair(
+        self,
+        table: Mapping[tuple[int, int], Any],
+        s1: int,
+        s2: int,
+        default: Any,
+    ) -> Any:
+        if (s1, s2) in table:
+            return table[(s1, s2)]
+        if (s2, s1) in table:
+            return table[(s2, s1)]
+        return default
+
+    def _lookup_triple(
+        self,
+        table: Mapping[tuple[int, int, int], float],
+        s1: int,
+        s2: int,
+        s3: int,
+        default: float,
+    ) -> float:
+        lo, hi = (s1, s2) if s1 <= s2 else (s2, s1)
+        if (s1, s2, s3) in table:
+            return float(table[(s1, s2, s3)])
+        if (s2, s1, s3) in table:
+            return float(table[(s2, s1, s3)])
+        if (lo, hi, s3) in table:
+            return float(table[(lo, hi, s3)])
+        return default
+
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
         key = tuple(int(z) for z in elements)
         cached = self._param_cache.get(key)
@@ -780,52 +1161,219 @@ class MEAM(Potential[dict[str, Any]]):
             return cached
         slots = [self._slot_of(z) for z in key]
         found = [self.library[self.element_names[s]] for s in slots]
-        sums = np.array([_shell_sums(e.lattice) for e in found])
+        specs = [_lattice_spec(e.lattice) for e in found]
         size = len(key)
+
         cmin = np.full((size, size, size), _CMIN)
         cmax = np.full((size, size, size), _CMAX)
         for a in range(size):
             for b in range(size):
-                lo, hi = sorted((slots[a], slots[b]))
                 for c in range(size):
-                    cmin[a, b, c] = self.file.cmin.get(
-                        (lo, hi, slots[c]), _CMIN
+                    cmin[a, b, c] = self._lookup_triple(
+                        self.file.cmin, slots[a], slots[b], slots[c], _CMIN
                     )
-                    cmax[a, b, c] = self.file.cmax.get(
-                        (lo, hi, slots[c]), _CMAX
+                    cmax[a, b, c] = self._lookup_triple(
+                        self.file.cmax, slots[a], slots[b], slots[c], _CMAX
                     )
+
+        re_arr = np.array(
+            [
+                float(self._lookup_pair(self.file.re, s, s, _nearest(e)))
+                for s, e in zip(slots, found)
+            ]
+        )
+        ec_arr = np.array(
+            [
+                float(self._lookup_pair(self.file.ec, s, s, e.esub))
+                for s, e in zip(slots, found)
+            ]
+        )
+        alpha_arr = np.array(
+            [
+                float(self._lookup_pair(self.file.alpha_pair, s, s, e.alpha))
+                for s, e in zip(slots, found)
+            ]
+        )
+        rozero_arr = np.array(
+            [
+                float(self.file.rho0.get(s, e.rozero))
+                for s, e in zip(slots, found)
+            ]
+        )
+        attrac_self = np.array(
+            [
+                float(self._lookup_pair(self.file.attrac, s, s, 0.0))
+                for s in slots
+            ]
+        )
+        repuls_self = np.array(
+            [
+                float(self._lookup_pair(self.file.repuls, s, s, 0.0))
+                for s in slots
+            ]
+        )
+        nn2_self = np.array(
+            [int(self._lookup_pair(self.file.nn2, s, s, 0)) for s in slots]
+        )
+        s2nn_arr = np.array(
+            [
+                _screen_2nn(
+                    specs[i].cref,
+                    specs[i].nscr,
+                    float(cmin[i, i, i]),
+                    float(cmax[i, i, i]),
+                )
+                if nn2_self[i]
+                else 0.0
+                for i in range(size)
+            ]
+        )
+
+        # Pair reference tables for alloy pairs (a != b).
+        pair_re = np.zeros((size, size))
+        pair_alpha = np.zeros((size, size))
+        pair_ec = np.zeros((size, size))
+        pair_attrac = np.zeros((size, size))
+        pair_repuls = np.zeros((size, size))
+        pair_z1 = np.ones((size, size))
+        pair_z2 = np.zeros((size, size))
+        pair_a2 = np.ones((size, size))
+        pair_s2_a = np.zeros((size, size))
+        pair_s2_b = np.zeros((size, size))
+        pair_s1 = np.zeros((size, size))
+        pair_s2 = np.zeros((size, size))
+        pair_s3 = np.zeros((size, size))
+        any_pair_nn2 = bool(np.any(nn2_self > 0))
+
+        for a in range(size):
+            for b in range(size):
+                sa, sb = slots[a], slots[b]
+                if a == b:
+                    sp = specs[a]
+                    pair_re[a, b] = re_arr[a]
+                    pair_alpha[a, b] = alpha_arr[a]
+                    pair_ec[a, b] = ec_arr[a]
+                    pair_attrac[a, b] = attrac_self[a]
+                    pair_repuls[a, b] = repuls_self[a]
+                    pair_z1[a, b] = float(found[a].z)
+                    pair_z2[a, b] = sp.z2
+                    pair_a2[a, b] = sp.a2
+                    pair_s2_a[a, b] = s2nn_arr[a]
+                    pair_s2_b[a, b] = s2nn_arr[a]
+                    pair_s1[a, b], pair_s2[a, b], pair_s3[a, b] = (
+                        sp.s1,
+                        sp.s2,
+                        sp.s3,
+                    )
+                    continue
+                lat_ab = str(
+                    self._lookup_pair(
+                        self.file.lattce, sa, sb, found[a].lattice
+                    )
+                )
+                sp = _lattice_spec(lat_ab)
+                pair_re[a, b] = float(
+                    self._lookup_pair(
+                        self.file.re, sa, sb, 0.5 * (re_arr[a] + re_arr[b])
+                    )
+                )
+                pair_alpha[a, b] = float(
+                    self._lookup_pair(
+                        self.file.alpha_pair,
+                        sa,
+                        sb,
+                        0.5 * (alpha_arr[a] + alpha_arr[b]),
+                    )
+                )
+                pair_ec[a, b] = float(
+                    self._lookup_pair(
+                        self.file.ec, sa, sb, 0.5 * (ec_arr[a] + ec_arr[b])
+                    )
+                )
+                pair_attrac[a, b] = float(
+                    self._lookup_pair(self.file.attrac, sa, sb, 0.0)
+                )
+                pair_repuls[a, b] = float(
+                    self._lookup_pair(self.file.repuls, sa, sb, 0.0)
+                )
+                pair_z1[a, b] = sp.z1
+                pair_z2[a, b] = sp.z2
+                pair_a2[a, b] = sp.a2
+                pair_s1[a, b], pair_s2[a, b], pair_s3[a, b] = (
+                    sp.s1,
+                    sp.s2,
+                    sp.s3,
+                )
+                nn2_ab = int(self._lookup_pair(self.file.nn2, sa, sb, 0))
+                if nn2_ab:
+                    any_pair_nn2 = True
+                    # In B1/B2/dia, 2NN of a is a screened by b, and 2NN of b
+                    # is b screened by a.
+                    pair_s2_a[a, b] = _screen_2nn(
+                        sp.cref,
+                        sp.nscr,
+                        float(cmin[a, a, b]),
+                        float(cmax[a, a, b]),
+                    )
+                    pair_s2_b[a, b] = _screen_2nn(
+                        sp.cref,
+                        sp.nscr,
+                        float(cmin[b, b, a]),
+                        float(cmax[b, b, a]),
+                    )
+
+        sums = np.array([[sp.s1, sp.s2, sp.s3] for sp in specs])
         data = {
-            "re": np.array([_nearest(e) for e in found]),
-            "rozero": np.array([e.rozero for e in found]),
+            "re": re_arr,
+            "rozero": rozero_arr,
             "beta": np.array([e.beta for e in found], dtype=float),
             "t": np.array([self._ts(e) for e in found]),
             "z": np.array([float(e.z) for e in found]),
-            "alpha": np.array([e.alpha for e in found]),
-            "esub": np.array([e.esub for e in found]),
+            "z2": np.array([sp.z2 for sp in specs]),
+            "a2": np.array([sp.a2 for sp in specs]),
+            "s2nn": s2nn_arr,
+            "alpha": alpha_arr,
+            "esub": ec_arr,
             "asub": np.array([e.asub for e in found]),
+            "attrac_self": attrac_self,
+            "repuls_self": repuls_self,
             "s1": sums[:, 0],
             "s2": sums[:, 1],
             "s3": sums[:, 2],
             "cmin": cmin,
             "cmax": cmax,
+            "pair_re": pair_re,
+            "pair_alpha": pair_alpha,
+            "pair_ec": pair_ec,
+            "pair_attrac": pair_attrac,
+            "pair_repuls": pair_repuls,
+            "pair_z1": pair_z1,
+            "pair_z2": pair_z2,
+            "pair_a2": pair_a2,
+            "pair_s2_a": pair_s2_a,
+            "pair_s2_b": pair_s2_b,
+            "pair_s1": pair_s1,
+            "pair_s2": pair_s2,
+            "pair_s3": pair_s3,
         }
-        params = {name: self._to_backend(value) for name, value in data.items()}
+        params: dict[str, Any] = {
+            name: self._to_backend(value) for name, value in data.items()
+        }
         params["ibar"] = self._to_backend(
             np.array([int(e.ibar) for e in found], dtype=np.int64)
         )
         params["index"] = self._to_backend(np.arange(size, dtype=np.int64))
         params["zero_angular_ref"] = bool(np.all(sums == 0.0))
+        params["has_nn2"] = any_pair_nn2
+        params["has_alloy_pairs"] = size > 1
+        params["erose_form"] = int(self.file.erose_form)
+        params["ialloy"] = int(self.file.ialloy)
+        params["mix_ref_t"] = int(self.file.mix_ref_t)
         self._param_cache[key] = params
         return params
 
     # -- neighbour tables ---------------------------------------------------
     def _verlet_pairs(self, atoms: Atoms) -> Neighbors:
-        """The cached Verlet pair table, without triplets.
-
-        Monte Carlo cluster updates only read the pairs, so a rebuild there
-        does not pay for the triplets of the whole system.  In memo mode
-        (training) the full tables are memoised per structure instead.
-        """
         if self._neighbors.memoizing:
             return super()._table(atoms)
         return self._neighbors.get(
@@ -836,19 +1384,10 @@ class MEAM(Potential[dict[str, Any]]):
         )
 
     def _table(self, atoms: Atoms) -> Neighbors:
-        """Pairs from :meth:`_verlet_pairs` plus triplets built on demand.
-
-        The triplets are tied to the pair table object: they are rebuilt
-        with it and kept while the cache reuses it (an in-place wrap fix
-        only rewrites image shifts, which triplets do not store).
-        """
         if self._neighbors.memoizing:
             return super()._table(atoms)
         nbrs = self._verlet_pairs(atoms)
         if self._triplets_for is not nbrs or self._extended is None:
-            # Prune at the cache's reference positions (those of the build,
-            # or of the last wrap fix, which match the current shifts):
-            # every later geometry stays within ``skin / 2`` of them.
             reference = atoms.copy()
             anchor = self._neighbors._positions
             if anchor is not None:
@@ -868,10 +1407,6 @@ class MEAM(Potential[dict[str, Any]]):
         return self._with_triplets(system, nbrs, self.skin)
 
     def _extend_once(self, system: System, nbrs: Neighbors) -> Neighbors:
-        """:meth:`_extend_neighbors` for a table evaluated exactly once.
-
-        Prunes without the Verlet margin: valid only for today's positions.
-        """
         return self._with_triplets(system, nbrs, 0.0)
 
     def _with_triplets(
@@ -882,7 +1417,6 @@ class MEAM(Potential[dict[str, Any]]):
         triplets = build_triplets(
             pairs, np.asarray(view.r), self.cutoff + self.skin
         )
-        # Read the file now: callers may swap ``self.file`` after __init__.
         bound = math.inf
         if self._prune_ellipse:
             bound = max(
@@ -904,12 +1438,6 @@ class MEAM(Potential[dict[str, Any]]):
         params: dict[str, Any],
         want: tuple[str, ...],
     ) -> dict[str, Any]:
-        """Energies, and closed-form forces and stress when asked for.
-
-        ``dE / d(edge vector)`` comes from :func:`_meam_terms`; an edge
-        ``i -> j`` pushes ``+g`` on ``i`` and ``-g`` on ``j``, and the
-        virial is ``sum d_ij (x) g_ij`` (the strain derivative).
-        """
         out: dict[str, Any] = {}
         derivatives = "forces" in want or "stress" in want
         energies, gradient, view = _meam_terms(
@@ -922,9 +1450,9 @@ class MEAM(Potential[dict[str, Any]]):
                 )
             if "stress" in want:
                 if system.n_graphs == 1:
-                    virial = do(
-                        "einsum", "ei,ej->ij", view.vectors, gradient
-                    )[None]
+                    virial = do("einsum", "ei,ej->ij", view.vectors, gradient)[
+                        None
+                    ]
                 else:
                     outer = view.vectors[:, :, None] * gradient[:, None, :]
                     virial = graph_sum(view.to_atoms(outer), system)

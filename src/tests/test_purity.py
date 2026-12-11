@@ -84,6 +84,21 @@ KERNEL_FUNCTIONS = {
     "_adp_terms",
     "_vashishta_terms",
     "_raw_pair",
+    "_rose_terms",
+    "_psi_single_terms",
+    "_alloy_shell_terms",
+    "_phi_pair_terms",
+    "compute_normals",
+    "normals_backward",
+    "taper_terms",
+    "_kc_terms",
+    "_ilp_terms",
+    "_uarray_forward",
+    "uarray_and_backward",
+    "_contract_z",
+    "_contract_z_adjoint",
+    "bispectrum_and_adjoint",
+    "_snap_terms",
 }
 #: Kernels must exist in each of these modules (guards against renames).
 EXPECTED = {
@@ -102,6 +117,21 @@ EXPECTED = {
         "analytic",
         "_vashishta_terms",
     },
+    "models/interlayer/normals.py": {
+        "compute_normals",
+        "normals_backward",
+        "taper_terms",
+    },
+    "models/interlayer/kc.py": {"per_atom_energy", "analytic", "_kc_terms"},
+    "models/interlayer/ilp.py": {"per_atom_energy", "analytic", "_ilp_terms"},
+    "models/snap/bispectrum.py": {
+        "_uarray_forward",
+        "uarray_and_backward",
+        "_contract_z",
+        "_contract_z_adjoint",
+        "bispectrum_and_adjoint",
+    },
+    "models/snap/snap.py": {"per_atom_energy", "analytic", "_snap_terms"},
     "models/emt/emt.py": {"per_atom_energy", "analytic"},
     "models/electrostatics/model.py": {"total_energy", "analytic", "_solve"},
     "models/electrostatics/fixed.py": {

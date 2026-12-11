@@ -103,6 +103,19 @@ _BUILTINS: dict[str, Entry] = {
         f"{_M}.vashishta.vashishta:Vashishta",
         torch=f"{_M}.vashishta._torch:VashishtaTorch",
     ),
+    "kc": Entry(
+        f"{_M}.interlayer.kc:KolmogorovCrespi",
+        torch=f"{_M}.interlayer._torch:KCTorch",
+        aliases=("kolmogorov-crespi", "kolmogorov_crespi"),
+    ),
+    "ilp": Entry(
+        f"{_M}.interlayer.ilp:ILP",
+        torch=f"{_M}.interlayer._torch:ILPTorch",
+    ),
+    "snap": Entry(
+        f"{_M}.snap.snap:SNAP",
+        torch=f"{_M}.snap._torch:SNAPTorch",
+    ),
     "coul": Entry(
         f"{_M}.electrostatics.fixed:Coulomb",
         torch=f"{_M}.electrostatics._torch:CoulombTorch",

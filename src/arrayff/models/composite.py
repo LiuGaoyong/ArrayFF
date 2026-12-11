@@ -253,7 +253,7 @@ def _shares_neighbor_table(component: PotentialBase) -> bool:
     if getattr(component, "supports_charges", False):
         return False
     name = str(getattr(component, "name", ""))
-    if name in {"reaxff", "qeq", "eem", "pqeq", "electrostatics"}:
+    if name in {"reaxff", "qeq", "eem", "pqeq", "electrostatics", "kc", "ilp"}:
         return False
     return hasattr(component, "cutoff") and hasattr(component, "skin")
 

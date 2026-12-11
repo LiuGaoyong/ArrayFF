@@ -87,6 +87,9 @@ class StillingerWeber(Potential[dict[str, Any]]):
         )
         return Neighbors(pairs=base.pairs, triplets=triplets)
 
+    def _extend_neighbors(self, system: System, nbrs: Neighbors) -> Neighbors:
+        return self._with_triplets(nbrs)
+
     def _table(self, atoms: Atoms) -> Neighbors:
         base = super()._table(atoms)
         if self._triplets_for is not base or self._extended is None:

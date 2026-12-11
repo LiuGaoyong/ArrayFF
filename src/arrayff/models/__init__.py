@@ -16,6 +16,7 @@ from arrayff.models.composite import CompositePotential
 from arrayff.models.eam.eam import EAM
 from arrayff.models.electrostatics.fixed import Coulomb
 from arrayff.models.emt.emt import EMT
+from arrayff.models.interlayer import ILP, KolmogorovCrespi
 from arrayff.models.meam import MEAM
 from arrayff.models.pairwise.buck import Buckingham
 from arrayff.models.pairwise.lj import LennardJones
@@ -23,6 +24,7 @@ from arrayff.models.pairwise.lj93 import LennardJones93 as LJ93
 from arrayff.models.pairwise.morse import Morse
 from arrayff.models.pairwise.zbl import ZBL
 from arrayff.models.reaxff import ReaxFF
+from arrayff.models.snap import SNAP
 from arrayff.models.sw import StillingerWeber
 from arrayff.models.tersoff import Tersoff
 from arrayff.models.uf import UF2, UF3
@@ -40,10 +42,16 @@ __all__ = [
     "ADPTorch",  # type: ignore
     "EAM",
     "EMT",
+    "ILP",
+    "ILPTorch",  # type: ignore
+    "KCTorch",  # type: ignore
+    "KolmogorovCrespi",
     "LJ93",
     "MEAM",
     "ReaxFF",
     "ReaxFFTorch",  # type: ignore
+    "SNAP",
+    "SNAPTorch",  # type: ignore
     "StillingerWeber",
     "SWTorch",  # type: ignore
     "Tersoff",
@@ -84,10 +92,13 @@ _LAZY: dict[str, str] = {
     "ArrayFFCalculator": "arrayff.interfaces.ase",
     "BuckinghamTorch": "arrayff.models.pairwise._torch",
     "CoulombTorch": "arrayff.models.electrostatics._torch",
+    "ILPTorch": "arrayff.models.interlayer._torch",
+    "KCTorch": "arrayff.models.interlayer._torch",
     "LJTorch": "arrayff.models.pairwise._torch",
     "MorseTorch": "arrayff.models.pairwise._torch",
     "LJ93Torch": "arrayff.models.pairwise._torch",
     "PairwiseTorch": "arrayff.models.pairwise._torch",
+    "SNAPTorch": "arrayff.models.snap._torch",
     "SWTorch": "arrayff.models.sw._torch",
     "TersoffTorch": "arrayff.models.tersoff._torch",
     "VashishtaTorch": "arrayff.models.vashishta._torch",

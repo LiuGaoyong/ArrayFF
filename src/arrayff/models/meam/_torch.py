@@ -9,7 +9,6 @@ the parameters inside the kernel, so it follows them during training.
 from __future__ import annotations
 
 import dataclasses as dc
-import math
 import pathlib
 from collections.abc import Mapping
 from typing import Any
@@ -20,7 +19,7 @@ from torch import nn
 
 from arrayff.io.meam_library import MEAMElement, MEAMFile
 from arrayff.models._torch import TorchPotential
-from arrayff.models.meam.meam import _CMAX, _CMIN, MEAM
+from arrayff.models.meam.meam import _CMAX, _CMIN, MEAM, _nearest_factor
 
 __all__ = ["MEAMTorch", "TRAINABLE"]
 
@@ -38,15 +37,6 @@ TRAINABLE = (
 )
 #: Groups that must stay positive; they are stored as logarithms.
 _POSITIVE = ("alpha", "esub", "asub", "re", "rozero")
-
-
-def _nearest_factor(lattice: str) -> float:
-    """``re / alat`` of the reference lattice."""
-    if lattice == "fcc":
-        return 1.0 / math.sqrt(2.0)
-    if lattice == "bcc":
-        return math.sqrt(3.0) / 2.0
-    raise NotImplementedError(f"MEAM lattice {lattice!r} is not implemented")
 
 
 class MEAMTorch(MEAM, TorchPotential):

@@ -27,6 +27,9 @@ _LAMMPS = (
     "test_tersoff.py::test_tersoff_matches_lammps",
     "test_adp.py::test_adp_matches_lammps",
     "test_vashishta.py::test_vashishta_matches_lammps",
+    "test_meam.py::test_meam_2nn_and_lattices_match_lammps",
+    "test_interlayer.py::test_interlayer_matches_lammps",
+    "test_snap.py::test_snap_matches_lammps",
 )
 
 

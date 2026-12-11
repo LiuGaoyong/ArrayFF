@@ -19,9 +19,11 @@ _LATTICES = {
     "bcc": "bcc",
     "hcp": "hcp",
     "dia": "dia",
+    "sc": "sc",
     "dim": "dim",
     "b1": "b1",
     "b2": "b2",
+    "l12": "l12",
 }
 
 
@@ -53,6 +55,9 @@ class MEAMFile:
     augt1: int = 1
     ialloy: int = 0
     erose_form: int = 0
+    emb_lin_neg: int = 0
+    bkgd_dyn: int = 0
+    mix_ref_t: int = 0
     gsmooth_factor: float = 99.0
     nn2: dict[tuple[int, int], int] = field(default_factory=dict)
     cmin: dict[tuple[int, int, int], float] = field(default_factory=dict)
@@ -63,6 +68,8 @@ class MEAMFile:
     re: dict[tuple[int, int], float] = field(default_factory=dict)
     alpha_pair: dict[tuple[int, int], float] = field(default_factory=dict)
     ec: dict[tuple[int, int], float] = field(default_factory=dict)
+    lattce: dict[tuple[int, int], str] = field(default_factory=dict)
+    rho0: dict[int, float] = field(default_factory=dict)
 
 
 def _tokens(line: str) -> list[str]:
@@ -93,26 +100,27 @@ def read_library(path: str | pathlib.Path) -> dict[str, MEAMElement]:
         if lattice not in _LATTICES and lattice not in ("dia3", "l12"):
             cursor += 1
             continue
-        elements[name] = MEAMElement(
-            name=name,
-            lattice=lattice,
-            z=int(float(header[2])),
-            atomic_number=int(float(header[3])),
-            mass=float(header[4]),
-            alpha=float(second[0]),
-            beta=tuple(float(value) for value in second[1:5]),  # type: ignore[arg-type]
-            alat=float(second[5]),
-            esub=float(second[6]),
-            asub=float(second[7]),
-            t=(
-                float(third[0]),
-                float(third[1]),
-                float(third[2]),
-                float(third[3]),
-            ),
-            rozero=float(third[4]),
-            ibar=int(float(third[5])),
-        )
+        if name not in elements:
+            elements[name] = MEAMElement(
+                name=name,
+                lattice=lattice,
+                z=int(float(header[2])),
+                atomic_number=int(float(header[3])),
+                mass=float(header[4]),
+                alpha=float(second[0]),
+                beta=tuple(float(value) for value in second[1:5]),  # type: ignore[arg-type]
+                alat=float(second[5]),
+                esub=float(second[6]),
+                asub=float(second[7]),
+                t=(
+                    float(third[0]),
+                    float(third[1]),
+                    float(third[2]),
+                    float(third[3]),
+                ),
+                rozero=float(third[4]),
+                ibar=int(float(third[5])),
+            )
         cursor += 3
     if not elements:
         raise ValueError(f"{path}: no MEAM elements found")
@@ -135,7 +143,18 @@ def read_meam_file(path: str | pathlib.Path | None) -> MEAMFile:
         "augt1": "augt1",
         "ialloy": "ialloy",
         "erose_form": "erose_form",
+        "emb_lin_neg": "emb_lin_neg",
+        "bkgd_dyn": "bkgd_dyn",
+        "mix_ref_t": "mix_ref_t",
         "gsmooth_factor": "gsmooth_factor",
+    }
+    int_scalars = {
+        "augt1",
+        "ialloy",
+        "erose_form",
+        "emb_lin_neg",
+        "bkgd_dyn",
+        "mix_ref_t",
     }
     tables = {
         "nn2": params.nn2,
@@ -154,16 +173,29 @@ def read_meam_file(path: str | pathlib.Path | None) -> MEAMFile:
         if not line or "=" not in line:
             continue
         key, value = (part.strip() for part in line.split("=", 1))
-        if key in scalars:
-            number = float(value)
-            if key in ("augt1", "ialloy", "erose_form"):
+        low = key.lower()
+        if low in scalars:
+            number: float | int = float(value)
+            if low in int_scalars:
                 number = int(number)
-            setattr(params, scalars[key], number)
+            setattr(params, scalars[low], number)
             continue
-        name = key.split("(", 1)[0].lower()
+        if "(" not in key or ")" not in key:
+            continue
+        name = key.split("(", 1)[0].strip().lower()
+        idx = _index_key(key)
+        if name == "lattce" and len(idx) == 2:
+            params.lattce[(idx[0], idx[1])] = value.strip().strip("'\"").lower()
+            continue
+        if name == "rho0" and len(idx) == 1:
+            params.rho0[idx[0]] = float(value)
+            continue
         if name not in tables:
             continue
-        tables[name][_index_key(key)] = float(value)  # type: ignore[index]
+        if name in ("nn2", "zbl"):
+            tables[name][idx] = int(float(value))  # type: ignore[index]
+        else:
+            tables[name][idx] = float(value)  # type: ignore[index]
     return params
 
 
@@ -231,4 +263,9 @@ def write_meam_file(params: MEAMFile, path: str | pathlib.Path) -> None:
             index = ",".join(str(n + 1) for n in key)
             text = str(int(value)) if integer else _float(value)
             lines.append(f"{name}({index}) = {text}")
+    for key, lat in sorted(params.lattce.items()):
+        index = ",".join(str(n + 1) for n in key)
+        lines.append(f"lattce({index}) = '{lat}'")
+    for key, rho_val in sorted(params.rho0.items()):
+        lines.append(f"rho0({key + 1}) = {_float(rho_val)}")
     pathlib.Path(path).write_text("\n".join(lines) + "\n")

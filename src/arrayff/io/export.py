@@ -83,6 +83,12 @@ def default_suffix(component: Any) -> str:
         return ".tersoff"
     if name.startswith("Vashishta"):
         return ".vashishta"
+    if name.startswith(("KC", "KolmogorovCrespi")):
+        return ".KC-full"
+    if name.startswith("ILP"):
+        return ".ILP"
+    if name.startswith("SNAP"):
+        return ".snapcoeff"
     if name.startswith(("UF3", "UF2")):
         return ".uf3"
     return ".json"
@@ -391,6 +397,36 @@ def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
         )
         write_vashishta(params, path)
         return [path]
+    if suffix in (".kc", ".kc-full"):
+        from arrayff.io.interlayer import write_kc
+
+        params = (
+            model.as_parameters()
+            if hasattr(model, "as_parameters")
+            else model.parameters
+        )
+        write_kc(params, path)
+        return [path]
+    if suffix == ".ilp":
+        from arrayff.io.interlayer import write_ilp
+
+        params = (
+            model.as_parameters()
+            if hasattr(model, "as_parameters")
+            else model.parameters
+        )
+        write_ilp(params, path)
+        return [path]
+    if suffix in (".snapcoeff", ".snap"):
+        from arrayff.io.snap import write_snap
+
+        params = (
+            model.as_parameters()
+            if hasattr(model, "as_parameters")
+            else model.parameters
+        )
+        c_path, p_path = write_snap(params, path)
+        return [c_path, p_path]
     if suffix == ".json":
         path.write_text(json.dumps(_json_parameters(model), indent=1))
         return [path]

@@ -65,8 +65,8 @@ per_atom = atoms.calc.get_property("energies", atoms)
 
 `build_potential` and `ArrayFFCalculator` take a name or a sum of names
 (`lj`, `lj93`, `morse`, `buck`, `zbl`, `emt`, `eam` / `eam_fs`, `adp`,
-`sw`, `tersoff`, `vashishta`, `meam`, `uf2`, `uf3`, `reaxff`, `coul`,
-`qeq`, `eem`, `pqeq`, `nequip`). Options
+`sw`, `tersoff`, `vashishta`, `meam`, `kc`, `ilp`, `snap`, `uf2`, `uf3`,
+`reaxff`, `coul`, `qeq`, `eem`, `pqeq`, `nequip`). Options
 shared by every component (`backend`,
 `dtype`, `device`, `jit`, `method`, `builder`, `skin`, `max_neighbors`) are
 passed directly; options of one component go in a dict named after it:
@@ -157,18 +157,30 @@ Charge models and ReaxFF keep their own tables.
   bond-order potentials with closed-form forces and stress.
 - **Vashishta (`vashishta`)**: LAMMPS `.vashishta` shifted-force two-body plus
   three-body potential (e.g. `SiC.vashishta`, `SiO.*.vashishta`).
-- **MEAM**: LAMMPS `library.meam` plus an optional `.meam` parameter file.
-Partial densities `rho^(0..3)`, `G(Gamma)` (`ibar` 0/1/3/4/-5), `augt1`,
-the pair potential of the fcc/bcc reference crystal and elliptical
-many-body screening (`Cmin`/`Cmax`). Forces and stress are closed form
-(chain rule through `rho_l`, the pair potential and the screening
-triplets) and agree with `method="autodiff"` to 1e-14. On a 256-atom Cu
-cell energy+forces cost 1.4-1.5x the energy alone (2.3x with autodiff).
+- **MEAM (1NN and 2NN)**: LAMMPS `library.meam` / `library_2nn.meam` plus an
+  optional `.meam` parameter file. Partial densities `rho^(0..3)`, `G(Gamma)`
+  (`ibar` 0/1/3/4/-5), `augt1`, `ialloy` (0/1/2), `erose_form` (0/1/2) with
+  `attrac`/`repuls`, 1NN and 2NN (`nn2=1`) reference-crystal pair potentials
+  for `fcc`/`bcc`/`hcp`/`dia`/`sc`/`dim`/`b1`/`b2`/`l12` (pure elements and
+  binary alloy pairs), and elliptical many-body screening (`Cmin`/`Cmax`).
+  Forces and stress are closed form and agree with `method="autodiff"` to
+  1e-14. On a 256-atom Cu cell energy+forces cost 1.4-1.5x the energy alone
+  (2.3x with autodiff).
   ```python
   from arrayff.models import MEAM
 
   meam = MEAM("library.meam", "Cu.meam", elements=("Cu",))
   ```
+- **Kolmogorov-Crespi (`kc`) and ILP (`ilp`)**: LAMMPS `.KC` / `.KC-full`
+  (`kolmogorov/crespi/full` and `kolmogorov/crespi/z`) and `.ILP`
+  (`ilp/graphene/hbn`, `MoS2.ILP`, `TMD.ILP`) anisotropic 2D interlayer
+  potentials with automatic layer detection, local layer normals and closed-form
+  normal backpropagation.
+- **SNAP / Quadratic SNAP (`snap`)**: LAMMPS `.snapcoeff` + `.snapparam`
+  4D hyperspherical bispectrum potentials supporting linear SNAP, quadratic
+  SNAP (`quadraticflag=1`) and explicit multi-element chemistry
+  (`chemflag=1`, `bnormflag=1`, `bzeroflag=1`, `wselfallflag=1`), with
+  closed-form adjoint forces/stress and closed-form `ridge_fit`.
 - **UF2 / UF3**: uniform-knot cubic B-splines, LAMMPS `.uf3` files and a
 JSON form; two-body (`UF2`) or two- plus three-body (`UF3`) terms.
 - **ReaxFF**: LAMMPS `ffield`; bond orders with corrections, bond,
@@ -186,9 +198,11 @@ corrections as in LAMMPS), at fixed charges; they agree with
 forces take 1.8 ms on NumPy (2.0x the energy alone; autodiff 7 ms).
 
 All of them provide per-atom energies except ReaxFF. File-based potentials
-(`EAM`, `MEAM`, `UF2`/`UF3`, `ReaxFF`) accept local paths or bundled
-parameter files shipped under `arrayff.data` (`eam/`, `meam/`, `reaxff/`,
-`uf3/`, resolved by exact filename or unambiguous stem).
+(`EAM`, `ADP`, `SW`, `Tersoff`, `Vashishta`, `MEAM`, `KC`, `ILP`, `SNAP`,
+`UF2`/`UF3`, `ReaxFF`) accept local paths or bundled parameter files shipped
+under `arrayff.data` (`eam/`, `adp/`, `sw/`, `tersoff/`, `vashishta/`, `meam/`,
+`interlayer/`, `snap/`, `reaxff/`, `uf3/`, resolved by exact filename or
+unambiguous stem).
 
 ### External potentials
 
@@ -425,6 +439,8 @@ follows the suffix:
 | `.sw` | Stillinger-Weber parameter file |
 | `.tersoff` / `.tersoff.mod` / `.tersoff.zbl` | Tersoff parameter file |
 | `.vashishta` | Vashishta parameter file |
+| `.KC` / `.KC-full` / `.ILP` | Kolmogorov-Crespi / ILP interlayer parameter file |
+| `.snapcoeff` / `.snap` | SNAP / Quadratic SNAP `.snapcoeff` + `.snapparam` pair |
 | `.ffield` / `.reax` | ReaxFF force field |
 | `.meam` / `.library` | MEAM library, plus `<stem>.params.meam` |
 | `.uf3` | UF2/UF3 LAMMPS table |
@@ -579,7 +595,9 @@ For the full 64–1000 atom CPU inference speed comparison across all models
 | Stillinger-Weber (`sw`) | LAMMPS `pair_style sw` (`Si.sw`, `GaN.sw`), autodiff, FD | per-atom energies |
 | Tersoff (`tersoff`) | LAMMPS `tersoff` (`SiC.tersoff`), `tersoff/mod` (`Si.tersoff.mod`), `tersoff/zbl` (`SiC.tersoff.zbl`), autodiff | per-atom energies |
 | Vashishta (`vashishta`) | LAMMPS `pair_style vashishta` (`SiC.vashishta`), autodiff | per-atom energies |
-| MEAM | LAMMPS `pair_style meam` (Cu, Ni; ideal, displaced and rattled cells up to 256 atoms: energy, forces, per-atom energies) | fcc/bcc reference structures only; the second-nearest-neighbour (`nn2`) formulation and other reference lattices are not implemented |
+| MEAM (1NN & 2NN) | LAMMPS `pair_style meam` (1NN Cu/Ni/Si/Mg/SiC; 2NN Mo/Ni/Co/MoCo HEA) | `fcc`/`bcc`/`hcp`/`dia`/`sc`/`dim`/`b1`/`b2`/`l12`, `nn2=1`, `ialloy`, `erose_form` |
+| Kolmogorov-Crespi (`kc`) / ILP (`ilp`) | LAMMPS `kolmogorov/crespi/full` (`CC.KC-full`), `ilp/graphene/hbn` (`BNCH.ILP`), autodiff | automatic layer detection, local normal backpropagation |
+| SNAP / Quadratic SNAP (`snap`) | LAMMPS `pair_style snap` (`Cu`, `Si` quadratic, `InP` `chemflag=1`), autodiff | linear, quadratic, multi-element chemistry, `ridge_fit` |
 | UF2 / UF3 | LAMMPS `pair_style uf3` (Nb, NbMo; orthorhombic and triclinic cells: energy, forces, stress) | ridge fitting, analytic clamped cubic B-splines |
 | ReaxFF | LAMMPS `pair_style reaxff` + `fix qeq/reaxff`, term by term (C/H/O) | no per-atom energies |
 | `Coulomb` (`coul`, fixed charges) | LAMMPS `coul/dsf` and `coul/long` (Ewald), finite differences | `direct`, `ewald`, `pme`, `wolf`, `dsf` |
@@ -612,7 +630,9 @@ the NumPy result.
 | `StillingerWeber` (`sw`) | yes | yes | yes | yes | yes | `SWTorch` |
 | `Tersoff` (`standard`/`mod`/`zbl`) | yes | yes | yes | yes | yes | `TersoffTorch` |
 | `Vashishta` | yes | yes | yes | yes | yes | `VashishtaTorch` |
-| `MEAM` | yes | yes | yes | yes | yes | `MEAMTorch` |
+| `MEAM` (1NN & 2NN) | yes | yes | yes | yes | yes | `MEAMTorch` |
+| `KolmogorovCrespi` (`kc`) / `ILP` | yes | yes | yes | yes | yes | `KCTorch` / `ILPTorch` |
+| `SNAP` (linear / quadratic / chem) | yes | yes | yes | yes | yes | `SNAPTorch` |
 | `Coulomb` (fixed charges) | yes | yes | yes | yes | yes | `CoulombTorch` |
 | `QEq` / `EEM` (cluster / periodic) | yes | yes | yes | yes, envelope theorem | yes, frozen or relaxed charges | `QEqTorch` / `EEMTorch` |
 | `PQEq` | yes | yes | yes | yes, envelope theorem | yes, fixed relaxed charges and shells | `PQEqTorch` |
