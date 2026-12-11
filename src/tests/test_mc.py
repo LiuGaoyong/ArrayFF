@@ -18,7 +18,6 @@ from arrayff.mc import (
 )
 from arrayff.models.base import PotentialBase
 
-DATA = Path(__file__).parent / "data"
 
 class Harmonic(PotentialBase):
     """Single-particle harmonic trap ``E = 0.5 k Σ |r - c|²``."""
@@ -405,22 +404,18 @@ def test_observer_forces_are_real_or_absent():
 
 def test_tfmc_matches_lammps_eam(tmp_path):
     """Equilibrium energy of Cu under tfMC agrees with LAMMPS fix tfmc."""
-    import shutil
     import subprocess
 
+    from _lammps_snapshot import require_lammps
     from ase.build import bulk
 
     from arrayff.data import resolve_potential
     from arrayff.mc import TimeStampedMove
     from arrayff.models.eam.eam import EAM
 
-    lammps = shutil.which("lmp_serial")
-    if lammps is None:
-        pytest.skip("lmp_serial is not installed")
+    lammps = require_lammps(pair_styles=("eam/alloy",), fix_styles=("tfmc",))
     potential = resolve_potential("Cu_zhou.eam.alloy", "eam").as_posix()
     crystal = bulk("Cu", "fcc", a=3.615, cubic=True)
-    # This setfl file stores Cu as Z=1; the table itself is the Zhou Cu EAM.
-    crystal.numbers[:] = 1
     temperature = 600.0
     delta = 0.04
     steps = 400

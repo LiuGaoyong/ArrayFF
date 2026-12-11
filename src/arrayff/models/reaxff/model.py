@@ -457,7 +457,10 @@ class ReaxFF(Potential[dict[str, Any]]):
         return self._numpy_tables(elements)[1]
 
     def _extend_neighbors(self, system: System, nbrs: Neighbors) -> Neighbors:
+        from arrayff.neighbors._table import NeighborEdgeList
+
         pairs = nbrs.pairs.to_backend("numpy")
+        assert isinstance(pairs, NeighborEdgeList)
         view = pair_view(system, pairs)
         tables, _ = self._numpy_tables(system.elements)
         radius = self._bond_radius(system.elements)
@@ -645,11 +648,8 @@ class ReaxFF(Potential[dict[str, Any]]):
                 total = sum(terms.values())
                 out["energy"] = do("reshape", KCAL * total, (1,))
             if "forces" in want:
-                # One sum: +g on the centre, -g on the neighbour.
-                out["forces"] = segment_sum(
-                    do("concatenate", [gradient, -gradient], axis=0),
-                    do("concatenate", [view.centre, view.neighbour], axis=0),
-                    view.n_atoms,
+                out["forces"] = view.to_atoms(gradient) - segment_sum(
+                    gradient, view.neighbour, view.n_atoms
                 )
             if "stress" in want:
                 virial = do(

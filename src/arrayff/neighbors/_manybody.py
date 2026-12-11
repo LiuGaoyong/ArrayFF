@@ -182,6 +182,8 @@ class QuadrupletList:
         return int(self.i.shape[0])
 
     def to_backend(self, backend: str, device: Any = None) -> Self:
+        if backend == "numpy" and isinstance(self.i, np.ndarray):
+            return self
         return type(self)(
             **{
                 f.name: to_backend(
@@ -232,9 +234,10 @@ def build_quadruplets(
     s, t, sh = source[kept], target[kept], shift[kept]
     codes, reverse_codes = _edge_codes(s, t, sh)
     sorter = np.argsort(codes, kind="stable")
-    found = np.searchsorted(codes[sorter], reverse_codes)
+    sorted_codes = codes[sorter]
+    found = np.searchsorted(sorted_codes, reverse_codes)
     found = np.minimum(found, len(codes) - 1)
-    has_reverse = codes[sorter][found] == reverse_codes
+    has_reverse = sorted_codes[found] == reverse_codes
     reverse = np.where(has_reverse, sorter[found], -1)
 
     order = np.argsort(s, kind="stable")

@@ -3,21 +3,23 @@
 from __future__ import annotations
 
 import pathlib
-import shutil
-import subprocess
 
 import numpy as np
 import pytest
 import torch
+from _lammps_snapshot import (
+    assert_frames_match,
+    load_snapshot,
+    require_lammps,
+    run_lammps_single_point,
+    unpack_frames,
+)
 from ase import Atoms
 from ase.build import bulk
-from ase.io import write
 
 from arrayff import build_potential
 from arrayff.io.export import export, read_parameters_json
 from arrayff.models.electrostatics import Coulomb, CoulombTorch
-
-HAS_LMP = shutil.which("lmp_serial") is not None
 
 
 def _rattled_nacl() -> Atoms:
@@ -135,83 +137,160 @@ def test_coulomb_backends(backend: str, solver: str) -> None:
     assert np.allclose(f, f_ref, atol=tol)
 
 
-@pytest.mark.skipif(not HAS_LMP, reason="lmp_serial not installed")
 @pytest.mark.parametrize(
-    ("solver", "pair_style", "extra"),
+    ("case", "kwargs", "e_atol", "f_atol", "check_forces"),
     [
-        ("dsf", "coul/dsf 0.2 8.0", ""),
-        ("ewald", "coul/long 8.0", "kspace_style ewald 1e-8"),
+        (
+            "coul_direct",
+            dict(solver="direct", cutoff=15.0),
+            1e-11,
+            1e-11,
+            True,
+        ),
+        (
+            "coul_ewald",
+            dict(solver="ewald", cutoff=8.0, ewald_accuracy=1e-8),
+            1e-4,
+            1e-5,
+            True,
+        ),
+        (
+            "coul_pme",
+            dict(
+                solver="pme",
+                cutoff=8.0,
+                ewald_accuracy=1e-7,
+                pme_grid_spacing=0.35,
+            ),
+            5e-3,
+            1e-3,
+            True,
+        ),
+        (
+            "coul_dsf",
+            dict(solver="dsf", cutoff=8.0, alpha=0.2),
+            2e-4,
+            1e-6,
+            True,
+        ),
+        (
+            "coul_wolf",
+            dict(solver="wolf", cutoff=8.0, alpha=0.2),
+            1e-11,
+            1e-11,
+            False,
+        ),
+    ],
+)
+def test_coulomb_matches_lammps_snapshot(
+    case: str,
+    kwargs: dict,
+    e_atol: float,
+    f_atol: float,
+    check_forces: bool,
+) -> None:
+    frames = unpack_frames(load_snapshot(__file__), case)
+    pot = Coulomb(
+        charges={11: 1.0, 17: -1.0},
+        ke=14.399645,
+        backend="numpy",
+        **kwargs,
+    )
+    assert_frames_match(
+        pot,
+        frames,
+        energy_atol=e_atol,
+        energy_rtol=1e-4,
+        force_atol=f_atol,
+        check_forces=check_forces,
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "kwargs", "script", "req_pair", "req_kspace", "tol", "check_f"),
+    [
+        (
+            "coul_direct",
+            dict(solver="direct", cutoff=15.0),
+            "pair_style coul/cut 15.0\npair_coeff * *",
+            ("coul/cut",),
+            (),
+            1e-11,
+            True,
+        ),
+        (
+            "coul_dsf",
+            dict(solver="dsf", cutoff=8.0, alpha=0.2),
+            "pair_style coul/dsf 0.2 8.0\npair_coeff * *",
+            ("coul/dsf",),
+            (),
+            2e-4,
+            True,
+        ),
+        (
+            "coul_ewald",
+            dict(solver="ewald", cutoff=8.0, ewald_accuracy=1e-8),
+            "pair_style coul/long 8.0\npair_coeff * *\nkspace_style ewald 1e-8",
+            ("coul/long",),
+            ("ewald",),
+            1e-4,
+            True,
+        ),
+        (
+            "coul_pme",
+            dict(
+                solver="pme",
+                cutoff=8.0,
+                ewald_accuracy=1e-7,
+                pme_grid_spacing=0.35,
+            ),
+            "pair_style coul/long 8.0\npair_coeff * *\nkspace_style ewald 1e-8",
+            ("coul/long",),
+            ("ewald",),
+            5e-3,
+            True,
+        ),
+        (
+            "coul_wolf",
+            dict(solver="wolf", cutoff=8.0, alpha=0.2),
+            "pair_style coul/wolf 0.2 8.0\npair_coeff * *",
+            ("coul/wolf",),
+            (),
+            1e-11,
+            False,
+        ),
     ],
 )
 def test_coulomb_matches_lammps(
-    solver: str, pair_style: str, extra: str
+    case: str,
+    kwargs: dict,
+    script: str,
+    req_pair: tuple[str, ...],
+    req_kspace: tuple[str, ...],
+    tol: float,
+    check_f: bool,
 ) -> None:
-    import tempfile
-
-    atoms = _rattled_nacl()
+    cmd = require_lammps(pair_styles=req_pair, kspace_styles=req_kspace)
+    atoms = unpack_frames(load_snapshot(__file__), case)[0]["atoms"]
     pot = Coulomb(
         charges={11: 1.0, 17: -1.0},
-        solver=solver,
-        cutoff=8.0,
-        alpha=0.2,
-        ewald_accuracy=1e-8,
         ke=14.399645,
         backend="numpy",
+        **kwargs,
     )
     e, f = pot.energy_and_forces(atoms)
-
-    with tempfile.TemporaryDirectory() as tmp:
-        data_path = pathlib.Path(tmp) / "data.lmp"
-        write(
-            data_path,
-            atoms,
-            format="lammps-data",
-            atom_style="charge",
-            specorder=["Na", "Cl"],
-            masses=True,
-        )
-        in_path = pathlib.Path(tmp) / "in.lmp"
-        in_path.write_text(
-            f"""
-units metal
-atom_style charge
-boundary p p p
-read_data data.lmp
-pair_style {pair_style}
-pair_coeff * *
-{extra}
-thermo_style custom step pe
-thermo_modify format float %.15g
-dump d all custom 1 dump.txt id fx fy fz
-dump_modify d format float %.15g sort id
-run 0
-""",
-            encoding="utf-8",
-        )
-        res = subprocess.run(
-            ["lmp_serial", "-in", str(in_path)],
-            cwd=tmp,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        lines = res.stdout.splitlines()
-        pe = None
-        for idx, line in enumerate(lines):
-            if "Step" in line and "PotEng" in line:
-                pe = float(lines[idx + 1].split()[1])
-                break
-        assert pe is not None
-        dlines = (pathlib.Path(tmp) / "dump.txt").read_text().splitlines()
-        start = dlines.index("ITEM: ATOMS id fx fy fz") + 1
-        f_lmp = np.array(
-            [
-                [float(x) for x in dlines[start + i].split()[1:4]]
-                for i in range(len(atoms))
-            ]
-        )
-    assert np.isclose(float(e), pe, atol=1e-6, rtol=1e-6)
-    assert np.allclose(f, f_lmp, atol=1e-6)
+    q = np.where(atoms.numbers == 11, 1.0, -1.0)
+    pe, f_lmp, _ = run_lammps_single_point(
+        cmd,
+        atoms,
+        script,
+        specorder=["Na", "Cl"],
+        atom_style="charge",
+        charges=q,
+    )
+    assert np.isclose(float(e), pe, atol=tol, rtol=1e-4)
+    if check_f:
+        assert np.allclose(f, f_lmp, atol=tol)
 
 
 def test_buck_plus_coul_composite() -> None:

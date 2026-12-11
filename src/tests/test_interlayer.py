@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import pathlib
-import shutil
-import subprocess
 
 import numpy as np
 import pytest
 import torch
+from _lammps_snapshot import (
+    assert_frames_match,
+    load_snapshot,
+    require_lammps,
+    run_lammps_single_point,
+    unpack_frames,
+)
 from ase import Atoms
 
 from arrayff import build_potential
@@ -16,8 +21,6 @@ from arrayff.data import resolve_potential
 from arrayff.io.export import export
 from arrayff.models.interlayer import ILP, KolmogorovCrespi
 from arrayff.models.interlayer._torch import ILPTorch, KCTorch
-
-HAS_LMP = shutil.which("lmp_serial") is not None
 
 
 def _bilayer_graphene() -> tuple[Atoms, np.ndarray]:
@@ -128,15 +131,56 @@ def test_interlayer_backends(kind: str, backend: str) -> None:
     assert np.allclose(f, f_ref, atol=tol)
 
 
-@pytest.mark.skipif(not HAS_LMP, reason="lmp_serial not installed")
+@pytest.mark.parametrize(
+    ("case", "kind", "pfile", "extra"),
+    [
+        ("kc_full", "kc", "CC.KC-full", {"mode": "full"}),
+        ("kc_z", "kc", "CC.KC", {"mode": "z"}),
+        ("ilp_c", "ilp", "BNCH.ILP", {}),
+    ],
+)
+def test_interlayer_matches_lammps_snapshot(
+    case: str, kind: str, pfile: str, extra: dict
+) -> None:
+    frames = unpack_frames(load_snapshot(__file__), case)
+    pot = (
+        KolmogorovCrespi(pfile, cutoff=14.0, backend="numpy", **extra)
+        if kind == "kc"
+        else ILP(pfile, cutoff=14.0, backend="numpy")
+    )
+    assert_frames_match(pot, frames, energy_atol=1e-10, force_atol=1e-10)
+
+
+def _write_lmp_kcz(path: pathlib.Path, atoms: Atoms, mols: np.ndarray) -> None:
+    c = atoms.cell.array
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("bilayer-z\n\n")
+        fh.write(f"{len(atoms)} atoms\n2 atom types\n\n")
+        fh.write(f"0.0 {c[0, 0]:.15g} xlo xhi\n")
+        fh.write(f"0.0 {c[1, 1]:.15g} ylo yhi\n")
+        fh.write(f"0.0 {c[2, 2]:.15g} zlo zhi\n")
+        fh.write(f"{c[1, 0]:.15g} {c[2, 0]:.15g} {c[2, 1]:.15g} xy xz yz\n\n")
+        fh.write("Masses\n\n1 12.011\n2 12.011\n\nAtoms\n\n")
+        for idx, (m, p) in enumerate(zip(mols, atoms.positions)):
+            fh.write(
+                f"{idx + 1} {int(m)} {p[0]:.15g} {p[1]:.15g} {p[2]:.15g}\n"
+            )
+
+
 @pytest.mark.parametrize(
     ("kind", "style", "name", "pfile"),
     [
         (
-            "kc",
+            "kc_full",
             "kolmogorov/crespi/full 14.0 1",
             "kolmogorov/crespi/full",
             "CC.KC-full",
+        ),
+        (
+            "kc_z",
+            "kolmogorov/crespi/z 14.0",
+            "kolmogorov/crespi/z",
+            "CC.KC",
         ),
         ("ilp", "ilp/graphene/hbn 14.0 1", "ilp/graphene/hbn", "BNCH.ILP"),
     ],
@@ -144,54 +188,47 @@ def test_interlayer_backends(kind: str, backend: str) -> None:
 def test_interlayer_matches_lammps(
     kind: str, style: str, name: str, pfile: str
 ) -> None:
-    import tempfile
-
+    cmd = require_lammps(pair_styles=(name,))
     atoms, mols = _bilayer_graphene()
     pot_path = resolve_potential(pfile, "interlayer")
-    pot = (
-        KolmogorovCrespi(pot_path, cutoff=14.0, backend="numpy")
-        if kind == "kc"
-        else ILP(pot_path, cutoff=14.0, backend="numpy")
-    )
+    if kind == "kc_full":
+        pot = KolmogorovCrespi(
+            pot_path, mode="full", cutoff=14.0, backend="numpy"
+        )
+    elif kind == "kc_z":
+        pot = KolmogorovCrespi(
+            pot_path, mode="z", cutoff=14.0, backend="numpy"
+        )
+    else:
+        pot = ILP(pot_path, cutoff=14.0, backend="numpy")
     e, f = pot.energy_and_forces(atoms)
-    with tempfile.TemporaryDirectory() as tmp:
-        _write_lmp_full(pathlib.Path(tmp) / "data.lmp", atoms, mols)
-        pathlib.Path(tmp, "in.lmp").write_text(
-            f"""
-units metal
-atom_style full
-boundary p p p
-read_data data.lmp
-pair_style hybrid/overlay {style}
-pair_coeff * * {name} {pot_path} C
-thermo_style custom step pe
-thermo_modify format float %.15g
-dump d all custom 1 dump.txt id fx fy fz
-dump_modify d format float %.15g sort id
-run 0
-""",
-            encoding="utf-8",
+
+    if kind == "kc_z":
+        script = (
+            f"pair_style hybrid/overlay {style}\n"
+            "pair_coeff * * none\n"
+            f"pair_coeff 1 2 {name} {pot_path} C C"
         )
-        res = subprocess.run(
-            ["lmp_serial", "-in", "in.lmp"],
-            cwd=tmp,
-            capture_output=True,
-            text=True,
-            check=True,
+        pe, fl, _ = run_lammps_single_point(
+            cmd,
+            atoms,
+            script,
+            specorder=["C"],
+            atom_style="atomic",
+            data_writer=lambda path, a: _write_lmp_kcz(path, a, mols),
         )
-        lines = res.stdout.splitlines()
-        pe = [
-            float(lines[i + 1].split()[1])
-            for i, line in enumerate(lines)
-            if "Step" in line and "PotEng" in line
-        ][0]
-        dl = pathlib.Path(tmp, "dump.txt").read_text().splitlines()
-        st = dl.index("ITEM: ATOMS id fx fy fz") + 1
-        fl = np.array(
-            [
-                [float(x) for x in dl[st + i].split()[1:4]]
-                for i in range(len(atoms))
-            ]
+    else:
+        script = (
+            f"pair_style hybrid/overlay {style}\n"
+            f"pair_coeff * * {name} {pot_path} C"
+        )
+        pe, fl, _ = run_lammps_single_point(
+            cmd,
+            atoms,
+            script,
+            specorder=["C"],
+            atom_style="full",
+            data_writer=lambda path, a: _write_lmp_full(path, a, mols),
         )
     assert np.isclose(float(e), pe, atol=1e-9, rtol=1e-9)
     assert np.allclose(f, fl, atol=1e-8)

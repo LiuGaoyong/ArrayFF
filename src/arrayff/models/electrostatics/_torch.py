@@ -458,10 +458,7 @@ class PQEqTorch(PQEq, TorchPotential):
         """
         atoms, charges, displacement = self._numpy_state(system, params)
         n = len(atoms)
-        data = self._element_data(np.asarray(atoms.numbers))
-        species = data["species"]
-        matrix = self.ke * self._matrix(atoms, displacement)[:n, :n]
-        matrix[np.diag_indices(n)] += data["hardness"][species]
+        matrix = self._relax_frame(atoms)["matrix"].copy()
         _, shell = self._shell_step(atoms, displacement, charges)
         dtype, device = self._placement.dtype, self._placement.device
         stiffness = torch.as_tensor(

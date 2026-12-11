@@ -684,18 +684,21 @@ def _phi_pair_terms(
     return phi, dphi
 
 
-def _switch_terms(xik, xjk, cmin, cmax, slopes=True) -> tuple[Any, Any, Any]:
+def _switch_terms(
+    xik, xjk, cmin, cmax, slopes=True, bound=None
+) -> tuple[Any, Any, Any]:
     """``s_ijk`` and its derivatives in ``xik`` and ``xjk``."""
     difference = xik - xjk
     square = difference * difference
     denominator = 1.0 - square
-    safe_cm = do("where", cmax > 2.0, cmax, cmax * 0.0 + 2.0)
-    bound = do(
-        "where",
-        cmax > 2.0,
-        safe_cm * safe_cm / (4.0 * (safe_cm - 1.0)),
-        cmax * 0.0 + 1.0,
-    )
+    if bound is None:
+        safe_cm = do("where", cmax > 2.0, cmax, cmax * 0.0 + 2.0)
+        bound = do(
+            "where",
+            cmax > 2.0,
+            safe_cm * safe_cm / (4.0 * (safe_cm - 1.0)),
+            cmax * 0.0 + 1.0,
+        )
     outside = (denominator <= 1e-8) | (xik > bound) | (xjk > bound)
     safe = do("where", outside, denominator * 0.0 + 1.0, denominator)
     numerator = 2.0 * (xik + xjk) - square - 1.0
@@ -717,6 +720,78 @@ def _switch_terms(xik, xjk, cmin, cmax, slopes=True) -> tuple[Any, Any, Any]:
     return value, dik, djk
 
 
+def _switch_terms_compact(
+    xik, xjk, cmin_tab, cmax_tab, bound, c_idx, s1_idx, s2_idx, slopes=True
+) -> tuple[np.ndarray, Any, Any, Any] | None:
+    """Sparse eager-NumPy version of :func:`_switch_terms`.
+
+    Compacts to triplets inside the screening ellipse before gathering
+    ``cmin``/``cmax`` and computing the polynomial and its derivatives.
+    Returns ``None`` on traced backends.
+    """
+    difference = xik - xjk
+    square = difference * difference
+    denominator = 1.0 - square
+    in_ellipse = (denominator > 1e-8) & (xik <= bound) & (xjk <= bound)
+    idx = _active_indices(in_ellipse)
+    if idx is None:
+        return None
+    xik_a = xik[idx]
+    xjk_a = xjk[idx]
+    diff_a = difference[idx]
+    sq_a = square[idx]
+    denom_a = denominator[idx]
+    if cmin_tab.shape[0] == 1:
+        cmin_a = cmin_tab[0, 0, 0]
+        cmax_a = cmax_tab[0, 0, 0]
+    else:
+        ca = c_idx[idx]
+        s1a = s1_idx[idx]
+        s2a = s2_idx[idx]
+        cmin_a = cmin_tab[ca, s1a, s2a]
+        cmax_a = cmax_tab[ca, s1a, s2a]
+    numerator = 2.0 * (xik_a + xjk_a) - sq_a - 1.0
+    width = cmax_a - cmin_a
+    x = (numerator / denom_a - cmin_a) / width
+    live = (x > 0.0) & (x < 1.0)
+    x = do("where", x < 0.0, x * 0.0, do("where", x > 1.0, x * 0.0 + 1.0, x))
+    tail = (1.0 - x) ** 3
+    inner = 1.0 - tail * (1.0 - x)
+    value = inner * inner
+    if not slopes:
+        return idx, value, None, None
+    dsdc = do("where", live, 8.0 * inner * tail / width, x * 0.0)
+    cross = 2.0 * diff_a * numerator / (denom_a * denom_a)
+    dik = dsdc * ((2.0 - 2.0 * diff_a) / denom_a + cross)
+    djk = dsdc * ((2.0 + 2.0 * diff_a) / denom_a - cross)
+    return idx, value, dik, djk
+
+
+def _active_indices(mask: Any) -> np.ndarray | None:
+    """Active row indices on eager NumPy; ``None`` under tracing."""
+    if type(mask) is np.ndarray:
+        return np.flatnonzero(mask)
+    return None
+
+
+def _numpy_triplet_r12(
+    vectors: Any, first: Any, second: Any
+) -> np.ndarray | None:
+    """Compute ``||v[second] - v[first]||^2`` without ``(T, 3)`` temporaries."""
+    if type(vectors) is not np.ndarray:
+        return None
+    vx = np.ascontiguousarray(vectors[:, 0])
+    vy = np.ascontiguousarray(vectors[:, 1])
+    vz = np.ascontiguousarray(vectors[:, 2])
+    dx = vx[second] - vx[first]
+    r12 = dx * dx
+    dy = vy[second] - vy[first]
+    r12 += dy * dy
+    dz = vz[second] - vz[first]
+    r12 += dz * dz
+    return r12
+
+
 def _screening_terms(
     view, nbrs, species, params, slopes=True
 ) -> tuple[Any, Any]:
@@ -727,31 +802,107 @@ def _screening_terms(
         return view.r * 0.0 + 1.0, None
     first = triplets.edge_first
     second = triplets.edge_second
-    d_first = view.vectors[first]
-    d_second = view.vectors[second]
     r2_edges = view.r * view.r
     r1 = r2_edges[first]
     r2 = r2_edges[second]
+    cmin, cmax = params["cmin"], params["cmax"]
+    ebound = params.get("ebound")
+    single_elem = int(cmin.shape[0]) == 1
+
+    r12_np = _numpy_triplet_r12(view.vectors, first, second)
+    if r12_np is not None and ebound is not None:
+        r12: Any = r12_np
+        if single_elem:
+            centre = s_first = s_second = None
+            b1_tab = ebound[0, 0, 0]
+            b2_tab = b1_tab
+        else:
+            centre = species[triplets.center]
+            s_first = species[triplets.first]
+            s_second = species[triplets.second]
+            b1_tab = ebound[centre, s_first, s_second]
+            b2_tab = ebound[centre, s_second, s_first]
+        comp1 = _switch_terms_compact(
+            r2 / r1,
+            r12 / r1,
+            cmin,
+            cmax,
+            b1_tab,
+            centre,
+            s_first,
+            s_second,
+            slopes,
+        )
+        assert comp1 is not None
+        comp2 = _switch_terms_compact(
+            r1 / r2,
+            r12 / r2,
+            cmin,
+            cmax,
+            b2_tab,
+            centre,
+            s_second,
+            s_first,
+            slopes,
+        )
+        assert comp2 is not None
+        idx1, val1, dik1, djk1 = comp1
+        idx2, val2, dik2, djk2 = comp2
+        a1_act = _active_indices(val1 < 1.0)
+        a2_act = _active_indices(val2 < 1.0)
+        assert a1_act is not None and a2_act is not None
+        factors = do("concatenate", [val1[a1_act], val2[a2_act]], axis=0)
+        edges = do(
+            "concatenate",
+            [first[idx1[a1_act]], second[idx2[a2_act]]],
+            axis=0,
+        )
+        blocked = factors <= 0.0
+        safe = do("where", blocked, factors * 0.0 + 1.0, factors)
+        total = segment_sum(do("log", safe), edges, count)
+        hits = segment_sum(
+            do("where", blocked, factors * 0.0 + 1.0, factors * 0.0),
+            edges,
+            count,
+        )
+        screen = do("where", hits > 0.0, total * 0.0, do("exp", total))
+        if not slopes:
+            return screen, None
+        l1 = _active_indices((val1 > 0.0) & (val1 < 1.0))
+        l2 = _active_indices((val2 > 0.0) & (val2 < 1.0))
+        assert l1 is not None and l2 is not None
+        i1 = idx1[l1]
+        i2 = idx2[l2]
+        e_a = do("concatenate", [first[i1], second[i2]], axis=0)
+        e_b = do("concatenate", [second[i1], first[i2]], axis=0)
+        d_a = view.vectors[e_a]
+        d_b = view.vectors[e_b]
+        r_a = r2_edges[e_a]
+        r_b = r2_edges[e_b]
+        r_ab = do("concatenate", [r12[i1], r12[i2]], axis=0)
+        val_l = do("concatenate", [val1[l1], val2[l2]], axis=0)
+        a_l = do("concatenate", [dik1[l1], dik2[l2]], axis=0)
+        b_l = do("concatenate", [djk1[l1], djk2[l2]], axis=0)
+        return screen, (
+            "compact",
+            (e_a, e_b, d_a, d_b, r_a, r_b, r_ab, val_l, a_l, b_l),
+        )
+
+    d_first = view.vectors[first]
+    d_second = view.vectors[second]
     gap = d_second - d_first
     r12 = do("sum", gap * gap, axis=-1)
     centre = species[triplets.center]
     s_first = species[triplets.first]
     s_second = species[triplets.second]
-    cmin, cmax = params["cmin"], params["cmax"]
-    one, a1, b1 = _switch_terms(
-        r2 / r1,
-        r12 / r1,
-        cmin[centre, s_first, s_second],
-        cmax[centre, s_first, s_second],
-        slopes,
-    )
-    two, a2, b2 = _switch_terms(
-        r1 / r2,
-        r12 / r2,
-        cmin[centre, s_second, s_first],
-        cmax[centre, s_second, s_first],
-        slopes,
-    )
+    b1_tab = ebound[centre, s_first, s_second] if ebound is not None else None
+    b2_tab = ebound[centre, s_second, s_first] if ebound is not None else None
+    cmin1 = cmin[centre, s_first, s_second]
+    cmax1 = cmax[centre, s_first, s_second]
+    cmin2 = cmin[centre, s_second, s_first]
+    cmax2 = cmax[centre, s_second, s_first]
+    one, a1, b1 = _switch_terms(r2 / r1, r12 / r1, cmin1, cmax1, slopes, b1_tab)
+    two, a2, b2 = _switch_terms(r1 / r2, r12 / r2, cmin2, cmax2, slopes, b2_tab)
     factors = do("concatenate", [one, two], axis=0)
     edges = do("concatenate", [first, second], axis=0)
     blocked = factors <= 0.0
@@ -776,9 +927,19 @@ def _screening(view, nbrs, species, params):
 
 def _screening_gradient(g_screen, screen, terms, count):
     """``(E, 3)`` gradient on the edge vectors through ``S_ij``."""
+    weight = g_screen * screen
+    if terms[0] == "compact":
+        e_a, e_b, d_a, d_b, r_a, r_b, r_ab, val_l, a_l, b_l = terms[1]
+        q = weight[e_a] / val_l
+        g_ra = -q * (a_l * r_b + b_l * r_ab) / (r_a * r_a)
+        g_rb = q * a_l / r_a
+        g_rab = q * b_l / r_a
+        across = 2.0 * g_rab[:, None] * (d_b - d_a)
+        g_a = 2.0 * g_ra[:, None] * d_a - across
+        g_b = 2.0 * g_rb[:, None] * d_b + across
+        return segment_sum(g_a, e_a, count) + segment_sum(g_b, e_b, count)
     (first, second, d_first, d_second, gap, r1, r2, r12), slopes = terms
     a1, b1, a2, b2, blocked, safe = slopes
-    weight = g_screen * screen
     half = int(first.shape[0])
     ratio = do("where", blocked, safe * 0.0, 1.0 / safe)
     q1 = weight[first] * ratio[:half]
@@ -1342,6 +1503,11 @@ class MEAM(Potential[dict[str, Any]]):
             "s3": sums[:, 2],
             "cmin": cmin,
             "cmax": cmax,
+            "ebound": np.where(
+                cmax > 2.0,
+                cmax * cmax / np.where(cmax > 2.0, 4.0 * (cmax - 1.0), 1.0),
+                1.0,
+            ),
             "pair_re": pair_re,
             "pair_alpha": pair_alpha,
             "pair_ec": pair_ec,

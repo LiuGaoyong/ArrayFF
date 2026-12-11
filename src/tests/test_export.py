@@ -16,7 +16,7 @@ torch = pytest.importorskip("torch")
 
 TESTS = pathlib.Path(__file__).parent
 FFIELD = resolve_potential("ffield.reax.cho", "reaxff")
-NBMO = TESTS / "data" / "uf3" / "NbMo_test.uf3"
+NBMO = TESTS / "test_uf3.uf3"
 MEAM_DIR = data_dir("meam")
 
 

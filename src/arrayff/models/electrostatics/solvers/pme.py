@@ -184,7 +184,12 @@ class PMESolver(CoulombSolver):
         )
 
     def pair_cutoff(self, atoms: Atoms, kernel: Any) -> float | None:
-        return self._setup(atoms, kernel).cutoff
+        pbc = np.asarray(atoms.pbc, dtype=bool)
+        if not pbc.all():
+            raise ScopeError("a PME sum needs a fully periodic cell")
+        if atoms.cell.rank != 3:
+            raise ValueError("a periodic system needs a full 3D cell")
+        return max(self.real_cutoff, kernel.remainder_cutoff(self.accuracy))
 
     def prepare(self, atoms: Atoms, kernel: Any) -> PMELattice:
         setup = self._setup(atoms, kernel)

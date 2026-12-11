@@ -269,14 +269,19 @@ class Electrostatics(Potential[dict[str, Any]]):
         hardness = params["hardness"][system.species]
         return self.ke * coulomb + do("diag", hardness)
 
-    def _solve(self, matrix: Any, chi: Any) -> Any:
+    def _solve_with_mu(self, matrix: Any, chi: Any) -> tuple[Any, Any]:
         if self.solver_method == "cg":
-            return self._solve_cg(matrix, chi)
+            return self._solve_cg_with_mu(matrix, chi)
         if self.solver_method == "minres":
-            return self._solve_minres_operator(lambda v: matrix @ v, chi)
-        return self._solve_dense(matrix, chi)
+            return self._solve_minres_operator_with_mu(
+                lambda v: matrix @ v, chi
+            )
+        return self._solve_dense_with_mu(matrix, chi)
 
-    def _solve_dense(self, matrix: Any, chi: Any) -> Any:
+    def _solve(self, matrix: Any, chi: Any) -> Any:
+        return self._solve_with_mu(matrix, chi)[0]
+
+    def _solve_dense_with_mu(self, matrix: Any, chi: Any) -> tuple[Any, Any]:
         n = matrix.shape[0]
         if (
             self.backend == "numpy"
@@ -291,9 +296,21 @@ class Electrostatics(Potential[dict[str, Any]]):
                 sol = cho_solve(fac, rhs_mat, check_finite=False)
                 y, z = sol[:, 0], sol[:, 1]
                 lam = (y.sum() - self.charge_model.q_total) / z.sum()
-                return y - lam * z
+                return y - lam * z, lam
             except LinAlgError:
-                pass
+                from scipy.linalg import solve as sym_solve
+
+                bordered = np.zeros((n + 1, n + 1), dtype=matrix.dtype)
+                bordered[:n, :n] = matrix
+                bordered[:n, n] = 1.0
+                bordered[n, :n] = 1.0
+                rhs_b = np.empty(n + 1, dtype=chi.dtype)
+                rhs_b[:n] = -chi
+                rhs_b[n] = self.charge_model.q_total
+                sol_b = sym_solve(
+                    bordered, rhs_b, assume_a="sym", check_finite=False
+                )
+                return sol_b[:n], sol_b[n]
         elif self.backend == "torch" and not self._compiles:
             import torch
 
@@ -307,7 +324,7 @@ class Electrostatics(Potential[dict[str, Any]]):
                     sol = torch.cholesky_solve(rhs_mat, chol)
                     y, z = sol[:, 0], sol[:, 1]
                     lam = (y.sum() - self.charge_model.q_total) / z.sum()
-                    return y - lam * z
+                    return y - lam * z, lam
         top = do(
             "concatenate", [matrix, do("ones", (n, 1), like=matrix)], axis=1
         )
@@ -323,7 +340,11 @@ class Electrostatics(Potential[dict[str, Any]]):
             "reshape", do("sum", chi * 0.0) + self.charge_model.q_total, (1,)
         )
         rhs = do("concatenate", [-chi, total], axis=0)
-        return do("linalg.solve", augmented, rhs)[:n]
+        sol = do("linalg.solve", augmented, rhs)
+        return sol[:n], sol[n]
+
+    def _solve_dense(self, matrix: Any, chi: Any) -> Any:
+        return self._solve_dense_with_mu(matrix, chi)[0]
 
     def _cg_guess(self, n: int, like: Any) -> tuple[Any, Any]:
         """Warm start for the two CG solves (numpy only; a constant there)."""
@@ -361,9 +382,9 @@ class Electrostatics(Potential[dict[str, Any]]):
             rho = rho_next
         return solution
 
-    def _solve_cg_operator(
+    def _solve_cg_operator_with_mu(
         self, matvec: Any, diag: Any, chi: Any
-    ) -> Any:
+    ) -> tuple[Any, Any]:
         """Two preconditioned matrix-free solves, then the charge constraint."""
         n = int(chi.shape[0])
         ones = do("ones", (n,), like=chi)
@@ -379,9 +400,16 @@ class Electrostatics(Potential[dict[str, Any]]):
                 np.asarray(to_numpy(response), dtype=float).copy(),
                 np.asarray(to_numpy(constraint), dtype=float).copy(),
             )
-        return response - scale * constraint
+        return response - scale * constraint, -scale
 
-    def _solve_minres_operator(self, matvec: Any, chi: Any) -> Any:
+    def _solve_cg_operator(
+        self, matvec: Any, diag: Any, chi: Any
+    ) -> Any:
+        return self._solve_cg_operator_with_mu(matvec, diag, chi)[0]
+
+    def _solve_minres_operator_with_mu(
+        self, matvec: Any, chi: Any
+    ) -> tuple[Any, Any]:
         """Matrix-free MINRES on the symmetric bordered KKT system."""
         n = int(chi.shape[0])
         total = do(
@@ -401,11 +429,14 @@ class Electrostatics(Potential[dict[str, Any]]):
         else:
             x = do("zeros", (n + 1,), like=rhs)
 
+        rhs_norm = float(np.asarray(to_numpy(do("sqrt", do("sum", rhs * rhs)))))
+        tol = 1e-12 * max(1.0, rhs_norm)
+
         r = rhs - aug_mv(x)
         beta1_t = do("sqrt", do("sum", r * r))
         beta1 = float(np.asarray(to_numpy(beta1_t)))
-        if beta1 < 1e-13:
-            return x[:n]
+        if beta1 <= tol:
+            return x[:n], x[n]
 
         v_prev = do("zeros", (n + 1,), like=rhs)
         v = r / beta1_t
@@ -415,7 +446,6 @@ class Electrostatics(Potential[dict[str, Any]]):
         gamma, sigma = 1.0, 0.0
         beta_prev: Any = 0.0
         eta: Any = beta1_t
-        tol = 1e-12 * max(1.0, beta1)
         limit = max(2 * (n + 1), 1)
         for _ in range(limit):
             u = aug_mv(v) - beta_prev * v_prev
@@ -449,19 +479,25 @@ class Electrostatics(Potential[dict[str, Any]]):
                 n + 1,
                 np.asarray(to_numpy(x), dtype=float).copy(),
             )
-        return x[:n]
+        return x[:n], x[n]
+
+    def _solve_minres_operator(self, matvec: Any, chi: Any) -> Any:
+        return self._solve_minres_operator_with_mu(matvec, chi)[0]
 
     def _solve_operator(self, matvec: Any, diag: Any, chi: Any) -> Any:
         if self.solver_method == "minres":
             return self._solve_minres_operator(matvec, chi)
         return self._solve_cg_operator(matvec, diag, chi)
 
-    def _solve_cg(self, matrix: Any, chi: Any) -> Any:
+    def _solve_cg_with_mu(self, matrix: Any, chi: Any) -> tuple[Any, Any]:
         """Two preconditioned solves on a dense matrix, then the constraint."""
         diag = do("einsum", "ii->i", matrix)
-        return self._solve_cg_operator(
+        return self._solve_cg_operator_with_mu(
             lambda v: do("matmul", matrix, v), diag, chi
         )
+
+    def _solve_cg(self, matrix: Any, chi: Any) -> Any:
+        return self._solve_cg_with_mu(matrix, chi)[0]
 
     def _hardness_operator(
         self,
@@ -558,20 +594,29 @@ class Electrostatics(Potential[dict[str, Any]]):
             h_mv, diag, structure = self._hardness_operator(
                 solver, view, phi, system, nbrs, params
             )
-            charges = self._solve_operator(h_mv, diag, chi)
+            if self.solver_method == "minres":
+                charges, mu = self._solve_minres_operator_with_mu(h_mv, chi)
+            else:
+                charges, mu = self._solve_cg_operator_with_mu(h_mv, diag, chi)
             out: dict[str, Any] = {}
             if "energy" in want:
-                energy = self._energy_from_hq(charges, chi, h_mv(charges))
+                # At equilibrium H q* + mu 1 = -chi, so
+                # E(q*) = 0.5 * (chi^T q* - mu * q_total) without an extra h_mv.
+                energy = 0.5 * (
+                    do("sum", chi * charges) - mu * self.charge_model.q_total
+                )
                 out["energy"] = do("reshape", energy, (1,))
         else:
             coulomb, structure = solver.assemble_with_structure(
                 view, phi, system, nbrs
             )
             matrix = self._hardness(coulomb, system, params)
-            charges = self._solve(matrix, chi)
+            charges, mu = self._solve_with_mu(matrix, chi)
             out = {}
             if "energy" in want:
-                energy = self._energy(charges, chi, matrix)
+                energy = 0.5 * (
+                    do("sum", chi * charges) - mu * self.charge_model.q_total
+                )
                 out["energy"] = do("reshape", energy, (1,))
         if "charges" in want:
             out["charges"] = charges

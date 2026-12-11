@@ -369,6 +369,8 @@ class Coulomb(Potential[dict[str, Any]]):
         if system.n_graphs != 1:
             raise ScopeError("Coulomb Ewald/PME/direct is not batched")
         q = self._atom_charges(system, params)
+        if want == ("charges",):
+            return {"charges": q}
         solver = self._solver_from(nbrs)
         view, phi, dphi = solver.real_space(system, nbrs, self.kernel, params)
         j_mv, _, structure = solver.operator(view, phi, system, nbrs)
@@ -382,8 +384,13 @@ class Coulomb(Potential[dict[str, Any]]):
         want_stress = "stress" in want
         if not (want_forces or want_stress):
             return out
-        coefficient = (
-            self.ke * view.gather_i(q) * view.gather_j(q) * dphi / view.r
+        pos_r = view.r > 0.0
+        r_safe = do("where", pos_r, view.r, 1.0)
+        coefficient = do(
+            "where",
+            pos_r,
+            self.ke * view.gather_i(q) * view.gather_j(q) * dphi / r_safe,
+            0.0,
         )
         lattice_forces, lattice_virial = solver.lattice_derivatives(
             q,

@@ -246,7 +246,7 @@ class ForceBiasMove(Move):
             return None
         forces = ensemble._forces()
         beta = float(ensemble.beta)
-        delta = self._deltas(atoms)
+        delta, lightest = self._deltas_and_lightest(atoms, fixed)
         gamma = self._gamma(forces, beta, delta)
         xi = self._sample_xi(gamma, rng)
         displacement = xi * delta
@@ -259,7 +259,7 @@ class ForceBiasMove(Move):
             atoms.wrap()
             if fixed is not None:
                 atoms.positions[fixed] = previous[fixed]
-        self._advance_time(ensemble, atoms, beta)
+        self._advance_time(ensemble, atoms, beta, lightest)
         return {
             "positions": previous,
             "xi": xi,
@@ -268,7 +268,19 @@ class ForceBiasMove(Move):
             "fixed": fixed,
         }
 
-    def _advance_time(self, ensemble: Any, atoms: Atoms, beta: float) -> None:
+    def _deltas_and_lightest(
+        self, atoms: Atoms, fixed: np.ndarray | None
+    ) -> tuple[Any, float | None]:
+        del fixed
+        return self._deltas(atoms), None
+
+    def _advance_time(
+        self,
+        ensemble: Any,
+        atoms: Atoms,
+        beta: float,
+        lightest: float | None = None,
+    ) -> None:
         return None
 
     def revert(self, atoms: Atoms, trial: Any) -> None:
@@ -323,19 +335,38 @@ class TimeStampedMove(ForceBiasMove):
         return log_mees_proposal(xi, gamma)
 
     @staticmethod
-    def _lightest_mass(atoms: Atoms) -> float:
-        masses = np.asarray(atoms.get_masses(), dtype=float)
-        fixed = _fixed_mask(atoms)
+    def _lightest_mass(
+        atoms: Atoms,
+        masses: np.ndarray | None = None,
+        fixed: np.ndarray | None = None,
+    ) -> float:
+        if masses is None:
+            masses = np.asarray(atoms.get_masses(), dtype=float)
+        if fixed is None:
+            fixed = _fixed_mask(atoms)
         if fixed is not None and not bool(np.all(fixed)):
             return float(masses[~fixed].min())
         return float(masses.min())
 
-    def _deltas(self, atoms: Atoms) -> np.ndarray:
+    def _deltas_and_lightest(
+        self, atoms: Atoms, fixed: np.ndarray | None
+    ) -> tuple[np.ndarray, float]:
         masses = np.asarray(atoms.get_masses(), dtype=float)
-        lightest = self._lightest_mass(atoms)
+        lightest = self._lightest_mass(atoms, masses=masses, fixed=fixed)
         scaled = self.delta * (lightest / masses) ** self.mass_exponent
-        return scaled[:, None]
+        return scaled[:, None], lightest
 
-    def _advance_time(self, ensemble: Any, atoms: Atoms, beta: float) -> None:
-        step = _mean_timestep(self.delta, self._lightest_mass(atoms), beta)
+    def _deltas(self, atoms: Atoms) -> np.ndarray:
+        return self._deltas_and_lightest(atoms, _fixed_mask(atoms))[0]
+
+    def _advance_time(
+        self,
+        ensemble: Any,
+        atoms: Atoms,
+        beta: float,
+        lightest: float | None = None,
+    ) -> None:
+        if lightest is None:
+            lightest = self._lightest_mass(atoms)
+        step = _mean_timestep(self.delta, lightest, beta)
         ensemble.time = float(getattr(ensemble, "time", 0.0)) + float(step)

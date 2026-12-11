@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import numpy as np
-from ase import Atoms
 from ase.data import chemical_symbols
 
 from arrayff.core.dispatch import do, segment_sum
@@ -56,6 +55,13 @@ def _raw_pair(
     u = steric + coul + dip + vdw
     du = d_steric + d_coul + d_dip + d_vdw
     return u, du
+
+
+def _active_indices(mask: Any) -> np.ndarray | None:
+    """Return flat indices of active entries on eager NumPy, else ``None``."""
+    if type(mask) is np.ndarray:
+        return np.flatnonzero(mask)
+    return None
 
 
 class Vashishta(Potential[dict[str, Any]]):
@@ -116,27 +122,28 @@ class Vashishta(Potential[dict[str, Any]]):
             element_map=element_map,
         )
 
-    def _with_triplets(self, base: Neighbors) -> Neighbors:
-        if base.triplets is not None:
-            return base
-        source, target, valid = flat_pairs(base.pairs)
+    def _extend_neighbors(self, system: System, nbrs: Neighbors) -> Neighbors:
+        if nbrs.triplets is not None:
+            return nbrs
+        pairs_np = nbrs.pairs.to_backend("numpy")
+        source, target, valid = flat_pairs(pairs_np)
+        r0_max = max(
+            (
+                float(e.r0)
+                for e in self.parameters.entries.values()
+                if e.B != 0.0
+            ),
+            default=0.0,
+        )
+        if r0_max <= 0.0:
+            return nbrs
+        view = pair_view(system, pairs_np)
+        r_np = np.asarray(view.r, dtype=float).reshape(-1)
+        valid = valid & (r_np < r0_max + self.skin)
         triplets = triplets_from_edges(source, target, valid).to_backend(
             self.backend, device=self.device
         )
-        return Neighbors(pairs=base.pairs, triplets=triplets)
-
-    def _extend_neighbors(self, system: System, nbrs: Neighbors) -> Neighbors:
-        return self._with_triplets(nbrs)
-
-    def _table(self, atoms: Atoms) -> Neighbors:
-        base = super()._table(atoms)
-        if self._triplets_for is not base or self._extended is None:
-            self._extended = self._with_triplets(base)
-            self._triplets_for = base
-        return self._extended
-
-    def _batch_table(self, atoms_list):
-        return self._with_triplets(super()._batch_table(atoms_list))
+        return Neighbors(pairs=nbrs.pairs, triplets=triplets)
 
     def _symbols(self, elements: np.ndarray) -> list[str]:
         mapped = self._map_elements(elements)
@@ -210,6 +217,7 @@ class Vashishta(Potential[dict[str, Any]]):
         params: dict[str, Any],
         *,
         with_derivatives: bool,
+        with_stress: bool = True,
     ) -> tuple[Any, Any, Any, Any, Any]:
         species = system.species
         view = pair_view(system, nbrs.pairs)
@@ -231,7 +239,20 @@ class Vashishta(Potential[dict[str, Any]]):
         W = params["W"][si, sj]
 
         u_r, du_r = _raw_pair(r_safe, H, eta, qq, inv_l1, D, inv_l4, W)
-        u_rc, du_rc = _raw_pair(rc_safe, H, eta, qq, inv_l1, D, inv_l4, W)
+        rc_grid = params["rc"]
+        rc_grid_safe = do("where", rc_grid > 0.0, rc_grid, 1.0)
+        u_rc_grid, du_rc_grid = _raw_pair(
+            rc_grid_safe,
+            params["H"],
+            params["eta"],
+            params["qq"],
+            params["inv_l1"],
+            params["D"],
+            params["inv_l4"],
+            params["W"],
+        )
+        u_rc = u_rc_grid[si, sj]
+        du_rc = du_rc_grid[si, sj]
 
         phi2 = do(
             "where", inside2, u_r - u_rc - (r_safe - rc_safe) * du_rc, 0.0
@@ -252,8 +273,6 @@ class Vashishta(Potential[dict[str, Any]]):
         first = triplets.first
         second = triplets.second
 
-        vec_ij = view.vectors[e_ij]
-        vec_ik = view.vectors[e_ik]
         r_ij = view.r[e_ij]
         r_ik = view.r[e_ik]
 
@@ -262,16 +281,37 @@ class Vashishta(Potential[dict[str, Any]]):
         ss = species[second]
 
         B3 = params["B3"][sc, sf, ss]
-        gamma = params["gamma3"][sc, sf, ss]
         r0 = params["r0_3"][sc, sf, ss]
-        C3 = params["C3"][sc, sf, ss]
-        cos0 = params["cos0_3"][sc, sf, ss]
 
-        in_ij = do("logical_and", r_ij < r0, r_ij > 0.0)
-        in_ik = do("logical_and", r_ik < r0, r_ik > 0.0)
+        in_ij = do("logical_and", r_ij < r0 - 1e-12, r_ij > 0.0)
+        in_ik = do("logical_and", r_ik < r0 - 1e-12, r_ik > 0.0)
         inside3 = do("logical_and", do("logical_and", in_ij, in_ik), B3 != 0.0)
         if triplets.mask is not None:
             inside3 = do("logical_and", inside3, triplets.mask)
+
+        active = _active_indices(inside3)
+        if active is not None:
+            if len(active) == 0:
+                return energies, view, pair_coeff, None, None
+            e_ij = e_ij[active]
+            e_ik = e_ik[active]
+            center = center[active]
+            first = first[active]
+            second = second[active]
+            r_ij = r_ij[active]
+            r_ik = r_ik[active]
+            sc = sc[active]
+            sf = sf[active]
+            ss = ss[active]
+            B3 = B3[active]
+            r0 = r0[active]
+            inside3 = inside3[active]
+
+        vec_ij = view.vectors[e_ij]
+        vec_ik = view.vectors[e_ik]
+        gamma = params["gamma3"][sc, sf, ss]
+        C3 = params["C3"][sc, sf, ss]
+        cos0 = params["cos0_3"][sc, sf, ss]
 
         rij_s = do("where", inside3, r_ij, 1.0)
         rik_s = do("where", inside3, r_ik, 1.0)
@@ -323,11 +363,13 @@ class Vashishta(Potential[dict[str, Any]]):
             - segment_sum(g_ij, first, n_atoms)
             - segment_sum(g_ik, second, n_atoms)
         )
-        v3_tri = (
-            vec_ij[:, :, None] * g_ij[:, None, :]
-            + vec_ik[:, :, None] * g_ik[:, None, :]
-        )
-        v3_atom = segment_sum(v3_tri, center, n_atoms)
+        v3_atom = None
+        if with_stress:
+            v3_tri = (
+                vec_ij[:, :, None] * g_ij[:, None, :]
+                + vec_ik[:, :, None] * g_ik[:, None, :]
+            )
+            v3_atom = segment_sum(v3_tri, center, n_atoms)
         return energies, view, pair_coeff, f3, v3_atom
 
     def per_atom_energy(
@@ -347,7 +389,11 @@ class Vashishta(Potential[dict[str, Any]]):
     ) -> dict[str, Any]:
         with_deriv = "forces" in want or "stress" in want
         energies, view, pair_coeff, f3, v3_atom = self._vashishta_terms(
-            system, nbrs, params, with_derivatives=with_deriv
+            system,
+            nbrs,
+            params,
+            with_derivatives=with_deriv,
+            with_stress="stress" in want,
         )
         out: dict[str, Any] = {}
         if "energy" in want:

@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ase.data import atomic_masses, chemical_symbols
+from ase.data import atomic_masses, atomic_numbers, chemical_symbols
 
 __all__ = [
     "EAMTable",
@@ -68,6 +68,33 @@ class EAMTable:
         return int(matches[0])
 
 
+def _is_float_token(token: str) -> bool:
+    try:
+        float(token)
+    except ValueError:
+        return False
+    return True
+
+
+def _resolve_atomic_number(symbol: str, raw_z: int) -> int:
+    z_sym = atomic_numbers.get(symbol, 0)
+    if z_sym > 0:
+        return int(z_sym)
+    return int(raw_z)
+
+
+def _consume_element_header(
+    data: list[str], cursor: int, path: str | pathlib.Path
+) -> tuple[int, int]:
+    if cursor + 3 > len(data):
+        raise ValueError(f"{path}: truncated EAM element header")
+    raw_z = int(data[cursor])
+    cursor += 3  # Z, mass, lattice constant
+    if cursor < len(data) and not _is_float_token(data[cursor]):
+        cursor += 1  # optional lattice type name (e.g. fcc, bcc)
+    return raw_z, cursor
+
+
 def read_setfl(path: str | pathlib.Path) -> EAMTable:
     """Read an EAM ``setfl`` file."""
     with open(path, encoding="utf-8", errors="replace") as handle:
@@ -81,8 +108,8 @@ def read_setfl(path: str | pathlib.Path) -> EAMTable:
     nelements = int(data[0])
     if nelements <= 0:
         raise ValueError(f"{path}: nelements must be positive")
-    cursor = 1
-    cursor += nelements  # element names (the atomic numbers follow later)
+    names = data[1 : 1 + nelements]
+    cursor = 1 + nelements
     nrho = int(data[cursor])
     drho = float(data[cursor + 1])
     nr = int(data[cursor + 2])
@@ -91,23 +118,25 @@ def read_setfl(path: str | pathlib.Path) -> EAMTable:
     cursor += 5
     if nrho <= 0 or nr <= 0:
         raise ValueError(f"{path}: nrho and nr must be positive")
-    expected = (
+    min_expected = (
         cursor
-        + nelements * (4 + nrho + nr)
+        + nelements * (3 + nrho + nr)
         + nr * nelements * (nelements + 1) // 2
     )
-    if len(data) < expected:
+    if len(data) < min_expected:
         raise ValueError(
             f"{path}: truncated EAM setfl file "
-            f"(expected at least {expected} values, got {len(data)})"
+            f"(expected at least {min_expected} values, got {len(data)})"
         )
 
     embedded = np.zeros((nelements, nrho))
     density = np.zeros((nelements, nr))
     z = np.zeros(nelements, dtype=int)
     for element in range(nelements):
-        z[element] = int(data[cursor])
-        cursor += 4  # Z, mass, lattice constant, lattice type name
+        raw_z, cursor = _consume_element_header(data, cursor, path)
+        z[element] = _resolve_atomic_number(names[element], raw_z)
+        if cursor + nrho + nr > len(data):
+            raise ValueError(f"{path}: truncated EAM setfl element block")
         embedded[element] = np.asarray(
             data[cursor : cursor + nrho], dtype=float
         )
@@ -118,6 +147,8 @@ def read_setfl(path: str | pathlib.Path) -> EAMTable:
     rphi = np.zeros((nelements, nelements, nr))
     for i in range(nelements):
         for j in range(i + 1):
+            if cursor + nr > len(data):
+                raise ValueError(f"{path}: truncated EAM setfl pair block")
             rphi[j, i] = np.asarray(data[cursor : cursor + nr], dtype=float)
             rphi[i, j] = rphi[j, i]
             cursor += nr
@@ -154,6 +185,7 @@ def read_fs(path: str | pathlib.Path) -> EAMTable:
     nelements = int(data[0])
     if nelements <= 0:
         raise ValueError(f"{path}: nelements must be positive")
+    names = data[1 : 1 + nelements]
     cursor = 1 + nelements
     nrho = int(data[cursor])
     drho = float(data[cursor + 1])
@@ -163,23 +195,25 @@ def read_fs(path: str | pathlib.Path) -> EAMTable:
     cursor += 5
     if nrho <= 0 or nr <= 0:
         raise ValueError(f"{path}: nrho and nr must be positive")
-    expected = (
+    min_expected = (
         cursor
-        + nelements * (4 + nrho + nelements * nr)
+        + nelements * (3 + nrho + nelements * nr)
         + nr * nelements * (nelements + 1) // 2
     )
-    if len(data) < expected:
+    if len(data) < min_expected:
         raise ValueError(
             f"{path}: truncated EAM/FS file "
-            f"(expected at least {expected} values, got {len(data)})"
+            f"(expected at least {min_expected} values, got {len(data)})"
         )
 
     embedded = np.zeros((nelements, nrho))
     density = np.zeros((nelements, nelements, nr))
     z = np.zeros(nelements, dtype=int)
     for elem in range(nelements):
-        z[elem] = int(data[cursor])
-        cursor += 4
+        raw_z, cursor = _consume_element_header(data, cursor, path)
+        z[elem] = _resolve_atomic_number(names[elem], raw_z)
+        if cursor + nrho + nelements * nr > len(data):
+            raise ValueError(f"{path}: truncated EAM/FS element block")
         embedded[elem] = np.asarray(data[cursor : cursor + nrho], dtype=float)
         cursor += nrho
         for dst in range(nelements):
@@ -191,6 +225,8 @@ def read_fs(path: str | pathlib.Path) -> EAMTable:
     rphi = np.zeros((nelements, nelements, nr))
     for i in range(nelements):
         for j in range(i + 1):
+            if cursor + nr > len(data):
+                raise ValueError(f"{path}: truncated EAM/FS pair block")
             rphi[j, i] = np.asarray(data[cursor : cursor + nr], dtype=float)
             rphi[i, j] = rphi[j, i]
             cursor += nr

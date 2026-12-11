@@ -262,3 +262,40 @@ def test_real_nequip_gnn_inference_and_training(tmp_path):
     probe.calc = loaded.to_calculator()
     assert np.isfinite(probe.get_potential_energy())
     assert probe.get_forces().shape == (len(probe), 3)
+
+
+def test_nequip_matches_official_ase_calculator():
+    pytest.importorskip("nequip")
+    from nequip.data.transforms import (
+        ChemicalSpeciesToAtomTypeMapper,
+        NeighborListTransform,
+    )
+    from nequip.integrations.ase import NequIPCalculator
+
+    cfg_dict = {
+        "r_max": 4.5,
+        "num_layers": 2,
+        "l_max": 1,
+        "num_features": 8,
+        "type_names": ["Si"],
+        "seed": 0,
+    }
+    pot = NequIP(cfg_dict, species=[14])
+    pot._module.eval()
+    calc = NequIPCalculator(
+        model=pot._module,
+        device="cpu",
+        transforms=[
+            ChemicalSpeciesToAtomTypeMapper(["Si"]),
+            NeighborListTransform(r_max=4.5),
+        ],
+    )
+    for seed in (1, 2, 3):
+        atoms = _si_crystal(seed=seed)
+        e_aff, f_aff = pot.energy_and_forces(atoms)
+        ref = atoms.copy()
+        ref.calc = calc
+        assert float(e_aff) == pytest.approx(
+            float(ref.get_potential_energy()), abs=1e-10
+        )
+        np.testing.assert_allclose(f_aff, ref.get_forces(), atol=1e-10)

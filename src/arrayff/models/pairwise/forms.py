@@ -284,7 +284,12 @@ class ZBL(PairForm):
         pref = params["pref"]
         inv_a = params["inv_a"]
         e, de, _ = self._raw_terms(r, pref, inv_a)
-        a_coef, b_coef, c_coef = self._switch_coeffs(pref, inv_a)
+        if "a_coef" in params:
+            a_coef = params["a_coef"]
+            b_coef = params["b_coef"]
+            c_coef = params["c_coef"]
+        else:
+            a_coef, b_coef, c_coef = self._switch_coeffs(pref, inv_a)
         t = do("where", r > self.inner, r - self.inner, 0.0)
         t2 = t * t
         t3 = t2 * t
@@ -293,8 +298,21 @@ class ZBL(PairForm):
         return val, deriv
 
     def energy(self, r: Any, params: dict[str, Any]) -> Any:
-        val, _ = self.energy_and_derivative(r, params)
-        return val
+        pref = params["pref"]
+        inv_a = params["inv_a"]
+        phi: Any = 0.0
+        for ci, di in zip(_ZBL_C, _ZBL_D):
+            phi = phi + ci * do("exp", -(di * inv_a) * r)
+        e = pref * phi / r
+        if "a_coef" in params:
+            a_coef = params["a_coef"]
+            b_coef = params["b_coef"]
+            c_coef = params["c_coef"]
+        else:
+            a_coef, b_coef, c_coef = self._switch_coeffs(pref, inv_a)
+        t = do("where", r > self.inner, r - self.inner, 0.0)
+        t3 = t * t * t
+        return e + (a_coef / 3.0) * t3 + (b_coef / 4.0) * (t3 * t) + c_coef
 
     def d_energy_dr(self, r: Any, params: dict[str, Any]) -> Any:
         _, deriv = self.energy_and_derivative(r, params)

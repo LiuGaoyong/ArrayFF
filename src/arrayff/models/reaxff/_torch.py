@@ -379,16 +379,17 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         return super()._context(atoms)
 
     # -- tables ----------------------------------------------------------------
-    def _scatter(self, section: str, column: int) -> torch.Tensor:
-        """Table of field ``column`` of ``section`` (zero where absent)."""
+    def _scatter_all(self, section: str) -> tuple[torch.Tensor, ...]:
+        """Scatter every column of ``section`` in one ``index_put`` call."""
         rows = self.ffield_params[section]
+        n_cols = rows.shape[1]
         positions = getattr(self, f"_pos_{section}")
         owners = getattr(self, f"_own_{section}")
-        base = rows.new_zeros(self._shapes[section])
+        base = rows.new_zeros(self._shapes[section] + (n_cols,))
         if positions.shape[0] == 0:
-            return base
+            return base.unbind(-1)
         index = tuple(positions[:, axis] for axis in range(positions.shape[1]))
-        return base.index_put(index, rows[owners, column])
+        return base.index_put(index, rows[owners]).unbind(-1)
 
     def _atom_table(self) -> dict[str, torch.Tensor]:
         columns = self.ffield_params["atom"].unbind(-1)
@@ -417,12 +418,14 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
             "ecore": _geometric(atom["ecore2"]),
             "acore": _geometric(atom["acore2"]),
         }
+        offdiag_cols = self._scatter_all("offdiag")
         for k, (name, key, factor) in enumerate(_OVERRIDES):
             column = OFFDIAG_FIELDS.index(key)
-            value = factor * self._scatter("offdiag", column)
+            value = factor * offdiag_cols[column]
             pair[name] = torch.where(self._override[k], value, pair[name])
+        bond_cols = self._scatter_all("bond")
         for column, name in enumerate(_BOND_NAMES):
-            pair[name] = self._scatter("bond", column)
+            pair[name] = bond_cols[column]
         return pair
 
     def _full_tables(self) -> dict[str, dict[str, Any]]:
@@ -437,10 +440,8 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
             ("torsion", "torsion"),
             ("hbond", "hbond"),
         ):
-            tables[group] = {
-                name: self._scatter(section, column)
-                for column, name in enumerate(_FIELDS[section])
-            }
+            cols = self._scatter_all(section)
+            tables[group] = dict(zip(_FIELDS[section], cols))
         for group, names in self._fixed.items():
             for name, buffer in names.items():
                 tables[group].setdefault(name, getattr(self, buffer))

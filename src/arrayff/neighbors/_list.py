@@ -168,25 +168,59 @@ def _tree_get_distance_pairs(
         offset2 = -np.floor(p2 @ inv_rcell).astype(int)
         p1_wrapped = p1 + offset1 @ rcell
         p2_wrapped = p2 + offset2 @ rcell
-        # Enumerate all the periodic images of the first points set.
+        # Enumerate periodic images of p1, keeping only atoms whose fractional
+        # coordinates lie within the ghost-layer margin of [0, 1)^3.
         pbc = np.asarray([True, True, True])
         n = __ase_calc_expansion(rcell, pbc, max_distance / 2)
         nrange3 = [range(-i, i + 1) for i in n]
         shift_vectors = np.array(list(itertools.product(*nrange3)), dtype=int)
-        arr_p1 = p1_wrapped[None, :, :] + (shift_vectors @ rcell)[:, None, :]
-        arr_p1 = arr_p1.reshape(-1, 3)
+        frac1 = p1_wrapped @ inv_rcell
+        margin = max_distance * np.linalg.norm(inv_rcell, axis=0) + 1e-9
+        pts_list: list[np.ndarray] = []
+        idx_list: list[np.ndarray] = []
+        sv_list: list[np.ndarray] = []
+        all_idx = np.arange(l1, dtype=int)
+        for sv in shift_vectors:
+            if sv[0] == 0 and sv[1] == 0 and sv[2] == 0:
+                pts_list.append(p1_wrapped)
+                idx_list.append(all_idx)
+                sv_list.append(np.zeros((l1, 3), dtype=int))
+                continue
+            keep = np.ones(l1, dtype=bool)
+            for axis in range(3):
+                s_a = int(sv[axis])
+                if s_a > 0:
+                    keep &= frac1[:, axis] <= 1.0 + margin[axis] - s_a
+                elif s_a < 0:
+                    keep &= frac1[:, axis] >= -margin[axis] - s_a
+            kept = np.flatnonzero(keep)
+            if len(kept) == 0:
+                continue
+            pts_list.append(p1_wrapped[kept] + sv @ rcell)
+            idx_list.append(kept)
+            sv_list.append(np.broadcast_to(sv, (len(kept), 3)))
+        if not pts_list:
+            empty_i = np.empty(0, dtype=int)
+            return (
+                empty_i,
+                empty_i,
+                np.empty((0, 3), dtype=int),
+                np.empty(0, dtype=float) if return_distance else None,
+            )
+        arr_p1 = np.concatenate(pts_list, axis=0)
+        orig_idx = np.concatenate(idx_list, axis=0)
+        orig_sv = np.concatenate(sv_list, axis=0)
         source, target, dist = query(
             arr_p1, p2_wrapped, max_distance, bool(return_distance)
         )
-        image_idx, source = np.divmod(source, l1)
+        src_sv = orig_sv[source]
+        source = orig_idx[source]
         # The distance vector in the reduced cell is
         #     D = p2[target] - p1[source] + shift_rcell @ rcell,
         # and it is converted to the original cell by `rcell = op @ cell`,
         # i.e. shift = shift_rcell @ op, so that
         #     D = p2[target] - p1[source] + shift @ cell
-        shift_rcell = (
-            offset2[target] - offset1[source] - shift_vectors[image_idx]
-        )
+        shift_rcell = offset2[target] - offset1[source] - src_sv
         shift = shift_rcell @ op
         return (
             source.astype(int),
@@ -459,6 +493,38 @@ def _matscipy_neighbor_list(
 
 #############################################################
 # VESIN for `neighbor_list`
+def _mixed_pbc_aux_atoms(a: Atoms, cutoff: float) -> Atoms | None:
+    """Pad non-periodic axes with orthogonal vacuum > ``span + 2 * cutoff``.
+
+    Returns an all-periodic :class:`ase.Atoms` whose periodic neighbor list
+    within ``cutoff`` is identical to ``a``'s mixed-PBC neighbor list (every
+    returned shift along a non-periodic axis is guaranteed zero).  Returns
+    ``None`` when the periodic lattice vectors are rank-deficient.
+    """
+    pbc = np.asarray(a.pbc, dtype=bool)
+    cell = np.asarray(a.cell.array, dtype=float)
+    per_axes = np.flatnonzero(pbc)
+    open_axes = np.flatnonzero(~pbc)
+    basis = cell[per_axes]
+    if np.linalg.matrix_rank(basis) < len(per_axes):
+        return None
+    # Orthonormal basis for the orthogonal complement of ``basis``.
+    _, _, vt = np.linalg.svd(basis, full_matrices=True)
+    perp = vt[len(per_axes) :]  # (len(open_axes), 3)
+    pos = np.asarray(a.positions, dtype=float)
+    aux_cell = cell.copy()
+    for axis, unit in zip(open_axes, perp):
+        proj = pos @ unit
+        span = float(proj.max() - proj.min()) if len(pos) > 0 else 0.0
+        aux_cell[axis] = (span + 2.0 * float(cutoff) + 1.0) * unit
+    return Atoms(
+        numbers=a.numbers,
+        positions=pos,
+        cell=aux_cell,
+        pbc=(True, True, True),
+    )
+
+
 def _vesin_neighbor_list(
     quantities: str,
     a: Atoms,
@@ -634,21 +700,42 @@ def neighbor_list(
     elif backend in ("scipy", "sklearn", "pmg", "pymatgen"):
         pbc = np.asarray(a.pbc, dtype=bool)
         if pbc.any() and not pbc.all():
-            # The scipy/sklearn/pymatgen wrappers only implement all-periodic or
-            # non-periodic cells; fall back to ASE for mixed boundary
-            # conditions instead of silently treating all axes as periodic.
             if indices is not None:
                 raise ValueError(
                     "mixed pbc with indices is only supported by "
                     "backend='ase_kdtree'"
                 )
-            result = _ase_neighbor_list_3loop(
-                quantities=quantities,
-                a=a,
-                cutoff=float(cutoff),
-                self_interaction=self_interaction,
-                max_nbins=int(max_nbins),
-            )  # type: ignore
+            aux = _mixed_pbc_aux_atoms(a, float(cutoff))
+            if aux is not None:
+                global _VESIN_AVAILABLE
+                if _VESIN_AVAILABLE is None:
+                    _VESIN_AVAILABLE = is_available("vesin")
+                if _VESIN_AVAILABLE:
+                    result = _vesin_neighbor_list(
+                        quantities=quantities,
+                        a=aux,
+                        cutoff=float(cutoff),
+                        self_interaction=self_interaction,
+                        max_nbins=int(max_nbins),
+                    )
+                else:
+                    result = distance_pairs(
+                        quantities=quantities,
+                        p1=aux.positions,
+                        p2=aux.positions,
+                        cell=aux.cell,
+                        cutoff=cutoff,
+                        backend=backend,
+                        pbc=np.array([True, True, True]),
+                    )
+            else:
+                result = _ase_neighbor_list_3loop(
+                    quantities=quantities,
+                    a=a,
+                    cutoff=float(cutoff),
+                    self_interaction=self_interaction,
+                    max_nbins=int(max_nbins),
+                )  # type: ignore
         else:
             selected = indices
             p1 = a.positions if selected is None else a.positions[selected]

@@ -225,7 +225,10 @@ class CompositePotential(PotentialBase):
         sys_np = System.from_atoms(atoms)
         view = table.within(reach, sys_np)
         pairs = view.pairs
-        if getattr(component, "layout", "edges") == "padded":
+        if (
+            getattr(component, "layout", "edges") == "padded"
+            and isinstance(pairs, NeighborEdgeList)
+        ):
             pairs = pairs.to_padded(
                 len(atoms), max_neighbors=component.max_neighbors
             )

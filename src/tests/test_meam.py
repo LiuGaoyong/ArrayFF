@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 import numpy as np
 import pytest
+from _lammps_snapshot import (
+    assert_frames_match,
+    load_snapshot,
+    require_lammps,
+    run_lammps_single_point,
+    unpack_frames,
+)
 from ase.build import bulk
 from ase.io import write
 
@@ -22,9 +28,9 @@ NI = resolve_potential("Ni.meam", "meam")
 
 def _lammps(atoms, library: str, meam: str, element: str):
     """Return LAMMPS ``(energy, forces, per-atom energies)``."""
-    lammps = shutil.which("lmp_serial")
-    if lammps is None or not Path(library).exists():
-        pytest.skip("lmp_serial or the MEAM library is not installed")
+    lammps = require_lammps(pair_styles=("meam",))
+    if not Path(library).exists():
+        pytest.skip("MEAM library file is not installed")
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         write(root / "data.lmp", atoms, format="lammps-data", masses=True)
@@ -612,7 +618,35 @@ def test_meam_2nn_and_lattices_analytic_vs_autodiff(
     assert np.allclose(res_a["stress"], res_ad["stress"], atol=1e-11)
 
 
-@pytest.mark.skipif(shutil.which("lmp_serial") is None, reason="no lmp_serial")
+@pytest.mark.parametrize(
+    ("case", "lib", "meam_f", "elems"),
+    [
+        ("meam_cu_1nn", "library.meam", "Cu.meam", ("Cu",)),
+        ("meam_ni_1nn", "library.meam", "Ni.meam", ("Ni",)),
+        (
+            "meam_mo_2nn",
+            "library_2nn.meam",
+            "MoCoNiVFeAlCr_2nn.meam",
+            ("Mo", "Co", "Ni", "V", "Fe", "Al", "Cr"),
+        ),
+        (
+            "meam_moco_2nn",
+            "library_2nn.meam",
+            "MoCoNiVFeAlCr_2nn.meam",
+            ("Mo", "Co", "Ni", "V", "Fe", "Al", "Cr"),
+        ),
+        ("meam_sic", "library.meam", "SiC.meam", ("Si", "C")),
+        ("meam_mg_hcp", "library.meam", None, ("Mg",)),
+    ],
+)
+def test_meam_matches_lammps_snapshot(
+    case: str, lib: str, meam_f: str | None, elems: tuple[str, ...]
+) -> None:
+    frames = unpack_frames(load_snapshot(__file__), case)
+    pot = MEAM(lib, meam_f, elements=elems, backend="numpy")
+    assert_frames_match(pot, frames, energy_atol=1e-7, force_atol=1e-6)
+
+
 @pytest.mark.parametrize(
     ("lib", "meam_f", "elems", "specs", "kind"),
     [
@@ -641,14 +675,7 @@ def test_meam_2nn_and_lattices_match_lammps(
     specs: list[str],
     kind: str,
 ) -> None:
-    import pathlib
-    import subprocess
-    import tempfile
-
-    from ase.io import write
-
-    from arrayff.data import resolve_potential
-
+    cmd = require_lammps(pair_styles=("meam",))
     if kind == "mo_bcc":
         atoms = bulk("Mo", "bcc", a=3.15, cubic=True).repeat((2, 2, 2))
     elif kind == "moco_b2":
@@ -669,50 +696,15 @@ def test_meam_2nn_and_lattices_match_lammps(
     meam_p = (
         "NULL" if meam_f is None else str(resolve_potential(meam_f, "meam"))
     )
-    with tempfile.TemporaryDirectory() as tmp:
-        write(
-            pathlib.Path(tmp) / "data.lmp",
-            atoms,
-            format="lammps-data",
-            specorder=specs,
-            masses=True,
-        )
-        pathlib.Path(tmp, "in.lmp").write_text(
-            f"""
-units metal
-atom_style atomic
-boundary p p p
-read_data data.lmp
-pair_style meam
-pair_coeff * * {lib_p} {" ".join(elems)} {meam_p} {" ".join(specs)}
-thermo_style custom step pe
-thermo_modify format float %.15g
-dump d all custom 1 dump.txt id fx fy fz
-dump_modify d format float %.15g sort id
-run 0
-""",
-            encoding="utf-8",
-        )
-        res = subprocess.run(
-            ["lmp_serial", "-in", "in.lmp"],
-            cwd=tmp,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        lines = res.stdout.splitlines()
-        pe = [
-            float(lines[i + 1].split()[1])
-            for i, line in enumerate(lines)
-            if "Step" in line and "PotEng" in line
-        ][0]
-        dl = pathlib.Path(tmp, "dump.txt").read_text().splitlines()
-        st = dl.index("ITEM: ATOMS id fx fy fz") + 1
-        fl = np.array(
-            [
-                [float(x) for x in dl[st + i].split()[1:4]]
-                for i in range(len(atoms))
-            ]
-        )
+    pe, fl, _ = run_lammps_single_point(
+        cmd,
+        atoms,
+        (
+            "pair_style meam\n"
+            f"pair_coeff * * {lib_p} {' '.join(elems)} "
+            f"{meam_p} {' '.join(specs)}"
+        ),
+        specorder=specs,
+    )
     assert np.isclose(float(e), pe, atol=1e-7, rtol=1e-7)
     assert np.allclose(f, fl, atol=1e-6)

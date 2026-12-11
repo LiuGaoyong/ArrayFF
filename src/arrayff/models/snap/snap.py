@@ -57,6 +57,13 @@ def _resolve_snap_paths(
     return resolve_potential(coeff, subdir), resolve_potential(param, subdir)
 
 
+def _active_indices(mask: Any) -> np.ndarray | None:
+    """Return active edge indices on eager NumPy; ``None`` under tracing."""
+    if type(mask) is np.ndarray:
+        return np.flatnonzero(mask)
+    return None
+
+
 class SNAP(Potential[dict[str, Any]]):
     """Linear and Quadratic SNAP potential matching LAMMPS ``pair_style snap``.
 
@@ -195,12 +202,16 @@ class SNAP(Potential[dict[str, Any]]):
         params: dict[str, Any],
         *,
         with_derivatives: bool,
+        with_stress: bool = True,
     ) -> tuple[Any, Any, Any, Any, Any]:
         """Compute bispectrum, energies and optional forces & virial."""
+        from arrayff.neighbors._table import NeighborEdgeList
+
         p = self.parameters
         species = system.species
         view = pair_view(system, nbrs.pairs)
         n_atoms = int(system.positions.shape[0])
+        assert isinstance(nbrs.pairs, NeighborEdgeList)
         src = nbrs.pairs.source
         tgt = nbrs.pairs.target
         si = species[src]
@@ -208,9 +219,20 @@ class SNAP(Potential[dict[str, Any]]):
 
         rcut_ij = p.rcutfac * (params["radelem"][si] + params["radelem"][sj])
         inside = view.valid(do("logical_and", view.r < rcut_ij, view.r > 0.0))
-        r_safe = do("where", inside, view.r, rcut_ij)
+        active = _active_indices(inside)
+        if active is not None:
+            src = src[active]
+            tgt = tgt[active]
+            si = si[active]
+            sj = sj[active]
+            rcut_ij = rcut_ij[active]
+            r_safe = view.r[active]
+            vec = view.vectors[active]
+            inside = inside[active]
+        else:
+            r_safe = do("where", inside, view.r, rcut_ij)
+            vec = view.vectors
         inv_r = 1.0 / r_safe
-        vec = view.vectors
 
         # Radial switch function
         denom_r = rcut_ij - p.rmin0
@@ -290,8 +312,8 @@ class SNAP(Potential[dict[str, Any]]):
             utot_r.append(ch_r)
             utot_i.append(ch_i)
 
-        # Bispectrum B (N, n_features)
-        b_mat, _, _ = bispectrum_and_adjoint(
+        # Bispectrum B (N, n_features) computed once; cache Z for adjoint.
+        b_mat, z_cache, _ = bispectrum_and_adjoint(
             utot_r,
             utot_i,
             self._idxb,
@@ -301,6 +323,7 @@ class SNAP(Potential[dict[str, Any]]):
             species,
             p.chemflag,
             g_b=None,
+            keep_cache=with_derivatives,
         )
 
         beta0 = params["beta0"][species]
@@ -318,18 +341,12 @@ class SNAP(Potential[dict[str, Any]]):
             return energies, b_mat, None, None, view
 
         # Adjoint through bispectrum -> Y[ch][twoj] = dE / dU_tot
-        _, y_r, y_i = bispectrum_and_adjoint(
-            utot_r,
-            utot_i,
-            self._idxb,
-            params["cg"],
-            p.bnormflag,
-            params["bzero"],
-            species,
-            p.chemflag,
-            g_b=g_b,
+        from arrayff.models.snap.bispectrum import bispectrum_backward
+
+        assert z_cache is not None
+        y_r, y_i = bispectrum_backward(
+            utot_r, utot_i, z_cache, params["cg"], g_b
         )
-        assert y_r is not None and y_i is not None
 
         # Gather per-edge cotangents Y_{i, chan(j)} and accumulate dE / dw_edge.
         y_edge_r: list[Any] = []
@@ -388,18 +405,22 @@ class SNAP(Potential[dict[str, Any]]):
         forces = segment_sum(g_vec, src, n_atoms) - segment_sum(
             g_vec, tgt, n_atoms
         )
-        virial_atom = segment_sum(
-            vec[:, :, None] * g_vec[:, None, :], src, n_atoms
-        )
+        virial_atom = None
+        if with_stress:
+            virial_atom = segment_sum(
+                vec[:, :, None] * g_vec[:, None, :], src, n_atoms
+            )
         return energies, b_mat, forces, virial_atom, view
 
     def bispectrum(self, atoms: Atoms) -> np.ndarray:
         """Return per-atom SNAP bispectrum descriptors ``(N, n_features)``."""
+        from arrayff.core.dispatch import to_numpy
+
         system, nbrs, params = self._context(atoms)
         _, b_mat, _, _, _ = self._snap_terms(
             system, nbrs, params, with_derivatives=False
         )
-        return np.asarray(b_mat)
+        return np.asarray(to_numpy(b_mat), dtype=float)
 
     def per_atom_energy(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
@@ -418,7 +439,11 @@ class SNAP(Potential[dict[str, Any]]):
     ) -> dict[str, Any]:
         with_deriv = "forces" in want or "stress" in want
         energies, _, forces, virial_atom, _ = self._snap_terms(
-            system, nbrs, params, with_derivatives=with_deriv
+            system,
+            nbrs,
+            params,
+            with_derivatives=with_deriv,
+            with_stress="stress" in want,
         )
         out: dict[str, Any] = {}
         if "energy" in want:

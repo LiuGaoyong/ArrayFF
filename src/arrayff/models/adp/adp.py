@@ -116,6 +116,7 @@ class ADP(Potential[dict[str, Any]]):
         params: dict[str, Any],
         *,
         with_derivatives: bool,
+        with_stress: bool = True,
     ) -> tuple[Any, Any, Any, Any, Any]:
         species = system.species
         view = pair_view(system, nbrs.pairs)
@@ -171,11 +172,17 @@ class ADP(Potential[dict[str, Any]]):
         w_m = do("where", inside, w_val, 0.0)
         vec = view.vectors  # (E, 3)
 
+        from arrayff.neighbors._table import NeighborEdgeList
+
+        assert isinstance(nbrs.pairs, NeighborEdgeList)
+        src = nbrs.pairs.source
+        tgt = nbrs.pairs.target
+
         # Dipole mu_i = sum_j u_ij r_ij  (N, 3)
-        mu = segment_sum(u_m[:, None] * vec, nbrs.pairs.source, n_atoms)
+        mu = segment_sum(u_m[:, None] * vec, src, n_atoms)
         # Quadrupole lam_i = sum_j w_ij (r_ij (x) r_ij)  (N, 3, 3)
         rr = vec[:, :, None] * vec[:, None, :]
-        lam = segment_sum(w_m[:, None, None] * rr, nbrs.pairs.source, n_atoms)
+        lam = segment_sum(w_m[:, None, None] * rr, src, n_atoms)
         nu = lam[:, 0, 0] + lam[:, 1, 1] + lam[:, 2, 2]
 
         e_dip = 0.5 * do("sum", mu * mu, axis=-1)
@@ -202,12 +209,11 @@ class ADP(Potential[dict[str, Any]]):
         eam_coeff = do("where", inside, dE_dr * inv_r, 0.0)
 
         # Angular (dipole + quadrupole) edge gradient g_ij = dE_{ang, i} / dr_ij
-        mu_i = mu[nbrs.pairs.source]  # (E, 3)
-        lam_i = lam[nbrs.pairs.source]  # (E, 3, 3)
-        nu_i = nu[nbrs.pairs.source]  # (E,)
-        # Traceless quadrupole tilde_lam_i = lam_i - (nu_i / 3) I
+        # Compute traceless quadrupole on (N, 3, 3) atoms before gathering.
         eye = do("eye", 3, like=vec)
-        tlam_i = lam_i - (nu_i / 3.0)[:, None, None] * eye[None, :, :]
+        tlam = lam - (nu / 3.0)[:, None, None] * eye[None, :, :]
+        mu_i = mu[src]  # (E, 3)
+        tlam_i = tlam[src]  # (E, 3, 3)
 
         mu_dot_r = do("sum", mu_i * vec, axis=-1)
         tlam_r = do("einsum", "eab,eb->ea", tlam_i, vec)
@@ -226,11 +232,13 @@ class ADP(Potential[dict[str, Any]]):
         )
         g_ang = do("where", inside[:, None], g_dip + g_quad, 0.0)
 
-        f_ang = segment_sum(g_ang, nbrs.pairs.source, n_atoms) - segment_sum(
-            g_ang, nbrs.pairs.target, n_atoms
+        f_ang = segment_sum(g_ang, src, n_atoms) - segment_sum(
+            g_ang, tgt, n_atoms
         )
-        v_ang_edge = vec[:, :, None] * g_ang[:, None, :]
-        v_ang_atom = segment_sum(v_ang_edge, nbrs.pairs.source, n_atoms)
+        v_ang_atom = None
+        if with_stress:
+            v_ang_edge = vec[:, :, None] * g_ang[:, None, :]
+            v_ang_atom = segment_sum(v_ang_edge, src, n_atoms)
         return energies, view, eam_coeff, f_ang, v_ang_atom
 
     def per_atom_energy(
@@ -250,7 +258,11 @@ class ADP(Potential[dict[str, Any]]):
     ) -> dict[str, Any]:
         with_deriv = "forces" in want or "stress" in want
         energies, view, eam_coeff, f_ang, v_ang_atom = self._adp_terms(
-            system, nbrs, params, with_derivatives=with_deriv
+            system,
+            nbrs,
+            params,
+            with_derivatives=with_deriv,
+            with_stress="stress" in want,
         )
         out: dict[str, Any] = {}
         if "energy" in want:

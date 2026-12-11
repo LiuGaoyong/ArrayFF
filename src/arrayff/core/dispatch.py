@@ -222,8 +222,18 @@ def _contains_autograd(value: Any) -> bool:
     return False
 
 
+_PLAIN_TYPES = (np.ndarray, int, float, bool, str, type(None))
+_NUMPY_LIKE_CREATION = frozenset(
+    {"zeros", "ones", "empty", "full", "eye", "arange"}
+)
+
+
 def _is_plain(value: Any) -> bool:
-    return isinstance(value, (np.ndarray, int, float, bool, str, type(None)))
+    if isinstance(value, _PLAIN_TYPES):
+        return True
+    if type(value) in (list, tuple):
+        return all(isinstance(item, _PLAIN_TYPES) for item in value)
+    return False
 
 
 #: ``(backend, name) -> implementation``.  Cleared when a function is
@@ -291,6 +301,15 @@ def do(fn: str, *args: Any, like: Any = None, **kwargs: Any) -> Any:
                 impl = _torch_impl(fn)
                 _TORCH_FUNCS[fn] = impl
             return impl(*args, **kwargs)
+    elif type(like) is np.ndarray and fn in _NUMPY_LIKE_CREATION:
+        impl = _DO_CACHE.get(("numpy", fn))
+        if impl is None:
+            register_autograd_alias()
+            impl = get_function("numpy", fn)
+            _DO_CACHE["numpy", fn] = impl
+        if "dtype" not in kwargs:
+            return impl(*args, dtype=like.dtype, **kwargs)
+        return impl(*args, **kwargs)
     register_autograd_alias()
     if (
         like is None
@@ -388,25 +407,52 @@ def _numpy_segment_sum(
 ) -> np.ndarray:
     data = np.asarray(data)
     segment_ids = np.asarray(segment_ids)
-    if data.dtype.kind != "f" or len(data) == 0:
+    if data.dtype.kind != "f" or len(data) == 0 or num_segments == 0:
         out = np.zeros((num_segments,) + data.shape[1:], dtype=data.dtype)
-        np.add.at(out, segment_ids, data)
+        if len(data) > 0:
+            np.add.at(out, segment_ids, data)
         return out
-    # ``bincount`` is an order of magnitude faster than ``np.add.at``.
     flat = data.reshape(len(data), -1)
     if flat.shape[1] == 1:
         out = np.bincount(
             segment_ids, weights=flat[:, 0], minlength=num_segments
         )
     else:
-        # Contiguous columns: bincount on a strided view copies each one.
-        columns = np.ascontiguousarray(flat.T)
-        out = np.empty((flat.shape[1], num_segments))
-        for k, column in enumerate(columns):
-            out[k] = np.bincount(
-                segment_ids, weights=column, minlength=num_segments
-            )
-        out = out.T
+        # Sorted segment_ids (e.g. neighbor-list source indices) can be
+        # reduced across all columns in one C pass via ``np.add.reduceat``,
+        # avoiding the ``(E, C)`` transpose copy and per-column bincount loop.
+        n_rows = len(segment_ids)
+        probe = min(n_rows, 32)
+        if (
+            n_rows >= 256
+            and segment_ids[0] <= segment_ids[-1]
+            and np.all(segment_ids[: probe - 1] <= segment_ids[1:probe])
+            and np.all(segment_ids[:-1] <= segment_ids[1:])
+        ):
+            counts = np.bincount(segment_ids, minlength=num_segments)
+            nonzero = counts > 0
+            if np.all(nonzero):
+                starts = np.empty(num_segments, dtype=np.intp)
+                starts[0] = 0
+                np.cumsum(counts[:-1], out=starts[1:])
+                out = np.add.reduceat(flat, starts, axis=0)
+            else:
+                nz_counts = counts[nonzero]
+                starts = np.empty(len(nz_counts), dtype=np.intp)
+                starts[0] = 0
+                np.cumsum(nz_counts[:-1], out=starts[1:])
+                out = np.zeros((num_segments, flat.shape[1]), dtype=data.dtype)
+                if len(starts) > 0:
+                    out[nonzero] = np.add.reduceat(flat, starts, axis=0)
+        else:
+            # Contiguous columns: bincount on a strided view copies each one.
+            columns = np.ascontiguousarray(flat.T)
+            out = np.empty((flat.shape[1], num_segments))
+            for k, column in enumerate(columns):
+                out[k] = np.bincount(
+                    segment_ids, weights=column, minlength=num_segments
+                )
+            out = out.T
     return out.reshape((num_segments,) + data.shape[1:]).astype(
         data.dtype, copy=False
     )

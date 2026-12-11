@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import numpy as np
-from ase import Atoms
 from ase.data import chemical_symbols
 
 from arrayff.core.dispatch import do, segment_sum
@@ -20,6 +19,13 @@ from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import pair_view
 
 __all__ = ["StillingerWeber"]
+
+
+def _active_indices(mask: Any) -> np.ndarray | None:
+    """Return flat indices of active entries on eager NumPy, else ``None``."""
+    if type(mask) is np.ndarray:
+        return np.flatnonzero(mask)
+    return None
 
 
 class StillingerWeber(Potential[dict[str, Any]]):
@@ -90,16 +96,6 @@ class StillingerWeber(Potential[dict[str, Any]]):
     def _extend_neighbors(self, system: System, nbrs: Neighbors) -> Neighbors:
         return self._with_triplets(nbrs)
 
-    def _table(self, atoms: Atoms) -> Neighbors:
-        base = super()._table(atoms)
-        if self._triplets_for is not base or self._extended is None:
-            self._extended = self._with_triplets(base)
-            self._triplets_for = base
-        return self._extended
-
-    def _batch_table(self, atoms_list):
-        return self._with_triplets(super()._batch_table(atoms_list))
-
     def _symbols(self, elements: np.ndarray) -> list[str]:
         mapped = self._map_elements(elements)
         return [chemical_symbols[int(z)] for z in mapped]
@@ -162,6 +158,7 @@ class StillingerWeber(Potential[dict[str, Any]]):
         params: dict[str, Any],
         *,
         with_derivatives: bool,
+        with_stress: bool = True,
     ) -> tuple[Any, Any, Any, Any, Any, Any]:
         """Compute per-atom energies and optional force/virial terms."""
         species = system.species
@@ -207,8 +204,6 @@ class StillingerWeber(Potential[dict[str, Any]]):
         first = triplets.first
         second = triplets.second
 
-        vec_ij = view.vectors[e_ij]
-        vec_ik = view.vectors[e_ik]
         r_ij = view.r[e_ij]
         r_ik = view.r[e_ik]
 
@@ -218,16 +213,36 @@ class StillingerWeber(Potential[dict[str, Any]]):
 
         cut_ij = params["cut"][sc, sf]
         cut_ik = params["cut"][sc, ss]
+        in_ij = do("logical_and", r_ij < cut_ij - 1e-12, r_ij > 0.0)
+        in_ik = do("logical_and", r_ik < cut_ik - 1e-12, r_ik > 0.0)
+        inside3 = do("logical_and", in_ij, in_ik)
+        if triplets.mask is not None:
+            inside3 = do("logical_and", inside3, triplets.mask)
+
+        active = _active_indices(inside3)
+        if active is not None:
+            if len(active) == 0:
+                return energies, view, pair_coeff, None, None, None
+            e_ij = e_ij[active]
+            e_ik = e_ik[active]
+            center = center[active]
+            first = first[active]
+            second = second[active]
+            r_ij = r_ij[active]
+            r_ik = r_ik[active]
+            sc = sc[active]
+            sf = sf[active]
+            ss = ss[active]
+            cut_ij = cut_ij[active]
+            cut_ik = cut_ik[active]
+            inside3 = inside3[active]
+
+        vec_ij = view.vectors[e_ij]
+        vec_ik = view.vectors[e_ik]
         gs_ij = params["gamma_sigma"][sc, sf]
         gs_ik = params["gamma_sigma"][sc, ss]
         lam_eps = params["lam_eps3"][sc, sf, ss]
         cos0 = params["cos0"][sc, sf, ss]
-
-        in_ij = do("logical_and", r_ij < cut_ij, r_ij > 0.0)
-        in_ik = do("logical_and", r_ik < cut_ik, r_ik > 0.0)
-        inside3 = do("logical_and", in_ij, in_ik)
-        if triplets.mask is not None:
-            inside3 = do("logical_and", inside3, triplets.mask)
 
         rij_s = do("where", inside3, r_ij, 1.0)
         rik_s = do("where", inside3, r_ik, 1.0)
@@ -271,11 +286,13 @@ class StillingerWeber(Potential[dict[str, Any]]):
             - segment_sum(g_ij, first, n_atoms)
             - segment_sum(g_ik, second, n_atoms)
         )
-        v3_tri = (
-            vec_ij[:, :, None] * g_ij[:, None, :]
-            + vec_ik[:, :, None] * g_ik[:, None, :]
-        )
-        v3_atom = segment_sum(v3_tri, center, n_atoms)
+        v3_atom = None
+        if with_stress:
+            v3_tri = (
+                vec_ij[:, :, None] * g_ij[:, None, :]
+                + vec_ik[:, :, None] * g_ik[:, None, :]
+            )
+            v3_atom = segment_sum(v3_tri, center, n_atoms)
         return energies, view, pair_coeff, f3, v3_atom, None
 
     def per_atom_energy(
@@ -295,7 +312,11 @@ class StillingerWeber(Potential[dict[str, Any]]):
     ) -> dict[str, Any]:
         with_deriv = "forces" in want or "stress" in want
         energies, view, pair_coeff, f3, v3_atom, _ = self._sw_terms(
-            system, nbrs, params, with_derivatives=with_deriv
+            system,
+            nbrs,
+            params,
+            with_derivatives=with_deriv,
+            with_stress="stress" in want,
         )
         out: dict[str, Any] = {}
         if "energy" in want:

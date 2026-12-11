@@ -3,22 +3,24 @@
 from __future__ import annotations
 
 import pathlib
-import shutil
-import subprocess
 
 import numpy as np
 import pytest
 import torch
+from _lammps_snapshot import (
+    assert_frames_match,
+    load_snapshot,
+    require_lammps,
+    run_lammps_single_point,
+    unpack_frames,
+)
 from ase import Atoms
 from ase.build import bulk
-from ase.io import write
 
 from arrayff import TorchModel, build_potential
 from arrayff.io.export import export, read_parameters_json
 from arrayff.models import Buckingham, ZBL
 from arrayff.models.pairwise._torch import BuckinghamTorch, ZBLTorch
-
-HAS_LMP = shutil.which("lmp_serial") is not None
 
 
 def _fd_forces(pot, atoms: Atoms, h: float = 1e-5) -> np.ndarray:
@@ -61,58 +63,20 @@ def _fd_stress(pot, atoms: Atoms, h: float = 1e-5) -> np.ndarray:
 
 
 def _run_lammps_pair(
-    atoms: Atoms, pair_style: str, pair_coeffs: list[str], specorder: list[str]
+    cmd: str,
+    atoms: Atoms,
+    pair_style: str,
+    pair_coeffs: list[str],
+    specorder: list[str],
 ) -> tuple[float, np.ndarray]:
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as tmp:
-        data_path = pathlib.Path(tmp) / "data.lmp"
-        write(
-            data_path,
-            atoms,
-            format="lammps-data",
-            specorder=specorder,
-            masses=True,
-        )
-        in_path = pathlib.Path(tmp) / "in.lmp"
-        coeffs = "\n".join(pair_coeffs)
-        in_path.write_text(
-            f"""
-units metal
-atom_style atomic
-boundary p p p
-read_data data.lmp
-pair_style {pair_style}
-{coeffs}
-thermo_style custom step pe
-thermo_modify format float %.15g
-dump d all custom 1 dump.txt id fx fy fz
-dump_modify d format float %.15g sort id
-run 0
-""",
-            encoding="utf-8",
-        )
-        res = subprocess.run(
-            ["lmp_serial", "-in", str(in_path)],
-            cwd=tmp,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        pe = None
-        lines = res.stdout.splitlines()
-        for idx, line in enumerate(lines):
-            if "Step" in line and "PotEng" in line:
-                pe = float(lines[idx + 1].split()[1])
-                break
-        assert pe is not None
-        dlines = (pathlib.Path(tmp) / "dump.txt").read_text().splitlines()
-        start = dlines.index("ITEM: ATOMS id fx fy fz") + 1
-        forces = np.array(
-            [[float(x) for x in dlines[start + i].split()[1:4]]
-             for i in range(len(atoms))]
-        )
-        return pe, forces
+    coeffs = "\n".join(pair_coeffs)
+    pe, forces, _ = run_lammps_single_point(
+        cmd,
+        atoms,
+        f"pair_style {pair_style}\n{coeffs}",
+        specorder=specorder,
+    )
+    return pe, forces
 
 
 def _rattled_nacl() -> Atoms:
@@ -161,8 +125,19 @@ def test_buckingham_backends(backend: str) -> None:
     assert np.allclose(f, f_ref, atol=tol)
 
 
-@pytest.mark.skipif(not HAS_LMP, reason="lmp_serial not installed")
+def test_buckingham_matches_lammps_snapshot() -> None:
+    pairs = {
+        (11, 11): (424.0, 0.318, 1.05),
+        (11, 17): (1250.0, 0.321, 7.0),
+        (17, 17): (3480.0, 0.324, 72.5),
+    }
+    frames = unpack_frames(load_snapshot(__file__), "buck")
+    pot = Buckingham(pairs=pairs, cutoff=6.5, shift=False, backend="numpy")
+    assert_frames_match(pot, frames, energy_atol=1e-10, force_atol=1e-10)
+
+
 def test_buckingham_matches_lammps() -> None:
+    cmd = require_lammps(pair_styles=("buck",))
     atoms = _rattled_nacl()
     pairs = {
         (11, 11): (424.0, 0.318, 1.05),
@@ -172,6 +147,7 @@ def test_buckingham_matches_lammps() -> None:
     pot = Buckingham(pairs=pairs, cutoff=6.5, shift=False, backend="numpy")
     e, f = pot.energy_and_forces(atoms)
     e_lmp, f_lmp = _run_lammps_pair(
+        cmd,
         atoms,
         "buck 6.5",
         [
@@ -245,12 +221,19 @@ def test_zbl_backends(backend: str) -> None:
     assert np.allclose(f, f_ref, atol=tol)
 
 
-@pytest.mark.skipif(not HAS_LMP, reason="lmp_serial not installed")
+def test_zbl_matches_lammps_snapshot() -> None:
+    frames = unpack_frames(load_snapshot(__file__), "zbl")
+    pot = ZBL(inner=1.0, cutoff=2.2, backend="numpy")
+    assert_frames_match(pot, frames, energy_atol=1e-9, force_atol=1e-9)
+
+
 def test_zbl_matches_lammps() -> None:
+    cmd = require_lammps(pair_styles=("zbl",))
     atoms = _dense_sic()
     pot = ZBL(inner=1.0, cutoff=2.2, backend="numpy")
     e, f = pot.energy_and_forces(atoms)
     e_lmp, f_lmp = _run_lammps_pair(
+        cmd,
         atoms,
         "zbl 1.0 2.2",
         [

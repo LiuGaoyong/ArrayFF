@@ -107,9 +107,11 @@ class Buckingham(PairwisePotential):
         self.A = A
         self.rho = rho
         self.C = C
-        self.pairs = (
-            {(int(zi), int(zj)): tuple(float(x) for x in vals)
-             for (zi, zj), vals in pairs.items()}
+        self.pairs: dict[tuple[int, int], tuple[float, float, float]] | None = (
+            {
+                (int(zi), int(zj)): (float(a_), float(rho_), float(c_))
+                for (zi, zj), (a_, rho_, c_) in pairs.items()
+            }
             if pairs is not None
             else None
         )

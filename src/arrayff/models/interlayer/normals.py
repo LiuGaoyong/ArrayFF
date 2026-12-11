@@ -118,18 +118,34 @@ def compute_normals(
     - 0 or 1 neighbour: ``n = (0, 0, 1)``
     """
     n_atoms = int(nb_count.shape[0])
-    v1 = vectors[edge_idx[:, 0]]
-    v2 = vectors[edge_idx[:, 1]]
-    v3 = vectors[edge_idx[:, 2]]
-
-    n3 = (1.0 / 3.0) * (_cross(v1, v2) + _cross(v2, v3) + _cross(v3, v1))
-    n2 = _cross(v1, v2)
     z_axis = do("zeros", (n_atoms, 3), like=vectors)
     z_axis = do(
         "stack",
         [z_axis[:, 0], z_axis[:, 1], z_axis[:, 2] + 1.0],
         axis=-1,
     )
+    if int(vectors.shape[0]) == 0:
+        if not with_cache:
+            return z_axis, None
+        zero_v = do("zeros", (n_atoms, 3), like=vectors)
+        false_m = nb_count < 0
+        ones_n = do("ones", (n_atoms,), like=vectors)
+        return z_axis, (
+            zero_v,
+            zero_v,
+            zero_v,
+            false_m,
+            false_m,
+            false_m,
+            ones_n,
+            z_axis,
+        )
+    v1 = vectors[edge_idx[:, 0]]
+    v2 = vectors[edge_idx[:, 1]]
+    v3 = vectors[edge_idx[:, 2]]
+
+    n3 = (1.0 / 3.0) * (_cross(v1, v2) + _cross(v2, v3) + _cross(v3, v1))
+    n2 = _cross(v1, v2)
 
     is3 = nb_count == 3
     is2 = nb_count == 2
@@ -148,6 +164,8 @@ def normals_backward(
     cache: Any,
     nb_atoms: Any,
     n_atoms: int,
+    *,
+    with_stress: bool = True,
 ) -> tuple[Any, Any]:
     """Backpropagate ``dE / dn (N, 3)`` to atomic forces ``(N, 3)`` and
     per-atom virial ``(N, 3, 3)``."""
@@ -183,11 +201,13 @@ def normals_backward(
         - segment_sum(gv2, nb_atoms[:, 1], n_atoms)
         - segment_sum(gv3, nb_atoms[:, 2], n_atoms)
     )
-    virial_atom = (
-        v1[:, :, None] * gv1[:, None, :]
-        + v2[:, :, None] * gv2[:, None, :]
-        + v3[:, :, None] * gv3[:, None, :]
-    )
+    virial_atom = None
+    if with_stress:
+        virial_atom = (
+            v1[:, :, None] * gv1[:, None, :]
+            + v2[:, :, None] * gv2[:, None, :]
+            + v3[:, :, None] * gv3[:, None, :]
+        )
     return forces, virial_atom
 
 

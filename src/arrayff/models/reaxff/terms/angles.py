@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
+
 from arrayff.core.dispatch import do, segment_sum
 from arrayff.core.system import System
 from arrayff.models.reaxff.bond_order import Adjoint, BondState, safe_power
@@ -72,6 +74,13 @@ def ratio_slope(e_low: Any, e_high: Any, p_low: Any, p_high: Any) -> Any:
     return numerator / (denominator * denominator)
 
 
+def _active_rows(mask: Any) -> np.ndarray | None:
+    """Active angle indices on eager NumPy; ``None`` under tracing."""
+    if type(mask) is np.ndarray:
+        return np.flatnonzero(mask)
+    return None
+
+
 def valence_angles(
     system: System,
     state: BondState,
@@ -114,6 +123,7 @@ def valence_angles(
     expval6 = do("exp", gp[GP.p_val6] * state.delta_boc)
 
     j = angles.center
+    first, second = angles.first, angles.second
     a, b = angles.edge_first, angles.edge_second
     bo_ij, bo_jk = state.bo[a], state.bo[b]
     boa_ij, boa_jk = bo_ij - thb_cut, bo_jk - thb_cut
@@ -122,10 +132,22 @@ def valence_angles(
         do("logical_and", boa_ij > 0.0, boa_jk > 0.0),
         bo_ij * bo_jk > thb_cutsq,
     )
+    rows = _active_rows(active)
+    if rows is not None:
+        if len(rows) == 0:
+            return {"angle": 0.0, "penalty": 0.0, "coalition": 0.0}
+        j = j[rows]
+        first = first[rows]
+        second = second[rows]
+        a = a[rows]
+        b = b[rows]
+        boa_ij = boa_ij[rows]
+        boa_jk = boa_jk[rows]
+        active = active[rows]
     _, theta = bond_angle(state.vectors[a], state.vectors[b])
-    si = species[angles.first]
+    si = species[first]
     sj = species[j]
-    sk = species[angles.second]
+    sk = species[second]
     p_val3 = atom["p_val3"][sj]
     p_val5 = atom["p_val5"][sj]
     delta_boc = state.delta_boc[j]
@@ -141,8 +163,8 @@ def valence_angles(
     pen_jk = do("exp", -p_pen2 * (boa_jk - 2.0) ** 2)
     p_coa3, p_coa4 = gp[GP.p_coa3], gp[GP.p_coa4]
     exp_coa2 = do("exp", gp[GP.p_coa2] * state.delta_val[j])
-    tot_i = state.total[angles.first] - boa_ij
-    tot_k = state.total[angles.second] - boa_jk
+    tot_i = state.total[first] - boa_ij
+    tot_k = state.total[second] - boa_jk
     coa_base = do(
         "exp",
         -p_coa3 * (tot_i * tot_i + tot_k * tot_k)
@@ -248,6 +270,7 @@ def valence_angles(
             state,
             topology,
             adjoint,
+            indices=(j, first, second, a, b),
             sbo=sbo,
             sbo2_slope=(low, mid, p_val9),
             prod_sbo=prod_sbo,
@@ -273,6 +296,7 @@ def _angle_backward(
     topology: Any,
     adjoint: Adjoint,
     *,
+    indices: tuple[Any, Any, Any, Any, Any],
     sbo: Any,
     sbo2_slope: tuple[Any, Any, Any],
     prod_sbo: Any,
@@ -281,9 +305,7 @@ def _angle_backward(
     grads: tuple[Any, ...],
 ) -> None:
     """Push the per-angle derivatives onto bonds, atoms and bond vectors."""
-    angles = topology.angles
-    j = angles.center
-    a, b = angles.edge_first, angles.edge_second
+    j, first, second, a, b = indices
     source = topology.bond_source
     (
         g_boa_ij,
@@ -337,5 +359,5 @@ def _angle_backward(
     )
     adjoint.add("total", -g_sbo * (1.0 - prod_sbo))
     adjoint.scatter("total", g_dboc + g_delta + g_dval, j)
-    adjoint.scatter("total", g_tot_i, angles.first)
-    adjoint.scatter("total", g_tot_k, angles.second)
+    adjoint.scatter("total", g_tot_i, first)
+    adjoint.scatter("total", g_tot_k, second)

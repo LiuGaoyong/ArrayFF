@@ -56,22 +56,69 @@ def compute_residuals(
     """Per-quantity residuals (torch) of ``batch``; empty keys are omitted."""
     import torch
 
-    residual: dict[str, list[Any]] = {"energy": [], "forces": [], "stress": []}
-    start = 0
-    for index, ref in enumerate(batch):
-        count = len(ref.atoms)
-        if ref.energy is not None:
-            diff = out["energy"][index] - ref.energy
-            value = diff / count if per_atom_energy else diff
-            residual["energy"].append(value.reshape(1))
-        if ref.forces is not None and "forces" in out:
-            predicted = out["forces"][start : start + count].reshape(-1)
-            residual["forces"].append(predicted - ref.tensor("forces", device))
-        if ref.stress is not None and "stress" in out:
-            predicted = out["stress"][index].reshape(-1)
-            residual["stress"].append(predicted - ref.tensor("stress", device))
-        start += count
-    return {name: torch.cat(parts) for name, parts in residual.items() if parts}
+    dtype = out["energy"].dtype
+    result: dict[str, Any] = {}
+    if all(ref.energy is not None for ref in batch):
+        targets = torch.tensor(
+            [float(ref.energy) for ref in batch], dtype=dtype, device=device
+        )
+        diff = out["energy"] - targets
+        if per_atom_energy:
+            counts = torch.tensor(
+                [len(ref.atoms) for ref in batch], dtype=dtype, device=device
+            )
+            diff = diff / counts
+        result["energy"] = diff
+    else:
+        e_parts = [
+            (
+                (out["energy"][i] - ref.energy) / len(ref.atoms)
+                if per_atom_energy
+                else out["energy"][i] - ref.energy
+            ).reshape(1)
+            for i, ref in enumerate(batch)
+            if ref.energy is not None
+        ]
+        if e_parts:
+            result["energy"] = torch.cat(e_parts)
+
+    if "forces" in out:
+        if all(ref.forces is not None for ref in batch):
+            ref_f = torch.cat(
+                [ref.tensor("forces", device).to(dtype=dtype) for ref in batch]
+            )
+            result["forces"] = out["forces"].reshape(-1) - ref_f
+        else:
+            f_parts = []
+            start = 0
+            for ref in batch:
+                count = len(ref.atoms)
+                if ref.forces is not None:
+                    pred = out["forces"][start : start + count].reshape(-1)
+                    f_parts.append(
+                        pred - ref.tensor("forces", device).to(dtype=dtype)
+                    )
+                start += count
+            if f_parts:
+                result["forces"] = torch.cat(f_parts)
+
+    if "stress" in out:
+        if all(ref.stress is not None for ref in batch):
+            ref_s = torch.cat(
+                [ref.tensor("stress", device).to(dtype=dtype) for ref in batch]
+            )
+            result["stress"] = out["stress"].reshape(-1) - ref_s
+        else:
+            s_parts = [
+                out["stress"][i].reshape(-1)
+                - ref.tensor("stress", device).to(dtype=dtype)
+                for i, ref in enumerate(batch)
+                if ref.stress is not None
+            ]
+            if s_parts:
+                result["stress"] = torch.cat(s_parts)
+
+    return result
 
 
 def compute_loss(

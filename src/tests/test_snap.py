@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import pathlib
-import shutil
-import subprocess
 
 import numpy as np
 import pytest
 import torch
+from _lammps_snapshot import (
+    assert_frames_match,
+    load_snapshot,
+    require_lammps,
+    run_lammps_single_point,
+    unpack_frames,
+)
 from ase import Atoms
 from ase.build import bulk
-from ase.io import write
 
 from arrayff import build_potential
 from arrayff.data import resolve_potential
@@ -19,8 +23,6 @@ from arrayff.io.export import export
 from arrayff.models.snap import SNAP
 from arrayff.models.snap._torch import SNAPTorch
 from arrayff.models.snap.fit import ridge_fit, template
-
-HAS_LMP = shutil.which("lmp_serial") is not None
 
 
 def _rattled(symbol: str, crystal: str, a: float, seed: int = 42) -> Atoms:
@@ -74,7 +76,20 @@ def test_snap_backends(backend: str) -> None:
     assert np.allclose(f, f_ref, atol=tol)
 
 
-@pytest.mark.skipif(not HAS_LMP, reason="lmp_serial not installed")
+@pytest.mark.parametrize(
+    ("case", "stem"),
+    [
+        ("snap_cu", "Cu_Zuo_JPCA2020"),
+        ("snap_si_quad", "Si_Zuo_JPCA2020.quadratic"),
+        ("snap_inp_chem", "InP_JCPA2020"),
+    ],
+)
+def test_snap_matches_lammps_snapshot(case: str, stem: str) -> None:
+    frames = unpack_frames(load_snapshot(__file__), case)
+    pot = SNAP(stem, backend="numpy")
+    assert_frames_match(pot, frames, energy_atol=1e-9, force_atol=1e-8)
+
+
 @pytest.mark.parametrize(
     ("stem", "specs", "atoms_args"),
     [
@@ -86,59 +101,18 @@ def test_snap_backends(backend: str) -> None:
 def test_snap_matches_lammps(
     stem: str, specs: list[str], atoms_args: tuple[str, str, float]
 ) -> None:
-    import tempfile
-
+    cmd = require_lammps(pair_styles=("snap",))
     atoms = _rattled(*atoms_args)
     coeff = resolve_potential(f"{stem}.snapcoeff", "snap")
     param = resolve_potential(f"{stem}.snapparam", "snap")
     pot = SNAP(coeff, param, backend="numpy")
     e, f = pot.energy_and_forces(atoms)
-
-    with tempfile.TemporaryDirectory() as tmp:
-        write(
-            pathlib.Path(tmp) / "data.lmp",
-            atoms,
-            format="lammps-data",
-            specorder=specs,
-            masses=True,
-        )
-        pathlib.Path(tmp, "in.lmp").write_text(
-            f"""
-units metal
-atom_style atomic
-boundary p p p
-read_data data.lmp
-pair_style snap
-pair_coeff * * {coeff} {param} {" ".join(specs)}
-thermo_style custom step pe
-thermo_modify format float %.15g
-dump d all custom 1 dump.txt id fx fy fz
-dump_modify d format float %.15g sort id
-run 0
-""",
-            encoding="utf-8",
-        )
-        res = subprocess.run(
-            ["lmp_serial", "-in", "in.lmp"],
-            cwd=tmp,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        lines = res.stdout.splitlines()
-        pe = [
-            float(lines[i + 1].split()[1])
-            for i, line in enumerate(lines)
-            if "Step" in line and "PotEng" in line
-        ][0]
-        dl = pathlib.Path(tmp, "dump.txt").read_text().splitlines()
-        st = dl.index("ITEM: ATOMS id fx fy fz") + 1
-        fl = np.array(
-            [
-                [float(x) for x in dl[st + i].split()[1:4]]
-                for i in range(len(atoms))
-            ]
-        )
+    pe, fl, _ = run_lammps_single_point(
+        cmd,
+        atoms,
+        f"pair_style snap\npair_coeff * * {coeff} {param} {' '.join(specs)}",
+        specorder=specs,
+    )
     assert np.isclose(float(e), pe, atol=1e-9, rtol=1e-9)
     assert np.allclose(f, fl, atol=1e-8)
 

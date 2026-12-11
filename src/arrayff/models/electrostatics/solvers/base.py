@@ -19,6 +19,7 @@ import abc
 import dataclasses as dc
 from typing import Any, ClassVar
 
+import numpy as np
 from ase import Atoms
 
 from arrayff.core.dispatch import do, segment_sum
@@ -40,6 +41,15 @@ class ReciprocalLattice:
 
     kvectors: Any
     alpha: float = static_field()
+
+
+def _numpy_real_matvec(
+    phi: np.ndarray, centre: np.ndarray, neighbour: np.ndarray, n: int
+) -> Any:
+    """Build a CSR sparse matrix for fast C++ SpMV on eager NumPy."""
+    from scipy.sparse import csr_matrix
+
+    return csr_matrix((phi, (centre, neighbour)), shape=(n, n)).dot
 
 
 class CoulombSolver(abc.ABC):
@@ -129,19 +139,22 @@ class CoulombSolver(abc.ABC):
         n = system.n_atoms
         same = view.centre == view.neighbour
         diag = segment_sum(do("where", same, phi, 0.0), view.centre, n)
-        lattice = self.lattice_operator(system, nbrs)
-        if lattice is None:
+        if type(phi) is np.ndarray and type(view.centre) is np.ndarray:
+            real_mv = _numpy_real_matvec(phi, view.centre, view.neighbour, n)
+        else:
 
-            def matvec(v: Any) -> Any:
+            def real_mv(v: Any) -> Any:
                 return view.to_atoms(phi * view.gather_j(v))
 
-            return matvec, diag, None
+        lattice = self.lattice_operator(system, nbrs)
+        if lattice is None:
+            return real_mv, diag, None
 
         lat_mv, lat_diag, structure = lattice
         diag = diag + lat_diag
 
         def matvec(v: Any) -> Any:
-            return view.to_atoms(phi * view.gather_j(v)) + lat_mv(v)
+            return real_mv(v) + lat_mv(v)
 
         return matvec, diag, structure
 

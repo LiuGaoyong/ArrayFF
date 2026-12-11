@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import pathlib
-import shutil
-import subprocess
 
 import numpy as np
 import pytest
 import torch
+from _lammps_snapshot import (
+    assert_frames_match,
+    load_snapshot,
+    require_lammps,
+    run_lammps_single_point,
+    unpack_frames,
+)
 from ase import Atoms
 from ase.build import bulk
-from ase.io import write
 
 from arrayff import build_potential
 from arrayff.data import resolve_potential
@@ -19,8 +23,6 @@ from arrayff.io.eam_setfl import read_fs, write_fs
 from arrayff.io.export import export
 from arrayff.models.eam import EAM
 from arrayff.models.eam._torch import EAMTorch
-
-HAS_LMP = shutil.which("lmp_serial") is not None
 
 
 def _rattled_alfe() -> Atoms:
@@ -97,63 +99,24 @@ def test_eam_fs_backends(backend: str) -> None:
     assert np.allclose(f, f_ref, atol=tol)
 
 
-@pytest.mark.skipif(not HAS_LMP, reason="lmp_serial not installed")
-def test_eam_fs_matches_lammps() -> None:
-    import tempfile
+def test_eam_fs_matches_lammps_snapshot() -> None:
+    frames = unpack_frames(load_snapshot(__file__), "eam_fs_alfe")
+    pot = EAM("AlFe_mm.eam.fs", backend="numpy")
+    assert_frames_match(pot, frames, energy_atol=1e-7, force_atol=1e-5)
 
+
+def test_eam_fs_matches_lammps() -> None:
+    cmd = require_lammps(pair_styles=("eam/fs",))
     atoms = _rattled_alfe()
     pot_path = resolve_potential("AlFe_mm.eam.fs", "eam")
     pot = EAM(pot_path, backend="numpy")
     e, f = pot.energy_and_forces(atoms)
-
-    with tempfile.TemporaryDirectory() as tmp:
-        data_path = pathlib.Path(tmp) / "data.lmp"
-        write(
-            data_path,
-            atoms,
-            format="lammps-data",
-            specorder=["Al", "Fe"],
-            masses=True,
-        )
-        in_path = pathlib.Path(tmp) / "in.lmp"
-        in_path.write_text(
-            f"""
-units metal
-atom_style atomic
-boundary p p p
-read_data data.lmp
-pair_style eam/fs
-pair_coeff * * {pot_path} Al Fe
-thermo_style custom step pe
-thermo_modify format float %.15g
-dump d all custom 1 dump.txt id fx fy fz
-dump_modify d format float %.15g sort id
-run 0
-""",
-            encoding="utf-8",
-        )
-        res = subprocess.run(
-            ["lmp_serial", "-in", str(in_path)],
-            cwd=tmp,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        lines = res.stdout.splitlines()
-        pe = None
-        for idx, line in enumerate(lines):
-            if "Step" in line and "PotEng" in line:
-                pe = float(lines[idx + 1].split()[1])
-                break
-        assert pe is not None
-        dlines = (pathlib.Path(tmp) / "dump.txt").read_text().splitlines()
-        start = dlines.index("ITEM: ATOMS id fx fy fz") + 1
-        f_lmp = np.array(
-            [
-                [float(x) for x in dlines[start + i].split()[1:4]]
-                for i in range(len(atoms))
-            ]
-        )
+    pe, f_lmp, _ = run_lammps_single_point(
+        cmd,
+        atoms,
+        f"pair_style eam/fs\npair_coeff * * {pot_path} Al Fe",
+        specorder=["Al", "Fe"],
+    )
     assert np.isclose(float(e), pe, atol=1e-5, rtol=1e-6)
     assert np.allclose(f, f_lmp, atol=1e-5)
 

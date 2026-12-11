@@ -32,6 +32,13 @@ from arrayff.neighbors.pairs import pair_view
 __all__ = ["ILP"]
 
 
+def _active_indices(mask: Any) -> np.ndarray | None:
+    """Return active edge indices on eager NumPy; ``None`` under tracing."""
+    if type(mask) is np.ndarray:
+        return np.flatnonzero(mask)
+    return None
+
+
 class ILP(Potential[dict[str, Any]]):
     """Anisotropic Interlayer Potential (ILP) read from a LAMMPS ``.ILP`` file.
 
@@ -165,7 +172,10 @@ class ILP(Potential[dict[str, Any]]):
         system, nbrs, params = super()._context(atoms)
         ver = self._neighbors.version
         if self._topo_cache is None or self._topo_version != ver:
+            from arrayff.neighbors._table import NeighborEdgeList
+
             pairs_np = nbrs.pairs.to_backend("numpy")
+            assert isinstance(pairs_np, NeighborEdgeList)
             sys_np = System.from_atoms(atoms)
             view_np = pair_view(sys_np, pairs_np)
             src = np.asarray(pairs_np.source, dtype=np.int64)
@@ -179,11 +189,38 @@ class ILP(Potential[dict[str, Any]]):
             edge_idx, nb_atoms, nb_count = build_intralayer_triples(
                 len(atoms), src, tgt, dist, layers, rcut_e
             )
+            sx = np.asarray(pairs_np.shift_x, dtype=np.int64)
+            sy = np.asarray(pairs_np.shift_y, dtype=np.int64)
+            sz = np.asarray(pairs_np.shift_z, dtype=np.int64)
+            inter_idx = np.flatnonzero(layers[src] != layers[tgt])
+            inter_pairs = NeighborEdgeList(
+                source=src[inter_idx],
+                target=tgt[inter_idx],
+                shift_x=sx[inter_idx],
+                shift_y=sy[inter_idx],
+                shift_z=sz[inter_idx],
+            ).to_backend(self.backend, device=self.device)
+            # Compact intralayer edges to only the ~3N edges used by normals.
+            if len(src) > 0:
+                used_e, inv_e = np.unique(edge_idx, return_inverse=True)
+                normal_pairs = NeighborEdgeList(
+                    source=src[used_e],
+                    target=tgt[used_e],
+                    shift_x=sx[used_e],
+                    shift_y=sy[used_e],
+                    shift_z=sz[used_e],
+                ).to_backend(self.backend, device=self.device)
+                remapped_nb = inv_e.reshape(edge_idx.shape).astype(np.int64)
+            else:
+                normal_pairs = inter_pairs
+                remapped_nb = edge_idx
             self._topo_cache = {
                 "layers": self._to_backend(layers),
-                "nb_edges": self._to_backend(edge_idx),
+                "nb_edges": self._to_backend(remapped_nb),
                 "nb_atoms": self._to_backend(nb_atoms),
                 "nb_count": self._to_backend(nb_count),
+                "inter_pairs": inter_pairs,
+                "normal_pairs": normal_pairs,
             }
             self._topo_version = ver
         merged = {k: v for k, v in params.items() if k != "_rcut_normal_np"}
@@ -202,34 +239,73 @@ class ILP(Potential[dict[str, Any]]):
         params: dict[str, Any],
         *,
         with_derivatives: bool,
+        with_stress: bool = True,
     ) -> tuple[Any, Any, Any, Any]:
+        from arrayff.neighbors._table import NeighborEdgeList
+
         species = system.species
-        view = pair_view(system, nbrs.pairs)
+        inter_pairs = params.get("inter_pairs", nbrs.pairs)
+        normal_pairs = params.get("normal_pairs", nbrs.pairs)
+        view = pair_view(system, inter_pairs)
         n_atoms = int(system.positions.shape[0])
-        src = nbrs.pairs.source
-        tgt = nbrs.pairs.target
+        assert isinstance(inter_pairs, NeighborEdgeList)
+        src = inter_pairs.source
+        tgt = inter_pairs.target
         si = species[src]
         sj = species[tgt]
 
-        layers = params["layers"]
-        inter = layers[src] != layers[tgt]
-        inside = view.valid(
-            do(
-                "logical_and",
-                inter,
-                do("logical_and", view.r < self.cutoff, view.r > 0.0),
+        if "inter_pairs" in params:
+            inside = view.valid(
+                do("logical_and", view.r < self.cutoff, view.r > 0.0)
             )
-        )
+        else:
+            layers = params["layers"]
+            inter = layers[src] != layers[tgt]
+            inside = view.valid(
+                do(
+                    "logical_and",
+                    inter,
+                    do("logical_and", view.r < self.cutoff, view.r > 0.0),
+                )
+            )
         r_safe = do("where", inside, view.r, self.cutoff)
         inv_r = 1.0 / r_safe
         vec = view.vectors
 
+        normal_vec = (
+            pair_view(system, normal_pairs).vectors
+            if normal_pairs is not inter_pairs
+            else vec
+        )
         normals, n_cache = compute_normals(
-            vec,
+            normal_vec,
             params["nb_edges"],
             params["nb_count"],
             with_cache=with_derivatives,
         )
+        active = _active_indices(inside)
+        if active is not None:
+            if len(active) == 0:
+                zeros_e = do("zeros", (n_atoms,), like=view.r)
+                zeros_f = (
+                    do("zeros", (n_atoms, 3), like=view.r)
+                    if with_derivatives
+                    else None
+                )
+                zeros_v = (
+                    do("zeros", (n_atoms, 3, 3), like=view.r)
+                    if with_derivatives and with_stress
+                    else None
+                )
+                return zeros_e, zeros_f, zeros_v, view
+            src = src[active]
+            tgt = tgt[active]
+            si = si[active]
+            sj = sj[active]
+            r_safe = r_safe[active]
+            inv_r = inv_r[active]
+            vec = vec[active]
+            inside = inside[active]
         n_i = normals[src]
         n_j = normals[tgt]
         dot_i = do("sum", vec * n_i, axis=-1)
@@ -240,15 +316,26 @@ class ILP(Potential[dict[str, Any]]):
         rho2_i = do("where", rho2_i > 0.0, rho2_i, rho2_i * 0.0)
         rho2_j = do("where", rho2_j > 0.0, rho2_j, rho2_j * 0.0)
 
-        beta = params["beta"][si, sj]
-        alpha = params["alpha"][si, sj]
-        delta = params["delta"][si, sj]
-        eps = params["eps"][si, sj]
-        C_val = params["C"][si, sj]
-        d_val = params["d"][si, sj]
-        sr_reff = params["sr_reff"][si, sj]
-        C6 = params["C6"][si, sj]
-        S = params["S"][si, sj]
+        if int(params["beta"].shape[0]) == 1:
+            beta = params["beta"][0, 0]
+            alpha = params["alpha"][0, 0]
+            delta = params["delta"][0, 0]
+            eps = params["eps"][0, 0]
+            C_val = params["C"][0, 0]
+            d_val = params["d"][0, 0]
+            sr_reff = params["sr_reff"][0, 0]
+            C6 = params["C6"][0, 0]
+            S = params["S"][0, 0]
+        else:
+            beta = params["beta"][si, sj]
+            alpha = params["alpha"][si, sj]
+            delta = params["delta"][si, sj]
+            eps = params["eps"][si, sj]
+            C_val = params["C"][si, sj]
+            d_val = params["d"][si, sj]
+            sr_reff = params["sr_reff"][si, sj]
+            C6 = params["C6"][si, sj]
+            S = params["S"][si, sj]
 
         inv_d2 = 1.0 / (delta * delta)
         fi = do("exp", -rho2_i * inv_d2)
@@ -278,7 +365,7 @@ class ILP(Potential[dict[str, Any]]):
             dtap = r_safe * 0.0
 
         v_pair = do("where", inside, tap * v_raw, 0.0)
-        energies = 0.5 * view.to_atoms(v_pair)
+        energies = 0.5 * segment_sum(v_pair, src, n_atoms)
         if not with_derivatives:
             return energies, None, None, view
 
@@ -301,9 +388,11 @@ class ILP(Potential[dict[str, Any]]):
         forces = segment_sum(g_vec, src, n_atoms) - segment_sum(
             g_vec, tgt, n_atoms
         )
-        virial_atom = segment_sum(
-            vec[:, :, None] * g_vec[:, None, :], src, n_atoms
-        )
+        virial_atom = None
+        if with_stress:
+            virial_atom = segment_sum(
+                vec[:, :, None] * g_vec[:, None, :], src, n_atoms
+            )
 
         if n_cache is not None:
             gn_i = do(
@@ -322,10 +411,15 @@ class ILP(Potential[dict[str, Any]]):
                 gn_j, tgt, n_atoms
             )
             f_n, v_n = normals_backward(
-                g_n, n_cache, params["nb_atoms"], n_atoms
+                g_n,
+                n_cache,
+                params["nb_atoms"],
+                n_atoms,
+                with_stress=with_stress,
             )
             forces = forces + f_n
-            virial_atom = virial_atom + v_n
+            if with_stress and virial_atom is not None and v_n is not None:
+                virial_atom = virial_atom + v_n
 
         return energies, forces, virial_atom, view
 
@@ -346,7 +440,11 @@ class ILP(Potential[dict[str, Any]]):
     ) -> dict[str, Any]:
         with_deriv = "forces" in want or "stress" in want
         energies, forces, virial_atom, _ = self._ilp_terms(
-            system, nbrs, params, with_derivatives=with_deriv
+            system,
+            nbrs,
+            params,
+            with_derivatives=with_deriv,
+            with_stress="stress" in want,
         )
         out: dict[str, Any] = {}
         if "energy" in want:

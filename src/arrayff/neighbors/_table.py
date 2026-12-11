@@ -50,15 +50,22 @@ class NeighborListABC(ABC):
         values: dict[str, np.ndarray] = {}
         for name in self.__dataclass_fields__:
             array = np.asarray(getattr(self, name))
-            values[name] = array.astype(bool if name == "mask" else dtype)
+            values[name] = array.astype(
+                bool if name == "mask" else dtype, copy=False
+            )
         return self.__class__(**values)
 
     def to_backend(
         self, backend: str, dtype: DTypeLike = int, device: Any = None
     ) -> Self:
         """Return a copy whose arrays live on `backend` (and `device`)."""
-        current = infer_backend(self._first_array())
-        if current == backend and device is None:
+        first = self._first_array()
+        current = infer_backend(first)
+        if (
+            current == backend
+            and (device is None or str(device_of(first)) == str(device))
+            and (current != "numpy" or first.dtype == np.dtype(dtype))
+        ):
             return self
         if current != "numpy":
             # Detach from the current backend first (torch/jax -> numpy).
@@ -188,17 +195,13 @@ class NeighborEdgeList(NeighborListABC):
             sorted=False,
         )
         x, y, z = shift.T
-        return (
-            cls(
-                source=i,
-                target=j,
-                shift_x=x,
-                shift_y=y,
-                shift_z=z,
-            )
-            .astype(int)
-            .to_backend(backend, device=device)
-        )
+        return cls(
+            source=i,
+            target=j,
+            shift_x=x,
+            shift_y=y,
+            shift_z=z,
+        ).to_backend(backend, dtype=int, device=device)
 
     def to_padded(
         self,

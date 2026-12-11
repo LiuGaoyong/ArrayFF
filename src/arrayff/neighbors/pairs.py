@@ -84,10 +84,13 @@ class PairView(NamedTuple):
             else:
                 total = do("einsum", "e,ei,ej->ij", coefficient, v, v)
             return 0.5 * do("reshape", total, (1, 3, 3))
-        outer = coefficient[..., None, None] * (
-            v[..., :, None] * v[..., None, :]
+        if self.padded:
+            per_atom = do("einsum", "nm,nmi,nmj->nij", coefficient, v, v)
+            return 0.5 * graph_sum(per_atom, system)
+        outer = coefficient[:, None, None] * (v[:, :, None] * v[:, None, :])
+        return 0.5 * segment_sum(
+            outer, system.batch[self.centre], system.n_graphs
         )
-        return 0.5 * graph_sum(self.to_atoms(outer), system)
 
 
 def pair_view(system: System, table: Any) -> PairView:

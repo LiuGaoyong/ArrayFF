@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 import pathlib
-import shutil
-import subprocess
 
 import numpy as np
 import pytest
 import torch
+from _lammps_snapshot import (
+    assert_frames_match,
+    load_snapshot,
+    require_lammps,
+    run_lammps_single_point,
+    unpack_frames,
+)
 from ase import Atoms
 from ase.build import bulk
-from ase.io import write
 
 from arrayff import build_potential
 from arrayff.data import resolve_potential
 from arrayff.io.export import export
 from arrayff.models.vashishta import Vashishta
 from arrayff.models.vashishta._torch import VashishtaTorch
-
-HAS_LMP = shutil.which("lmp_serial") is not None
 
 
 def _rattled_sic() -> Atoms:
@@ -64,59 +66,24 @@ def test_vashishta_backends(backend: str) -> None:
     assert np.allclose(f, f_ref, atol=tol)
 
 
-@pytest.mark.skipif(not HAS_LMP, reason="lmp_serial not installed")
-def test_vashishta_matches_lammps() -> None:
-    import tempfile
+def test_vashishta_matches_lammps_snapshot() -> None:
+    frames = unpack_frames(load_snapshot(__file__), "vashishta_sic")
+    pot = Vashishta("SiC.vashishta", backend="numpy")
+    assert_frames_match(pot, frames, energy_atol=1e-9, force_atol=1e-9)
 
+
+def test_vashishta_matches_lammps() -> None:
+    cmd = require_lammps(pair_styles=("vashishta",))
     atoms = _rattled_sic()
     pot_path = resolve_potential("SiC.vashishta", "vashishta")
     pot = Vashishta(pot_path, backend="numpy")
     e, f = pot.energy_and_forces(atoms)
-    with tempfile.TemporaryDirectory() as tmp:
-        write(
-            pathlib.Path(tmp) / "data.lmp",
-            atoms,
-            format="lammps-data",
-            specorder=["Si", "C"],
-            masses=True,
-        )
-        pathlib.Path(tmp, "in.lmp").write_text(
-            f"""
-units metal
-atom_style atomic
-boundary p p p
-read_data data.lmp
-pair_style vashishta
-pair_coeff * * {pot_path} Si C
-thermo_style custom step pe
-thermo_modify format float %.15g
-dump d all custom 1 dump.txt id fx fy fz
-dump_modify d format float %.15g sort id
-run 0
-""",
-            encoding="utf-8",
-        )
-        res = subprocess.run(
-            ["lmp_serial", "-in", "in.lmp"],
-            cwd=tmp,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        lines = res.stdout.splitlines()
-        pe = [
-            float(lines[i + 1].split()[1])
-            for i, line in enumerate(lines)
-            if "Step" in line and "PotEng" in line
-        ][0]
-        dl = pathlib.Path(tmp, "dump.txt").read_text().splitlines()
-        st = dl.index("ITEM: ATOMS id fx fy fz") + 1
-        fl = np.array(
-            [
-                [float(x) for x in dl[st + i].split()[1:4]]
-                for i in range(len(atoms))
-            ]
-        )
+    pe, fl, _ = run_lammps_single_point(
+        cmd,
+        atoms,
+        f"pair_style vashishta\npair_coeff * * {pot_path} Si C",
+        specorder=["Si", "C"],
+    )
     assert np.isclose(float(e), pe, atol=1e-9, rtol=1e-9)
     assert np.allclose(f, fl, atol=1e-9)
 

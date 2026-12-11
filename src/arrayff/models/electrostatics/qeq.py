@@ -78,6 +78,7 @@ class QEq(Electrostatics):
         pme_grid_spacing: float | None = None,
         shielded_cutoff: float = 20.0,
         charge_response: str = "frozen",
+        ke: float | None = None,
         solver_method: str = "dense",
         backend: str = "auto",
         dtype: Any = None,
@@ -89,6 +90,7 @@ class QEq(Electrostatics):
     ) -> None:
         if shielding <= 0.0:
             raise ValueError("shielding must be positive")
+        options: dict[str, Any] = {} if ke is None else {"ke": ke}
         super().__init__(
             QEqCharges(chi, J, q_total=q_total, response=charge_response),
             make_kernel(kernel, width=shielding, taper_cutoff=shielded_cutoff),
@@ -105,6 +107,7 @@ class QEq(Electrostatics):
             method=method,
             skin=skin,
             builder=builder,
+            **options,
         )
         self.chi = chi
         self.J = J

@@ -111,6 +111,14 @@ class PairwisePotential(Potential[PairParameters]):
         shift_grid = (
             form.cutoff_energy(cutoff_grid, mixed_grid) if self.shift else None
         )
+        if hasattr(form, "_switch_coeffs"):
+            a_c, b_c, c_c = form._switch_coeffs(
+                mixed_grid["pref"], mixed_grid["inv_a"]
+            )
+            mixed_grid = dict(mixed_grid)
+            mixed_grid["a_coef"] = a_c
+            mixed_grid["b_coef"] = b_c
+            mixed_grid["c_coef"] = c_c
         return mixed_grid, cutoff_grid, shift_grid
 
     # -- shared kernel ---------------------------------------------------------
@@ -129,7 +137,7 @@ class PairwisePotential(Potential[PairParameters]):
         second = view.gather_j(system.species)
         mixed_grid, cutoff_grid, shift_grid = self._pair_tables(params)
         mixed = {
-            name: mixed_grid[name][first, second] for name in form.param_names
+            name: val[first, second] for name, val in mixed_grid.items()
         }
         cutoff = (
             cutoff_grid

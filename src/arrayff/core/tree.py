@@ -36,7 +36,12 @@ def _is_leaf(value: Any) -> bool:
 
 def _hashable(value: Any) -> Any:
     if isinstance(value, np.ndarray):
-        return ("ndarray", value.shape, str(value.dtype), value.tobytes())
+        return (
+            "ndarray",
+            value.shape,
+            _dtype_name(value.dtype),
+            value.tobytes(),
+        )
     if isinstance(value, dict):
         return tuple(sorted((k, _hashable(v)) for k, v in value.items()))
     if isinstance(value, (list, tuple)):

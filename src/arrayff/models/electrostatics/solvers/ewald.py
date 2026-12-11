@@ -101,6 +101,21 @@ def ewald_setup(
     )
 
 
+def _numpy_sym_gram(
+    cos: np.ndarray, sin: np.ndarray, weight: np.ndarray, volume: float
+) -> np.ndarray:
+    """``(cos * weight @ cos.T + sin * weight @ sin.T) / volume`` via DSYRK."""
+    from scipy.linalg.blas import dsyrk
+
+    sw = np.sqrt(weight)
+    out = dsyrk(1.0 / volume, cos * sw, lower=1)
+    out = dsyrk(1.0 / volume, sin * sw, beta=1.0, c=out, lower=1, overwrite_c=1)
+    # Mirror lower triangle to upper triangle.
+    i, j = np.triu_indices(out.shape[0], k=1)
+    out[i, j] = out[j, i]
+    return out
+
+
 class EwaldSolver(CoulombSolver):
     """Ewald sum of the ``1/r`` tail plus the kernel remainder.
 
@@ -136,7 +151,12 @@ class EwaldSolver(CoulombSolver):
         )
 
     def pair_cutoff(self, atoms: Atoms, kernel: Any) -> float | None:
-        return self._setup(atoms, kernel).cutoff
+        pbc = np.asarray(atoms.pbc, dtype=bool)
+        if not pbc.all():
+            raise ScopeError("an Ewald sum needs a fully periodic cell")
+        if atoms.cell.rank != 3:
+            raise ValueError("a periodic system needs a full 3D cell")
+        return max(self.real_cutoff, kernel.remainder_cutoff(self.accuracy))
 
     def prepare(self, atoms: Atoms, kernel: Any) -> ReciprocalLattice:
         setup = self._setup(atoms, kernel)
@@ -180,6 +200,18 @@ class EwaldSolver(CoulombSolver):
         self, structure: Any, system: System
     ) -> Any:
         alpha, _, _, weight, cos, sin, volume = structure
+        if (
+            type(cos) is np.ndarray
+            and type(sin) is np.ndarray
+            and type(weight) is np.ndarray
+            and cos.dtype == np.float64
+        ):
+            matrix = _numpy_sym_gram(cos, sin, weight, float(volume))
+            matrix -= pi / (float(volume) * alpha * alpha)
+            matrix[np.diag_indices(system.n_atoms)] -= (
+                2.0 * alpha / _SQRT_PI
+            )
+            return matrix
         reciprocal = do("matmul", cos * weight, do("transpose", cos)) + do(
             "matmul", sin * weight, do("transpose", sin)
         )

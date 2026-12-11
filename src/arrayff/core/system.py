@@ -171,11 +171,8 @@ def lattice_shift(shift: Any, system: System, atom_index: Any) -> Any:
     shift = do("astype", shift, dtype_of(system.positions))
     padded = len(shift.shape) == 3
     if system.n_graphs == 1:
-        cell = system.cell[0]
-        if padded:
-            return do("einsum", "nmk,kl->nml", shift, cell)
-        return do("einsum", "ek,kl->el", shift, cell)
+        return do("matmul", shift, system.cell[0])
     cells = system.cell[system.batch[atom_index]]
     if padded:
-        return do("einsum", "nmk,nkl->nml", shift, cells)
-    return do("einsum", "ek,ekl->el", shift, cells)
+        return do("matmul", shift, cells)
+    return do("matmul", shift[:, None, :], cells)[:, 0, :]

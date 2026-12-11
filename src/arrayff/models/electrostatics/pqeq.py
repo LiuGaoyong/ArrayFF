@@ -769,17 +769,35 @@ class PQEq(Potential[dict[str, Any]]):
         frame["matrix"] = matrix
         ones = np.ones(n)
         if self.solver_method == "dense":
-            from scipy.linalg import lu_factor, lu_solve
+            from scipy.linalg import (
+                LinAlgError,
+                cho_factor,
+                cho_solve,
+                lu_factor,
+                lu_solve,
+            )
 
-            # Same bordered system as _equilibrate, factorised once.
-            bordered = np.zeros((n + 1, n + 1))
-            bordered[:n, :n] = matrix
-            bordered[:n, n] = 1.0
-            bordered[n, :n] = 1.0
-            factor = lu_factor(bordered)
-            frame["solve"] = lambda chi: lu_solve(
-                factor, np.concatenate([-chi, [self.q_total]])
-            )[:n]
+            try:
+                c_fac = cho_factor(matrix)
+                h_inv_1 = cho_solve(c_fac, ones)
+                denom = float(h_inv_1.sum())
+
+                def _solve_cho(chi: np.ndarray) -> np.ndarray:
+                    y = cho_solve(c_fac, -chi)
+                    scale = (float(y.sum()) - self.q_total) / denom
+                    return y - scale * h_inv_1
+
+                frame["solve"] = _solve_cho
+            except LinAlgError:
+                # Indefinite periodic cell: fall back to bordered LU.
+                bordered = np.zeros((n + 1, n + 1))
+                bordered[:n, :n] = matrix
+                bordered[:n, n] = 1.0
+                bordered[n, :n] = 1.0
+                factor = lu_factor(bordered)
+                frame["solve"] = lambda chi: lu_solve(
+                    factor, np.concatenate([-chi, [self.q_total]])
+                )[:n]
         else:
             diag = np.maximum(np.diag(matrix), 1e-12)
             frame["diag"] = diag
@@ -800,11 +818,24 @@ class PQEq(Potential[dict[str, Any]]):
         atoms = frame["atoms"]
         n = frame["n"]
         cutoff = frame["cutoff"]
+        rows = frame.get("shell_rows")
+        if rows is not None and rows[4] is not None:
+            diff = positions - rows[4]
+            if (
+                len(diff) == 0
+                or float(np.einsum("ij,ij->i", diff, diff).max()) <= rows[5]
+            ):
+                _, source, target, offset, _, _ = rows
+                vectors = positions[target] - positions[source] + offset
+                if cutoff is not None and self.site_skin > 0.0:
+                    keep = np.einsum("ij,ij->i", vectors, vectors) <= cutoff**2
+                    if not keep.all():
+                        return source[keep], target[keep], vectors[keep]
+                return source, target, vectors
         pairs, _ = self._cached_site_pairs(
             atoms, positions, cutoff, frame["solver"].name
         )
         tag = (id(pairs), self._site_neighbors.version)
-        rows = frame.get("shell_rows")
         if rows is None or rows[0] != tag:
             source = np.asarray(pairs.source)
             target = np.asarray(pairs.target)
@@ -820,9 +851,16 @@ class PQEq(Potential[dict[str, Any]]):
             own = (partner[source] == target) & np.all(shift == 0, axis=1)
             touch = ((source >= n) | (target >= n)) & ~own
             offset = shift[touch] @ np.asarray(atoms.cell.array, dtype=float)
-            rows = (tag, source[touch], target[touch], offset)
+            ref_pos = (
+                self._site_neighbors._positions
+                if self.site_skin > 0.0
+                and self._site_neighbors._positions is not None
+                else None
+            )
+            limit2 = (0.5 * self.site_skin) ** 2
+            rows = (tag, source[touch], target[touch], offset, ref_pos, limit2)
             frame["shell_rows"] = rows
-        _, source, target, offset = rows
+        _, source, target, offset, _, _ = rows
         vectors = positions[target] - positions[source] + offset
         if cutoff is not None and self.site_skin > 0.0:
             keep = np.einsum("ij,ij->i", vectors, vectors) <= cutoff**2
@@ -905,7 +943,7 @@ class PQEq(Potential[dict[str, Any]]):
             constraint = frame["constraint"]
             scale = (response.sum() - self.q_total) / constraint.sum()
             charges = response - scale * constraint
-            self._warm = charges.copy()
+            self._warm = response.copy()
         core_q = charges + zeta
         energy = float(
             frame["chi"] @ charges + 0.5 * frame["hardness"] @ charges**2

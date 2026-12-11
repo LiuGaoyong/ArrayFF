@@ -20,10 +20,11 @@ from arrayff.models.registry import build_potential
 from arrayff.models.uf import UF2, UF3
 from arrayff.models.uf.fit import design_matrix, ridge_fit, template
 
-DATA = pathlib.Path(__file__).parent / "data" / "uf3"
+HERE = pathlib.Path(__file__).parent
 NB = resolve_potential("Nb.uf3", "uf3")
-NBMO = DATA / "NbMo_test.uf3"
-REFERENCE = np.load(DATA / "reference.npz")
+NBMO = pathlib.Path(__file__).with_suffix(".uf3")
+with np.load(pathlib.Path(__file__).with_suffix(".npz")) as _ref:
+    REFERENCE = {k: _ref[k] for k in _ref.files}
 CASES = {
     "nb_uf2": (UF2, NB),
     "nb_uf3": (UF3, NB),
@@ -317,3 +318,37 @@ def test_analytic_uniform_bspline_matches_deboor():
         np.testing.assert_array_equal(f_fast, f_ref)
         np.testing.assert_allclose(b_fast, b_ref, atol=1e-13)
         np.testing.assert_allclose(s_fast, s_ref, atol=1e-12)
+
+
+@pytest.mark.parametrize(("cls", "case"), [(UF2, "uf2_nb"), (UF3, "uf3_nb")])
+def test_uf2_and_uf3_multiframe_snapshot(cls, case):
+    from _lammps_snapshot import assert_frames_match, unpack_frames
+
+    frames = unpack_frames(REFERENCE, case)
+    pot = cls(NB, backend="numpy")
+    assert_frames_match(pot, frames, energy_atol=1e-8, force_atol=1e-8)
+
+
+@pytest.mark.parametrize(
+    ("cls", "bodies", "case"),
+    [(UF2, 2, "uf2_nb"), (UF3, 3, "uf3_nb")],
+)
+def test_uf2_and_uf3_match_lammps_live(cls, bodies: int, case: str):
+    from _lammps_snapshot import (
+        require_lammps,
+        run_lammps_single_point,
+        unpack_frames,
+    )
+
+    cmd = require_lammps(pair_styles=("uf3",))
+    atoms = unpack_frames(REFERENCE, case)[0]["atoms"]
+    pot = cls(NB, backend="numpy")
+    e, f = pot.energy_and_forces(atoms)
+    pe, fl, _ = run_lammps_single_point(
+        cmd,
+        atoms,
+        f"pair_style uf3 {bodies}\npair_coeff * * {NB} Nb",
+        specorder=["Nb"],
+    )
+    assert np.isclose(float(e), pe, atol=1e-8, rtol=1e-8)
+    np.testing.assert_allclose(f, fl, atol=1e-8)

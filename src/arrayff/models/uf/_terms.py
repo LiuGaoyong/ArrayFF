@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
+import numpy as np
+
 from arrayff.core.bspline import bspline_basis
 from arrayff.core.dispatch import do, segment_sum
 from arrayff.core.system import System, graph_sum
@@ -119,6 +121,64 @@ def two_body(
     return TwoBody(view, value, coefficient)
 
 
+def _is_numpy_large(arr: Any, threshold: int = 16384) -> bool:
+    return type(arr) is np.ndarray and int(arr.shape[0]) > threshold
+
+
+def _contract_3b_numpy(
+    triple_cells: np.ndarray,
+    cell_idx: np.ndarray,
+    b1: np.ndarray,
+    b2: np.ndarray,
+    b3: np.ndarray,
+    s1: np.ndarray | None,
+    s2: np.ndarray | None,
+    s3: np.ndarray | None,
+    chunk: int = 16384,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Cache-blocked 3B B-spline contraction on eager NumPy.
+
+    Streams ``(chunk, 16, 4)`` (~8 MB) blocks inside L2/L3 cache instead of
+    materialising a single ``(T, 16, 4)`` (~180 MB) temporary for large ``T``.
+    """
+    n = int(cell_idx.shape[0])
+    dtype = b1.dtype
+    value = np.empty(n, dtype=dtype)
+    with_deriv = s1 is not None and s2 is not None and s3 is not None
+    g1 = np.empty(n, dtype=dtype) if with_deriv else None
+    g2 = np.empty(n, dtype=dtype) if with_deriv else None
+    g3 = np.empty(n, dtype=dtype) if with_deriv else None
+
+    for start in range(0, n, chunk):
+        stop = min(start + chunk, n)
+        c = triple_cells[cell_idx[start:stop]]
+        b1c = b1[start:stop]
+        b2c = b2[start:stop]
+        b3c = b3[start:stop]
+        if not with_deriv:
+            m_b3 = (c @ b3c[:, :, None]).reshape(-1, 4, 4)
+            v_a = (m_b3 @ b2c[:, :, None]).reshape(-1, 4)
+            value[start:stop] = np.einsum("ij,ij->i", v_a, b1c)
+        else:
+            assert s1 is not None and s2 is not None and s3 is not None
+            assert g1 is not None and g2 is not None and g3 is not None
+            bs3 = np.stack((b3c, s3[start:stop]), axis=-1)
+            m_bs3 = (c @ bs3).reshape(-1, 4, 4, 2)
+            m_b3 = m_bs3[..., 0]
+            m_s3 = m_bs3[..., 1]
+            bs2 = np.stack((b2c, s2[start:stop]), axis=-1)
+            v_bs2 = m_b3 @ bs2
+            v_a = v_bs2[..., 0]
+            v_a_s2 = v_bs2[..., 1]
+            value[start:stop] = np.einsum("ij,ij->i", v_a, b1c)
+            g1[start:stop] = np.einsum("ij,ij->i", v_a, s1[start:stop])
+            g2[start:stop] = np.einsum("ij,ij->i", v_a_s2, b1c)
+            v_a_s3 = (m_s3 @ b2c[:, :, None]).reshape(-1, 4)
+            g3[start:stop] = np.einsum("ij,ij->i", v_a_s3, b1c)
+
+    return value, g1, g2, g3
+
+
 def three_body(
     system: System,
     nbrs: Neighbors,
@@ -205,6 +265,7 @@ def three_body(
         f_ij, b_ij = ef[ef_idx], eb[ef_idx]
         f_ik, b_ik = ef[es_idx], eb[es_idx]
         if any_swap:
+            assert swap is not None
             f1 = do("where", swap, f_ik, f_ij)
             f2 = do("where", swap, f_ij, f_ik)
             b1 = do("where", swap[:, None], b_ik, b_ij)
@@ -242,36 +303,48 @@ def three_body(
     # Single 1D gather from the pre-packed (R*s1*s2*s3, 16, 4) cell table.
     s1_n, s2_n, s3_n = params["triple_strides"]
     cell_idx = ((rows * s1_n + f1) * s2_n + f2) * s3_n + f3
-    coeff_16x4 = params["triple_cells"][cell_idx]
 
-    # Factored 3D contraction: fuse b3/s3 and b2/s2 when derivatives are needed
-    # so the (T, 16, 4) coefficient table is streamed only once.
-    if not with_derivative:
-        m_b3 = do(
-            "reshape", do("matmul", coeff_16x4, b3[:, :, None]), (-1, 4, 4)
+    if _is_numpy_large(b1):
+        value, g1, g2, g3 = _contract_3b_numpy(
+            params["triple_cells"], cell_idx, b1, b2, b3, s1, s2, s3
         )
-        v_a = do("reshape", do("matmul", m_b3, b2[:, :, None]), (-1, 4))
+        if mask is not None:
+            value = do("where", mask, value, 0.0)
+        if not with_derivative:
+            return ThreeBody(
+                value, None, None, d_ij, d_ik, center, first_atom, second_atom
+            )
+    else:
+        coeff_16x4 = params["triple_cells"][cell_idx]
+
+        # Factored 3D contraction: fuse b3/s3 and b2/s2 when derivatives are
+        # needed so the (T, 16, 4) coefficient table is streamed only once.
+        if not with_derivative:
+            m_b3 = do(
+                "reshape", do("matmul", coeff_16x4, b3[:, :, None]), (-1, 4, 4)
+            )
+            v_a = do("reshape", do("matmul", m_b3, b2[:, :, None]), (-1, 4))
+            value = do("sum", v_a * b1, axis=-1)
+            if mask is not None:
+                value = do("where", mask, value, 0.0)
+            return ThreeBody(
+                value, None, None, d_ij, d_ik, center, first_atom, second_atom
+            )
+
+        bs3 = do("stack", [b3, s3], axis=-1)
+        m_bs3 = do("reshape", do("matmul", coeff_16x4, bs3), (-1, 4, 4, 2))
+        m_b3, m_s3 = m_bs3[..., 0], m_bs3[..., 1]
+        bs2 = do("stack", [b2, s2], axis=-1)
+        v_bs2 = do("matmul", m_b3, bs2)
+        v_a, v_a_s2 = v_bs2[..., 0], v_bs2[..., 1]
         value = do("sum", v_a * b1, axis=-1)
         if mask is not None:
             value = do("where", mask, value, 0.0)
-        return ThreeBody(
-            value, None, None, d_ij, d_ik, center, first_atom, second_atom
-        )
 
-    bs3 = do("stack", [b3, s3], axis=-1)
-    m_bs3 = do("reshape", do("matmul", coeff_16x4, bs3), (-1, 4, 4, 2))
-    m_b3, m_s3 = m_bs3[..., 0], m_bs3[..., 1]
-    bs2 = do("stack", [b2, s2], axis=-1)
-    v_bs2 = do("matmul", m_b3, bs2)
-    v_a, v_a_s2 = v_bs2[..., 0], v_bs2[..., 1]
-    value = do("sum", v_a * b1, axis=-1)
-    if mask is not None:
-        value = do("where", mask, value, 0.0)
-
-    g1 = do("sum", v_a * s1, axis=-1)
-    g2 = do("sum", v_a_s2 * b1, axis=-1)
-    v_a_s3 = do("reshape", do("matmul", m_s3, b2[:, :, None]), (-1, 4))
-    g3 = do("sum", v_a_s3 * b1, axis=-1)
+        g1 = do("sum", v_a * s1, axis=-1)
+        g2 = do("sum", v_a_s2 * b1, axis=-1)
+        v_a_s3 = do("reshape", do("matmul", m_s3, b2[:, :, None]), (-1, 4))
+        g3 = do("sum", v_a_s3 * b1, axis=-1)
 
     if any_swap:
         g_ij = do("where", swap, g2, g1)

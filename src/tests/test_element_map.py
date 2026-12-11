@@ -15,27 +15,26 @@ from arrayff.models.uf.uf3 import UF3
 
 
 def test_eam_element_map_cu_zhou():
-    """Map Z=1 in Cu_zhou.eam.alloy to real Cu (Z=29) atoms."""
+    """Map Cu (Z=29) in Cu_zhou.eam.alloy onto target Ag (Z=47) atoms."""
     path = "Cu_zhou.eam.alloy"
     cu = bulk("Cu", "fcc", a=3.615, cubic=True)
     cu.rattle(0.05, seed=0)
+    e_ref, f_ref = EAM(path).energy_and_forces(cu)
 
-    legacy = cu.copy()
-    legacy.numbers[:] = 1
-    e_ref, f_ref = EAM(path).energy_and_forces(legacy)
-
-    for mapping in ({1: 29}, {1: "Cu"}):
+    ag = cu.copy()
+    ag.numbers[:] = 47
+    for mapping in ({29: 47}, {"Cu": "Ag"}):
         pot = EAM(path, element_map=mapping)
-        e, f = pot.energy_and_forces(cu)
+        e, f = pot.energy_and_forces(ag)
         assert e == pytest.approx(e_ref, rel=1e-12, abs=1e-12)
         np.testing.assert_allclose(f, f_ref, rtol=1e-12, atol=1e-12)
 
-    calc = ArrayFFCalculator("eam", potential=path, element_map={1: 29})
-    cu.calc = calc
-    assert cu.get_potential_energy() == pytest.approx(
+    calc = ArrayFFCalculator("eam", potential=path, element_map={"Cu": "Ag"})
+    ag.calc = calc
+    assert ag.get_potential_energy() == pytest.approx(
         e_ref, rel=1e-12, abs=1e-12
     )
-    np.testing.assert_allclose(cu.get_forces(), f_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(ag.get_forces(), f_ref, rtol=1e-12, atol=1e-12)
 
 
 def test_meam_element_map():
@@ -111,7 +110,7 @@ def test_eam_torch_element_map():
     from arrayff.models.eam._torch import EAMTorch
 
     path = "Cu_zhou.eam.alloy"
-    cu = bulk("Cu", "fcc", a=3.615, cubic=True)
-    e_np = EAM(path, element_map={1: 29}).energy(cu)
-    e_th = EAMTorch(path, element_map={1: 29}).energy(cu)
+    ag = bulk("Ag", "fcc", a=3.615, cubic=True)
+    e_np = EAM(path, element_map={"Cu": "Ag"}).energy(ag)
+    e_th = EAMTorch(path, element_map={"Cu": "Ag"}).energy(ag)
     assert e_th == pytest.approx(e_np, rel=1e-12, abs=1e-12)

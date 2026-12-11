@@ -11,7 +11,6 @@ from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import numpy as np
-from ase import Atoms
 from ase.data import chemical_symbols
 
 from arrayff.core.dispatch import do, segment_sum
@@ -89,6 +88,13 @@ def _zbl_raw(
     return e, de
 
 
+def _active_indices(mask: Any) -> np.ndarray | None:
+    """Return active triplet indices on eager NumPy; ``None`` under tracing."""
+    if type(mask) is np.ndarray:
+        return np.flatnonzero(mask)
+    return None
+
+
 class Tersoff(Potential[dict[str, Any]]):
     """Tersoff bond-order potential (``standard``, ``mod``, ``zbl``).
 
@@ -159,16 +165,6 @@ class Tersoff(Potential[dict[str, Any]]):
 
     def _extend_neighbors(self, system: System, nbrs: Neighbors) -> Neighbors:
         return self._with_triplets(nbrs)
-
-    def _table(self, atoms: Atoms) -> Neighbors:
-        base = super()._table(atoms)
-        if self._triplets_for is not base or self._extended is None:
-            self._extended = self._with_triplets(base)
-            self._triplets_for = base
-        return self._extended
-
-    def _batch_table(self, atoms_list):
-        return self._with_triplets(super()._batch_table(atoms_list))
 
     def _symbols(self, elements: np.ndarray) -> list[str]:
         mapped = self._map_elements(elements)
@@ -299,6 +295,7 @@ class Tersoff(Potential[dict[str, Any]]):
         params: dict[str, Any],
         *,
         with_derivatives: bool,
+        with_stress: bool = True,
     ) -> tuple[Any, Any, Any, Any, Any]:
         """Compute per-atom energies and optional force/virial terms."""
         species = system.species
@@ -349,8 +346,6 @@ class Tersoff(Potential[dict[str, Any]]):
                 "concatenate", [triplets.second, triplets.first], axis=0
             )
 
-            vec_b = view.vectors[e_bond]
-            vec_e = view.vectors[e_env]
             r_b = view.r[e_bond]
             r_e = view.r[e_env]
 
@@ -369,6 +364,30 @@ class Tersoff(Potential[dict[str, Any]]):
                     "concatenate", [triplets.mask, triplets.mask], axis=0
                 )
                 valid3 = do("logical_and", valid3, m_cat)
+
+            active3 = _active_indices(valid3)
+            if active3 is not None:
+                if len(active3) == 0:
+                    has_tri = False
+                else:
+                    e_bond = e_bond[active3]
+                    e_env = e_env[active3]
+                    center = center[active3]
+                    bond_at = bond_at[active3]
+                    env_at = env_at[active3]
+                    r_b = r_b[active3]
+                    r_e = r_e[active3]
+                    sc = sc[active3]
+                    sb = sb[active3]
+                    se = se[active3]
+                    R3 = R3[active3]
+                    D3 = D3[active3]
+                    cut3 = cut3[active3]
+                    valid3 = valid3[active3]
+
+        if has_tri:
+            vec_b = view.vectors[e_bond]
+            vec_e = view.vectors[e_env]
 
             rb_s = do("where", valid3, r_b, 1.0)
             re_s = do("where", valid3, r_e, cut3 + 1.0)
@@ -538,10 +557,7 @@ class Tersoff(Potential[dict[str, Any]]):
         db_dx = do(
             "where",
             pos_x,
-            q_exp
-            * p_pow
-            * (x_safe ** (p_pow - 1.0))
-            * (one_p ** (q_exp - 1.0)),
+            q_exp * p_pow * (xp / x_safe) * (b_ij / one_p),
             0.0,
         )
         dE_dzeta = do("where", inside2, dE_db * db_dx * dx_dzeta, 0.0)
@@ -598,11 +614,13 @@ class Tersoff(Potential[dict[str, Any]]):
             - segment_sum(g_b, bond_at, n_atoms)
             - segment_sum(g_e, env_at, n_atoms)
         )
-        v3_tri = (
-            vec_b[:, :, None] * g_b[:, None, :]
-            + vec_e[:, :, None] * g_e[:, None, :]
-        )
-        v3_atom = segment_sum(v3_tri, center, n_atoms)
+        v3_atom = None
+        if with_stress:
+            v3_tri = (
+                vec_b[:, :, None] * g_b[:, None, :]
+                + vec_e[:, :, None] * g_e[:, None, :]
+            )
+            v3_atom = segment_sum(v3_tri, center, n_atoms)
         return energies, view, pair_coeff, f3, v3_atom
 
     def per_atom_energy(
@@ -622,7 +640,11 @@ class Tersoff(Potential[dict[str, Any]]):
     ) -> dict[str, Any]:
         with_deriv = "forces" in want or "stress" in want
         energies, view, pair_coeff, f3, v3_atom = self._tersoff_terms(
-            system, nbrs, params, with_derivatives=with_deriv
+            system,
+            nbrs,
+            params,
+            with_derivatives=with_deriv,
+            with_stress="stress" in want,
         )
         out: dict[str, Any] = {}
         if "energy" in want:
@@ -630,6 +652,9 @@ class Tersoff(Potential[dict[str, Any]]):
         if "energies" in want:
             out["energies"] = energies
         if "forces" in want:
+            from arrayff.neighbors._table import NeighborEdgeList
+
+            assert isinstance(nbrs.pairs, NeighborEdgeList)
             # Because b_{ij} != b_{ji}, each directed edge (i -> j) carries
             # energy 0.5 * V_{ij} and exerts +g on i and -g on j.
             g_pair = (0.5 * pair_coeff)[:, None] * view.vectors

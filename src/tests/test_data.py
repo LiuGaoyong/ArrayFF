@@ -75,9 +75,9 @@ def test_resolve_potential_blocks_path_traversal_and_reports_available():
 
 def test_potentials_load_bundled_files_by_name():
     cu = bulk("Cu", "fcc", a=3.615, cubic=True)
-    e_eam = EAM("Cu_zhou", element_map={1: "Cu"}).energy(cu)
+    e_eam = EAM("Cu_zhou").energy(cu)
     e_eam_build = build_potential(
-        "eam", potential="Cu_zhou.eam.alloy", element_map={1: "Cu"}
+        "eam", potential="Cu_zhou.eam.alloy"
     ).energy(cu)
     assert e_eam == pytest.approx(e_eam_build, rel=1e-12)
 

@@ -173,7 +173,9 @@ def element_tables(
     angle_active = np.zeros((size, size, size, width), dtype=bool)
     torsion = {name: np.zeros((size,) * 4) for name in TORSION_FIELDS}
     torsion_present = np.zeros((size,) * 4, dtype=bool)
-    hbond = {name: np.zeros((size,) * 3) for name in HBOND_FIELDS}
+    hbond: dict[str, np.ndarray] = {
+        name: np.zeros((size,) * 3) for name in HBOND_FIELDS
+    }
     for i, si in enumerate(symbols):
         for j, sj in enumerate(symbols):
             for k, sk in enumerate(symbols):

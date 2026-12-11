@@ -212,7 +212,7 @@ def test_eam_torch_trainable_scratch_finetune_and_export(tmp_path):
     )
 
     # Fine-tune from bundled file with element_map
-    eam_ft = EAMTorch("Cu_zhou.eam.alloy", element_map={1: "Si"})
+    eam_ft = EAMTorch("Cu_zhou.eam.alloy", element_map={"Cu": "Si"})
     e_ft = eam_ft.energy_tensor(si)
     e_ft.backward()
     assert eam_ft.rphi_param.grad is not None
