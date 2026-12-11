@@ -35,7 +35,7 @@ def test_wrapping_does_not_rebuild_the_table():
     """A wrap keeps the table object and still returns the right energy."""
     atoms = _atoms()
     atoms.rattle(0.02, seed=1)
-    calc = EMT()
+    calc = EMT(backend="numpy")
     reference = calc.energy_and_forces(atoms)
     first = calc._table(atoms)
     atoms.positions[0] += atoms.cell.array[0]

@@ -21,12 +21,43 @@ from arrayff.core.system import System, graph_sum
 from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import PairView, pair_view
 
-__all__ = ["ThreeBody", "TwoBody", "three_body", "two_body"]
+__all__ = [
+    "ThreeBody",
+    "TwoBody",
+    "pack_triple_cells",
+    "three_body",
+    "three_body_forces",
+    "three_body_virial",
+    "two_body",
+]
 
 
 def _four(first: Any) -> Any:
     """``(..., 4)`` indices of the four non-zero basis functions."""
     return do("stack", [first, first + 1, first + 2, first + 3], axis=-1)
+
+
+def pack_triple_cells(coeff: Any) -> tuple[Any, tuple[int, int, int]]:
+    """Pre-pack ``(R, N1, N2, N3)`` 3B spline coefficients into 1D cells.
+
+    Returns ``(cells, (s1, s2, s3))`` where ``cells`` has shape
+    ``(R * s1 * s2 * s3, 16, 4)`` and ``s_k = N_k - 3`` is the number of
+    cubic intervals along axis ``k``.  Each cell holds the 64 contiguous
+    coefficients ``coeff[r, f1:f1+4, f2:f2+4, f3:f3+4]``, replacing 4D
+    broadcast fancy indexing with a single 1D gather.
+    """
+    _, n1, n2, n3 = coeff.shape
+    s1, s2, s3 = int(n1) - 3, int(n2) - 3, int(n3) - 3
+    w1 = do("stack", [coeff[:, i : s1 + i, :, :] for i in range(4)], axis=2)
+    w2 = do(
+        "stack", [w1[:, :, :, j : s2 + j, :] for j in range(4)], axis=4
+    )
+    w3 = do(
+        "stack", [w2[:, :, :, :, :, k : s3 + k] for k in range(4)], axis=6
+    )
+    # (R, s1, 4, s2, 4, s3, 4) -> (R, s1, s2, s3, 4, 4, 4) -> (-1, 16, 4)
+    cells = do("transpose", w3, (0, 1, 3, 5, 2, 4, 6))
+    return do("reshape", cells, (-1, 16, 4)), (s1, s2, s3)
 
 
 class TwoBody(NamedTuple):
@@ -41,6 +72,9 @@ class ThreeBody(NamedTuple):
     grad_ik: Any  # (T, 3) dE/d d_ik
     d_ij: Any
     d_ik: Any
+    center: Any  # (T,) centre atom indices (after optional active filtering)
+    first: Any  # (T,) first neighbour atom indices
+    second: Any  # (T,) second neighbour atom indices
 
 
 def two_body(
@@ -79,77 +113,169 @@ def three_body(
 ) -> ThreeBody:
     triplets = nbrs.triplets
     vectors = do("reshape", view.vectors, (-1, 3))
-    d_ij = vectors[triplets.edge_first]
-    d_ik = vectors[triplets.edge_second]
-    d_jk = d_ik - d_ij
+    edge_r = do("reshape", view.r, (-1,))
+    edge_first = triplets.edge_first
+    edge_second = triplets.edge_second
+    center = triplets.center
+    first_atom = triplets.first
+    second_atom = triplets.second
     mask = triplets.mask
 
-    def norm(d: Any) -> Any:
-        squared = do("sum", d * d, axis=-1)
-        if mask is not None:
-            squared = do("where", mask, squared, 1.0)
-        return do("sqrt", squared)
+    r_ij = edge_r[edge_first]
+    r_ik = edge_r[edge_second]
 
-    r_ij, r_ik, r_jk = norm(d_ij), norm(d_ik), norm(d_jk)
+    # On non-padded eager paths, drop skin-margin triplets whose r_ij or r_ik
+    # is already outside cutoff3 (they contribute identically zero).
+    if mask is None and params.get("filter_active", False):
+        cutoff3 = params["cutoff3"]
+        active = do("logical_and", r_ij < cutoff3, r_ik < cutoff3)
+        edge_first = edge_first[active]
+        edge_second = edge_second[active]
+        center = center[active]
+        first_atom = first_atom[active]
+        second_atom = second_atom[active]
+        r_ij = r_ij[active]
+        r_ik = r_ik[active]
+
+    d_ij = vectors[edge_first]
+    d_ik = vectors[edge_second]
+    d_jk = d_ik - d_ij
+
+    sq_jk = do("sum", d_jk * d_jk, axis=-1)
+    if mask is not None:
+        sq_jk = do("where", mask, sq_jk, 1.0)
+        r_ij = do("where", mask, r_ij, 1.0)
+        r_ik = do("where", mask, r_ik, 1.0)
+    r_jk = do("sqrt", sq_jk)
+
     species = system.species
-    si = species[triplets.center]
-    sj = species[triplets.first]
-    sk = species[triplets.second]
+    si = species[center]
+    sj = species[first_atom]
+    sk = species[second_atom]
     rows = params["triple_row"][si, sj, sk]
-    swap = params["triple_swap"][si, sj, sk]
-    x1 = do("where", swap, r_ik, r_ij)
-    x2 = do("where", swap, r_ij, r_ik)
-    f1, b1, s1 = bspline_basis(
-        x1, params["knots_ij"], rows, with_derivative=with_derivative
-    )
-    f2, b2, s2 = bspline_basis(
-        x2, params["knots_ik"], rows, with_derivative=with_derivative
-    )
+    any_swap = params.get("any_swap", True)
+    swap = params["triple_swap"][si, sj, sk] if any_swap else None
+
+    # When every active 3B row shares the same radial knot vector on ij/ik,
+    # evaluate the B-spline basis once per edge instead of ~14x per edge.
+    if params.get("shared_radial_knots", False):
+        if mask is None and params.get("filter_active", False):
+            edge_active = edge_r < params["cutoff3"]
+            eval_r = edge_r[edge_active]
+            edge_rows = do(
+                "zeros_like", do("reshape", view.neighbour, (-1,))[edge_active]
+            )
+            remap = do("cumsum", do("astype", edge_active, "int64"), 0) - 1
+            ef_idx = remap[edge_first]
+            es_idx = remap[edge_second]
+        else:
+            eval_r = edge_r
+            edge_rows = do("reshape", do("zeros_like", view.neighbour), (-1,))
+            ef_idx = edge_first
+            es_idx = edge_second
+        ef, eb, es = bspline_basis(
+            eval_r,
+            params["knots_ij"],
+            edge_rows,
+            with_derivative=with_derivative,
+        )
+        f_ij, b_ij = ef[ef_idx], eb[ef_idx]
+        f_ik, b_ik = ef[es_idx], eb[es_idx]
+        if any_swap:
+            f1 = do("where", swap, f_ik, f_ij)
+            f2 = do("where", swap, f_ij, f_ik)
+            b1 = do("where", swap[:, None], b_ik, b_ij)
+            b2 = do("where", swap[:, None], b_ij, b_ik)
+            if with_derivative:
+                s_ij, s_ik = es[ef_idx], es[es_idx]
+                s1 = do("where", swap[:, None], s_ik, s_ij)
+                s2 = do("where", swap[:, None], s_ij, s_ik)
+            else:
+                s1 = s2 = None
+        else:
+            f1, f2 = f_ij, f_ik
+            b1, b2 = b_ij, b_ik
+            if with_derivative:
+                s1, s2 = es[ef_idx], es[es_idx]
+            else:
+                s1 = s2 = None
+    else:
+        if any_swap:
+            x1 = do("where", swap, r_ik, r_ij)
+            x2 = do("where", swap, r_ij, r_ik)
+        else:
+            x1, x2 = r_ij, r_ik
+        f1, b1, s1 = bspline_basis(
+            x1, params["knots_ij"], rows, with_derivative=with_derivative
+        )
+        f2, b2, s2 = bspline_basis(
+            x2, params["knots_ik"], rows, with_derivative=with_derivative
+        )
+
     f3, b3, s3 = bspline_basis(
         r_jk, params["knots_jk"], rows, with_derivative=with_derivative
     )
-    i1, i2, i3 = _four(f1), _four(f2), _four(f3)
-    coeff = params["triple_coeff"][
-        rows[:, None, None, None],
-        i1[:, :, None, None],
-        i2[:, None, :, None],
-        i3[:, None, None, :],
-    ]
-    value = do("einsum", "tabc,ta,tb,tc->t", coeff, b1, b2, b3)
+
+    # Single 1D gather from the pre-packed (R*s1*s2*s3, 16, 4) cell table.
+    s1_n, s2_n, s3_n = params["triple_strides"]
+    cell_idx = ((rows * s1_n + f1) * s2_n + f2) * s3_n + f3
+    coeff_16x4 = params["triple_cells"][cell_idx]
+
+    # Factored 3D contraction: (T,16,4)@(T,4,1) -> (T,4,4) -> (T,4) -> (T,)
+    m_b3 = do(
+        "reshape", do("matmul", coeff_16x4, b3[:, :, None]), (-1, 4, 4)
+    )
+    v_a = do("reshape", do("matmul", m_b3, b2[:, :, None]), (-1, 4))
+    value = do("sum", v_a * b1, axis=-1)
     if mask is not None:
         value = do("where", mask, value, 0.0)
     if not with_derivative:
-        return ThreeBody(value, None, None, d_ij, d_ik)
-    g1 = do("einsum", "tabc,ta,tb,tc->t", coeff, s1, b2, b3)
-    g2 = do("einsum", "tabc,ta,tb,tc->t", coeff, b1, s2, b3)
-    g3 = do("einsum", "tabc,ta,tb,tc->t", coeff, b1, b2, s3)
-    g_ij = do("where", swap, g2, g1)
-    g_ik = do("where", swap, g1, g2)
+        return ThreeBody(
+            value, None, None, d_ij, d_ik, center, first_atom, second_atom
+        )
+
+    g1 = do("sum", v_a * s1, axis=-1)
+    v_a_s2 = do("reshape", do("matmul", m_b3, s2[:, :, None]), (-1, 4))
+    g2 = do("sum", v_a_s2 * b1, axis=-1)
+    m_s3 = do(
+        "reshape", do("matmul", coeff_16x4, s3[:, :, None]), (-1, 4, 4)
+    )
+    v_a_s3 = do("reshape", do("matmul", m_s3, b2[:, :, None]), (-1, 4))
+    g3 = do("sum", v_a_s3 * b1, axis=-1)
+
+    if any_swap:
+        g_ij = do("where", swap, g2, g1)
+        g_ik = do("where", swap, g1, g2)
+    else:
+        g_ij, g_ik = g1, g2
     unit_jk = g3[:, None] * d_jk / r_jk[:, None]
     grad_ij = g_ij[:, None] * d_ij / r_ij[:, None] - unit_jk
     grad_ik = g_ik[:, None] * d_ik / r_ik[:, None] + unit_jk
     if mask is not None:
         grad_ij = do("where", mask[:, None], grad_ij, 0.0)
         grad_ik = do("where", mask[:, None], grad_ik, 0.0)
-    return ThreeBody(value, grad_ij, grad_ik, d_ij, d_ik)
+    return ThreeBody(
+        value, grad_ij, grad_ik, d_ij, d_ik, center, first_atom, second_atom
+    )
 
 
 def three_body_forces(terms: ThreeBody, nbrs: Neighbors, n_atoms: int) -> Any:
-    triplets = nbrs.triplets
+    del nbrs
     total = terms.grad_ij + terms.grad_ik
     return (
-        segment_sum(total, triplets.center, n_atoms)
-        - segment_sum(terms.grad_ij, triplets.first, n_atoms)
-        - segment_sum(terms.grad_ik, triplets.second, n_atoms)
+        segment_sum(total, terms.center, n_atoms)
+        - segment_sum(terms.grad_ij, terms.first, n_atoms)
+        - segment_sum(terms.grad_ik, terms.second, n_atoms)
     )
 
 
 def three_body_virial(terms: ThreeBody, nbrs: Neighbors, system: System) -> Any:
     """``(B, 3, 3)`` virial ``sum d (x) dE/dd`` of the triplets."""
+    del nbrs
     outer = terms.d_ij[:, :, None] * terms.grad_ij[:, None, :] + (
         terms.d_ik[:, :, None] * terms.grad_ik[:, None, :]
     )
     if system.n_graphs == 1:
         return do("reshape", do("sum", outer, axis=0), (1, 3, 3))
-    per_atom = segment_sum(outer, nbrs.triplets.center, system.n_atoms)
+    per_atom = segment_sum(outer, terms.center, system.n_atoms)
     return graph_sum(per_atom, system)

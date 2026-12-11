@@ -37,6 +37,7 @@ from arrayff.models.electrostatics.solvers import (
     CoulombSolver,
     DirectSolver,
     EwaldSolver,
+    PMESolver,
 )
 
 __all__ = [
@@ -51,6 +52,7 @@ __all__ = [
     "Electrostatics",
     "EwaldSolver",
     "GaussianKernel",
+    "PMESolver",
     "PQEq",
     "PQEqTorch",
     "PairGaussianKernel",

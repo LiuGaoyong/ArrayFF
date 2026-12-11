@@ -105,22 +105,22 @@ stopping criteria as `mir-group/nequip-tutorial` (`max_epochs=1000`,
 
 Measured with [`benchmark_speed.py`](benchmark_speed.py) on rattled diamond-Si
 supercells of 64 (`2×2×2`), 216 (`3×3×3`), 512 (`4×4×4`) and 1000 (`5×5×5`)
-atoms (`torch` backend via `model.to_potential()` or compiled
-`NequIP-OAM-*-0.1.nequip.pth` models via `NequIP`, median after 1 warm-up step
-with `1e-3 Å` atomic jitter).
+atoms (`backend="auto"` → JAX+JIT for classical/composite potentials, `torch`
+for NequIP and compiled `NequIP-OAM-*-0.1.nequip.pth` models, `builder="auto"`
+with `vesin`, median after 1 warm-up step with `1e-3 Å` atomic jitter).
 
 #### Energy Evaluation Speed (`energy()`, ms/step)
 
 | Model | 64 atoms (ms) | 216 atoms (ms) | 512 atoms (ms) | 1000 atoms (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| `lj` | 1.10 | 2.69 | 4.27 | 6.30 |
-| `eam` | 0.51 | 0.84 | 1.29 | 2.32 |
-| `uf2` | 0.51 | 1.08 | 1.65 | 3.36 |
-| `uf3` | 5.38 | 16.93 | 32.89 | 58.15 |
-| `uf3+qeq` | 8.49 | 27.43 | 73.48 | 224.80 |
-| `uf3+qeq+lj` | 14.01 | 41.76 | 105.91 | 312.93 |
-| `reaxff` | 4.63 | 8.79 | 13.91 | 22.04 |
-| `nequip` (`layers=2, feat=16`) | 6.25 | 15.30 | 31.43 | 59.83 |
+| `lj` | 0.56 | 0.84 | 1.17 | 1.96 |
+| `eam` | 0.48 | 0.65 | 0.82 | 1.00 |
+| `uf2` | 0.39 | 0.59 | 0.94 | 1.19 |
+| `uf3` | 2.16 | 4.22 | 7.29 | 11.59 |
+| `uf3+qeq` | 3.57 | 7.71 | 28.72 | 123.38 |
+| `uf3+qeq+lj` | 4.23 | 7.95 | 28.00 | 141.48 |
+| `reaxff` | 1.42 | 2.31 | 6.51 | 16.47 |
+| `nequip` (`layers=2, feat=16`) | 7.21 | 16.38 | 35.54 | 61.51 |
 | `NequIP-OAM-S-0.1` | 6.50 | 15.54 | 37.38 | 63.90 |
 | `NequIP-OAM-M-0.1` | 183.62 | 474.99 | 1190.57 | 2410.55 |
 | `NequIP-OAM-L-0.1` | 825.42 | 2475.53 | 5918.11 | 11677.78 |
@@ -130,14 +130,14 @@ with `1e-3 Å` atomic jitter).
 
 | Model | 64 atoms (ms) | 216 atoms (ms) | 512 atoms (ms) | 1000 atoms (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| `lj` | 1.38 | 3.64 | 5.93 | 8.70 |
-| `eam` | 0.58 | 1.16 | 1.75 | 3.46 |
-| `uf2` | 0.64 | 1.44 | 2.21 | 4.45 |
-| `uf3` | 8.39 | 24.88 | 46.36 | 86.73 |
-| `uf3+qeq` | 12.14 | 37.37 | 98.89 | 295.10 |
-| `uf3+qeq+lj` | 19.11 | 56.75 | 143.73 | 383.61 |
-| `reaxff` | 6.34 | 12.43 | 20.52 | 31.36 |
-| `nequip` (`layers=2, feat=16`) | 6.07 | 15.09 | 31.07 | 61.73 |
+| `lj` | 0.51 | 0.93 | 1.44 | 2.46 |
+| `eam` | 0.43 | 0.90 | 1.19 | 1.36 |
+| `uf2` | 0.45 | 0.72 | 1.04 | 1.54 |
+| `uf3` | 2.71 | 6.06 | 11.93 | 22.12 |
+| `uf3+qeq` | 4.21 | 10.95 | 38.09 | 161.24 |
+| `uf3+qeq+lj` | 5.17 | 10.92 | 36.81 | 164.54 |
+| `reaxff` | 1.92 | 3.64 | 8.50 | 19.86 |
+| `nequip` (`layers=2, feat=16`) | 6.55 | 16.17 | 35.18 | 54.90 |
 | `NequIP-OAM-S-0.1` | 5.98 | 15.53 | 36.13 | 63.14 |
 | `NequIP-OAM-M-0.1` | 139.96 | 478.67 | 1099.93 | 2307.72 |
 | `NequIP-OAM-L-0.1` | 618.68 | 2063.74 | 6290.05 | 11727.13 |

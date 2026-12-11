@@ -13,11 +13,38 @@ from numpy.typing import ArrayLike
 from scipy.spatial import KDTree
 
 from arrayff.core.exceptions import MissingBackendError
+from arrayff.core.optional import is_available
 
 __all__ = [
     "neighbor_list",
     "distance_pairs",
+    "resolve_builder",
 ]
+
+_VESIN_AVAILABLE: bool | None = None
+
+
+def resolve_builder(
+    backend: str,
+    *,
+    a: Atoms | None = None,
+    indices: ArrayLike | None = None,
+) -> str:
+    """Resolve ``"auto"`` to ``"vesin"`` when supported, else ``"scipy"``."""
+    global _VESIN_AVAILABLE
+    if backend != "auto":
+        return backend
+    if indices is not None:
+        return "scipy"
+    if _VESIN_AVAILABLE is None:
+        _VESIN_AVAILABLE = is_available("vesin")
+    if not _VESIN_AVAILABLE:
+        return "scipy"
+    if a is not None:
+        pbc = np.asarray(a.pbc, dtype=bool)
+        if pbc.any() and (not pbc.all() or a.cell.rank != 3):
+            return "scipy"
+    return "vesin"
 
 _QueryBallPoint = Callable[
     [np.ndarray, np.ndarray | None, float, bool],
@@ -460,6 +487,7 @@ def _vesin_neighbor_list(
 type NeighborListBackendType = (
     str
     | Literal[
+        "auto",
         "vesin",
         "matscipy",
         "ase_3loop",
@@ -475,7 +503,7 @@ def neighbor_list(
     quantities: str,
     a: Atoms,
     cutoff: float,
-    backend: NeighborListBackendType = "scipy",
+    backend: NeighborListBackendType = "auto",
     self_interaction: bool = False,
     bothways: bool = True,
     sorted: bool = True,
@@ -575,6 +603,7 @@ def neighbor_list(
     if indices is not None and bothways is not True:
         raise ValueError("indices is only supported with bothways=True")
 
+    backend = resolve_builder(str(backend), a=a, indices=indices)
     msg = "The {} backend is not supported for non-empty indices."
     if backend == "ase_kdtree":
         return _ase_neighbor_list_kdtree(

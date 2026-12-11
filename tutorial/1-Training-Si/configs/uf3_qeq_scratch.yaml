@@ -15,6 +15,7 @@ model:
     J:
       14: 6.0
     kernel: gaussian
+    skin: 0.5
 
 data:
   train: data/si_train.extxyz

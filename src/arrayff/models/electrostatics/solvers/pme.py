@@ -1,0 +1,421 @@
+"""Smooth Particle Mesh Ewald (SPME) solver for periodic cells.
+
+Implements the Essmann et al. (JCP 103, 8577, 1995) cardinal cubic B-spline
+SPME reciprocal sum using 3D real FFTs (``fft.rfftn`` / ``fft.irfftn``)
+dispatched through :func:`arrayff.core.dispatch.do`.  Complexity is
+``O(N log N)`` per matrix-vector product, pairing with matrix-free iterative
+charge solvers (``solver_method="minres"`` or ``"cg"``) for large periodic
+systems.
+"""
+
+from __future__ import annotations
+
+import dataclasses as dc
+from math import ceil, log, pi, sqrt
+from typing import Any
+
+import numpy as np
+from ase import Atoms
+
+from arrayff.core.dispatch import do, segment_sum
+from arrayff.core.exceptions import ScopeError
+from arrayff.core.system import System
+from arrayff.core.tree import static_field
+from arrayff.models.electrostatics.solvers.base import (
+    CoulombSolver,
+    ReciprocalLattice,
+)
+
+__all__ = ["PMESetup", "PMESolver", "pme_setup"]
+
+_SQRT_PI = sqrt(pi)
+
+
+def _next_smooth_even(n: int) -> int:
+    """Smallest even 5-smooth integer ``>= n`` (factors 2, 3, 5 only)."""
+    candidate = max(int(n), 8)
+    if candidate % 2 != 0:
+        candidate += 1
+    while True:
+        m = candidate
+        for prime in (2, 3, 5):
+            while m % prime == 0:
+                m //= prime
+        if m == 1:
+            return candidate
+        candidate += 2
+
+
+@dc.dataclass(frozen=True)
+class PMELattice(ReciprocalLattice):
+    """Reciprocal mesh metadata for one SPME evaluation.
+
+    ``kvectors`` holds the integer frequency grid ``(Mx, My, Mz, 3)`` (as
+    floats) for ``rfftn``; ``b_mod`` holds ``1 / |b_x|^2 |b_y|^2 |b_z|^2``
+    and ``rfft_mult`` holds the Hermitian multiplicity (1 or 2) along ``Mz``.
+    """
+
+    mesh: tuple[int, int, int] = static_field(default=(8, 8, 8))
+    b_mod: Any = None
+    rfft_mult: Any = None
+
+
+@dc.dataclass(frozen=True)
+class PMESetup:
+    """Splitting parameter, real-space cutoff and FFT mesh of a PME sum."""
+
+    alpha: float
+    cutoff: float
+    mesh: tuple[int, int, int]
+
+
+def pme_setup(
+    cell: np.ndarray,
+    *,
+    accuracy: float = 1e-6,
+    real_cutoff: float = 10.0,
+    extra_cutoff: float = 0.0,
+    grid_spacing: float | None = None,
+) -> PMESetup:
+    """Choose ``alpha`` and a 5-smooth FFT mesh for ``cell``."""
+    if not 0.0 < accuracy < 1.0:
+        raise ValueError("accuracy must be in (0, 1)")
+    if real_cutoff <= 0.0:
+        raise ValueError("real_cutoff must be positive")
+    s = sqrt(-log(accuracy))
+    alpha = s / real_cutoff
+    if grid_spacing is None:
+        # Target ~1.0 / (2.5 * alpha) spacing (tighter for higher accuracy),
+        # clamped to [0.4, 1.0] Angstrom for cubic B-spline (order=4).
+        spacing = max(0.4, min(1.0, 0.85 / max(alpha * s / 1.8, 1e-6)))
+    else:
+        if grid_spacing <= 0.0:
+            raise ValueError("grid_spacing must be positive")
+        spacing = float(grid_spacing)
+    lengths = np.linalg.norm(np.asarray(cell, dtype=float), axis=1)
+    mesh = tuple(_next_smooth_even(ceil(float(L) / spacing)) for L in lengths)
+    return PMESetup(
+        alpha=alpha,
+        cutoff=max(real_cutoff, extra_cutoff),
+        mesh=(mesh[0], mesh[1], mesh[2]),
+    )
+
+
+def _cubic_cardinal_bspline(w: Any) -> tuple[Any, Any]:
+    """Cardinal cubic B-spline ``M_4(w + a)`` and ``M_4'(w + a)`` for a=0..3."""
+    w2 = w * w
+    w3 = w2 * w
+    om = 1.0 - w
+    om2 = om * om
+    m0 = w3 / 6.0
+    m1 = (-3.0 * w3 + 3.0 * w2 + 3.0 * w + 1.0) / 6.0
+    m2 = (3.0 * w3 - 6.0 * w2 + 4.0) / 6.0
+    m3 = (om2 * om) / 6.0
+    dm0 = 0.5 * w2
+    dm1 = -1.5 * w2 + w + 0.5
+    dm2 = 1.5 * w2 - 2.0 * w
+    dm3 = -0.5 * om2
+    return (
+        do("stack", [m0, m1, m2, m3], axis=-1),
+        do("stack", [dm0, dm1, dm2, dm3], axis=-1),
+    )
+
+
+def _b_mod_1d(n: int, rfft: bool = False) -> np.ndarray:
+    """``1 / |b_4(m)|^2`` for cubic cardinal B-spline on grid size ``n``."""
+    m = np.fft.rfftfreq(n) * n if rfft else np.fft.fftfreq(n) * n
+    denom = (2.0 + np.cos(2.0 * pi * m / n)) / 3.0
+    return 1.0 / (denom * denom)
+
+
+def _mesh_tables(
+    mesh: tuple[int, int, int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build integer frequency grid, B-spline modulus and RFFT multiplicity."""
+    nx, ny, nz = mesh
+    mx = np.fft.fftfreq(nx) * nx
+    my = np.fft.fftfreq(ny) * ny
+    mz = np.fft.rfftfreq(nz) * nz
+    gx, gy, gz = np.meshgrid(mx, my, mz, indexing="ij")
+    kvectors = np.stack([gx, gy, gz], axis=-1).astype(float)
+    b_mod = (
+        _b_mod_1d(nx)[:, None, None]
+        * _b_mod_1d(ny)[None, :, None]
+        * _b_mod_1d(nz, rfft=True)[None, None, :]
+    )
+    mult = np.full(len(mz), 2.0, dtype=float)
+    mult[0] = 1.0
+    if nz % 2 == 0:
+        mult[-1] = 1.0
+    return kvectors, b_mod, mult
+
+
+class PMESolver(CoulombSolver):
+    """Smooth Particle Mesh Ewald (SPME) solver with cubic B-splines."""
+
+    name = "pme"
+
+    def __init__(
+        self,
+        accuracy: float = 1e-6,
+        real_cutoff: float = 10.0,
+        grid_spacing: float | None = None,
+    ) -> None:
+        if not 0.0 < accuracy < 1.0:
+            raise ValueError("accuracy must be in (0, 1)")
+        if real_cutoff <= 0.0:
+            raise ValueError("real_cutoff must be positive")
+        self.accuracy = float(accuracy)
+        self.real_cutoff = float(real_cutoff)
+        self.grid_spacing = grid_spacing
+
+    def _setup(self, atoms: Atoms, kernel: Any) -> PMESetup:
+        pbc = np.asarray(atoms.pbc, dtype=bool)
+        if not pbc.all():
+            raise ScopeError("a PME sum needs a fully periodic cell")
+        if atoms.cell.rank != 3:
+            raise ValueError("a periodic system needs a full 3D cell")
+        return pme_setup(
+            np.asarray(atoms.cell.array, dtype=float),
+            accuracy=self.accuracy,
+            real_cutoff=self.real_cutoff,
+            extra_cutoff=kernel.remainder_cutoff(self.accuracy),
+            grid_spacing=self.grid_spacing,
+        )
+
+    def pair_cutoff(self, atoms: Atoms, kernel: Any) -> float | None:
+        return self._setup(atoms, kernel).cutoff
+
+    def prepare(self, atoms: Atoms, kernel: Any) -> PMELattice:
+        setup = self._setup(atoms, kernel)
+        kvectors, b_mod, mult = _mesh_tables(setup.mesh)
+        return PMELattice(
+            kvectors=kvectors,
+            alpha=setup.alpha,
+            mesh=setup.mesh,
+            b_mod=b_mod,
+            rfft_mult=mult,
+        )
+
+    # -- kernels ---------------------------------------------------------------
+    def pair_terms(self, r, si, sj, kernel, params, nbrs):
+        alpha = nbrs.reciprocal.alpha
+        erfc = do("scipy.special.erfc", alpha * r)
+        phi = erfc / r
+        dphi = -2.0 * alpha / _SQRT_PI * do(
+            "exp", -((alpha * r) ** 2)
+        ) / r - erfc / (r * r)
+        rest, d_rest = kernel.remainder(r, si, sj, params)
+        return phi + rest, dphi + d_rest
+
+    def _structure(self, system: System, nbrs: Any) -> tuple[Any, ...]:
+        if system.n_graphs != 1:
+            raise ScopeError("PME sums are evaluated one structure at a time")
+        lat = nbrs.reciprocal
+        cell = system.cell[0]
+        inv_cell = do("linalg.inv", cell)
+        volume = do("abs", do("linalg.det", cell))
+        alpha = lat.alpha
+        nx, ny, nz = lat.mesh
+
+        # Reciprocal k-vectors and influence function G(m) on the rfftn grid.
+        recip = 2.0 * pi * do("transpose", inv_cell)
+        k = do("matmul", lat.kvectors, recip)  # (Nx, Ny, Mz, 3)
+        k2 = do("sum", k * k, axis=-1)
+        nonzero = k2 > 0.0
+        k2_safe = do("where", nonzero, k2, 1.0)
+        influence = (
+            (4.0 * pi / volume)
+            * do("exp", -k2_safe / (4.0 * alpha * alpha))
+            / k2_safe
+            * lat.b_mod
+        )
+        influence = do("where", nonzero, influence, 0.0)
+
+        # Fractional grid coordinates u = (r @ inv_cell mod 1) * N.
+        frac = do("matmul", system.positions, inv_cell)
+        frac = frac - do("floor", frac)
+        ux = frac[:, 0] * float(nx)
+        uy = frac[:, 1] * float(ny)
+        uz = frac[:, 2] * float(nz)
+
+        ix0 = do("astype", do("floor", ux), "int64")
+        iy0 = do("astype", do("floor", uy), "int64")
+        iz0 = do("astype", do("floor", uz), "int64")
+        wx, dwx = _cubic_cardinal_bspline(ux - ix0)
+        wy, dwy = _cubic_cardinal_bspline(uy - iy0)
+        wz, dwz = _cubic_cardinal_bspline(uz - iz0)
+
+        # Grid indices g_a = (i0 - a) mod N for a = 0..3.
+        gx = do(
+            "stack", [(ix0 - a) % nx for a in range(4)], axis=-1
+        )  # (N, 4)
+        gy = do("stack", [(iy0 - a) % ny for a in range(4)], axis=-1)
+        gz = do("stack", [(iz0 - a) % nz for a in range(4)], axis=-1)
+
+        # 64-point 3D stencil indices and weights per atom: shape (N, 64).
+        flat_idx = do(
+            "reshape",
+            (gx[:, :, None, None] * ny + gy[:, None, :, None]) * nz
+            + gz[:, None, None, :],
+            (-1,),
+        )
+        w3 = do(
+            "reshape",
+            wx[:, :, None, None] * wy[:, None, :, None] * wz[:, None, None, :],
+            (-1, 64),
+        )
+        return (
+            alpha,
+            inv_cell,
+            volume,
+            lat.mesh,
+            k,
+            k2_safe,
+            influence,
+            lat.rfft_mult,
+            flat_idx,
+            w3,
+            wx,
+            wy,
+            wz,
+            dwx,
+            dwy,
+            dwz,
+        )
+
+    @staticmethod
+    def _spread_and_convolve(
+        v: Any,
+        flat_idx: Any,
+        w3: Any,
+        influence: Any,
+        mesh: tuple[int, int, int],
+    ) -> tuple[Any, Any]:
+        nx, ny, nz = mesh
+        n_grid = nx * ny * nz
+        q_weighted = do("reshape", v[:, None] * w3, (-1,))
+        q_grid = do("reshape", segment_sum(q_weighted, flat_idx, n_grid), mesh)
+        q_k = do("fft.rfftn", q_grid)
+        phi_grid = do("fft.irfftn", q_k * influence, s=mesh) * float(n_grid)
+        return q_k, phi_grid
+
+    def lattice_operator(
+        self, system: System, nbrs: Any
+    ) -> tuple[Any, Any, Any]:
+        """Matrix-free ``O(N log N)`` ``(matvec, diag, structure)``."""
+        structure = self._structure(system, nbrs)
+        (
+            alpha,
+            _,
+            volume,
+            mesh,
+            _,
+            _,
+            influence,
+            rfft_mult,
+            flat_idx,
+            w3,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        ) = structure
+        bg_coeff = pi / (volume * alpha * alpha)
+        self_coeff = 2.0 * alpha / _SQRT_PI
+        # Approximate reciprocal diagonal: sum_k G(k) * sum_a w3_a^2.
+        sum_g = do("sum", influence * rfft_mult[None, None, :])
+        w2_atom = do("sum", w3 * w3, axis=-1)
+        diag = sum_g * w2_atom - bg_coeff - self_coeff
+
+        def matvec(v: Any) -> Any:
+            _, phi_grid = self._spread_and_convolve(
+                v, flat_idx, w3, influence, mesh
+            )
+            phi_flat = do("reshape", phi_grid, (-1,))
+            gathered = do("reshape", phi_flat[flat_idx], (-1, 64))
+            recip = do("sum", w3 * gathered, axis=-1)
+            return recip - bg_coeff * do("sum", v) - self_coeff * v
+
+        return matvec, diag, structure
+
+    def lattice_matrix(self, system: System, nbrs: Any) -> Any:
+        """Assemble dense lattice matrix (only for diagnostics/tests)."""
+        matvec, _, _ = self.lattice_operator(system, nbrs)
+        n = system.n_atoms
+        eye = do("eye", n, like=system.positions)
+        cols = [matvec(eye[i]) for i in range(n)]
+        return do("stack", cols, axis=1)
+
+    def lattice_derivatives(
+        self,
+        q: Any,
+        system: System,
+        nbrs: Any,
+        *,
+        want_forces: bool,
+        want_stress: bool,
+        structure: Any = None,
+    ) -> tuple[Any, Any]:
+        if structure is None:
+            structure = self._structure(system, nbrs)
+        (
+            alpha,
+            inv_cell,
+            volume,
+            mesh,
+            k,
+            k2_safe,
+            influence,
+            rfft_mult,
+            flat_idx,
+            w3,
+            wx,
+            wy,
+            wz,
+            dwx,
+            dwy,
+            dwz,
+        ) = structure
+        nx, ny, nz = mesh
+        q_k, phi_grid = self._spread_and_convolve(
+            q, flat_idx, w3, influence, mesh
+        )
+        forces = None
+        if want_forces:
+            phi_flat = do("reshape", phi_grid, (-1,))
+            phi_64 = do("reshape", phi_flat[flat_idx], (-1, 4, 4, 4))
+            dwx3 = (
+                dwx[:, :, None, None]
+                * wy[:, None, :, None]
+                * wz[:, None, None, :]
+            )
+            dwy3 = (
+                wx[:, :, None, None]
+                * dwy[:, None, :, None]
+                * wz[:, None, None, :]
+            )
+            dwz3 = (
+                wx[:, :, None, None]
+                * wy[:, None, :, None]
+                * dwz[:, None, None, :]
+            )
+            fx_u = -q * float(nx) * do("sum", dwx3 * phi_64, axis=(1, 2, 3))
+            fy_u = -q * float(ny) * do("sum", dwy3 * phi_64, axis=(1, 2, 3))
+            fz_u = -q * float(nz) * do("sum", dwz3 * phi_64, axis=(1, 2, 3))
+            f_frac = do("stack", [fx_u, fy_u, fz_u], axis=-1)
+            forces = do("matmul", f_frac, do("transpose", inv_cell))
+        virial = None
+        if want_stress:
+            sq = do("real", q_k * do("conj", q_k))
+            e_k = 0.5 * rfft_mult[None, None, :] * influence * sq
+            eye = do("eye", 3, like=system.positions)
+            factor = 2.0 * e_k * (1.0 / k2_safe + 1.0 / (4.0 * alpha * alpha))
+            virial = do("einsum", "xyz,xyzi,xyzj->ij", factor, k, k)
+            virial = virial - do("sum", e_k) * eye
+            total = do("sum", q)
+            background = -0.5 * pi * total * total / (volume * alpha * alpha)
+            virial = virial - background * eye
+        return forces, virial

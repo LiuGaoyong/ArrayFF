@@ -55,6 +55,49 @@ def is_uniform(knots: np.ndarray, rtol: float = 1e-6) -> bool:
     return bool(np.allclose(steps, spacing, rtol=rtol, atol=0.0))
 
 
+#: Monomial coefficients ``M[case, basis, power]`` of the four non-zero cubic
+#: B-splines on a uniform clamped knot vector with ``n_intervals >= 4``.
+#: ``case`` is 0 (interval 0), 1 (interval 1), 2 (interior), 3 (n-2), 4 (n-1).
+_CLAMPED_CUBIC_POLY = (
+    np.array(
+        [
+            [
+                [12.0, -36.0, 36.0, -12.0],
+                [0.0, 36.0, -54.0, 21.0],
+                [0.0, 0.0, 18.0, -11.0],
+                [0.0, 0.0, 0.0, 2.0],
+            ],
+            [
+                [3.0, -9.0, 9.0, -3.0],
+                [7.0, 3.0, -15.0, 7.0],
+                [2.0, 6.0, 6.0, -6.0],
+                [0.0, 0.0, 0.0, 2.0],
+            ],
+            [
+                [2.0, -6.0, 6.0, -2.0],
+                [8.0, 0.0, -12.0, 6.0],
+                [2.0, 6.0, 6.0, -6.0],
+                [0.0, 0.0, 0.0, 2.0],
+            ],
+            [
+                [2.0, -6.0, 6.0, -2.0],
+                [8.0, 0.0, -12.0, 6.0],
+                [2.0, 6.0, 6.0, -7.0],
+                [0.0, 0.0, 0.0, 3.0],
+            ],
+            [
+                [2.0, -6.0, 6.0, -2.0],
+                [7.0, -3.0, -15.0, 11.0],
+                [3.0, 9.0, 9.0, -21.0],
+                [0.0, 0.0, 0.0, 12.0],
+            ],
+        ],
+        dtype=float,
+    )
+    / 12.0
+)
+
+
 @dc.dataclass(frozen=True)
 class SplineTable:
     """Stacked knot vectors of several splines.
@@ -67,6 +110,9 @@ class SplineTable:
         ``(R,)`` first knot, interior spacing and last knot.
     n_intervals:
         ``(R,)`` int number of intervals.
+    poly:
+        ``(5, 4, 4)`` analytic cubic polynomial coefficients when every row
+        has ``n_intervals >= 4``, otherwise empty ``(0, 4, 4)``.
     """
 
     knots: Any
@@ -74,6 +120,7 @@ class SplineTable:
     spacing: Any
     stop: Any
     n_intervals: Any
+    poly: Any = dc.field(default_factory=lambda: np.empty((0, 4, 4)))
 
     @property
     def n_basis(self) -> np.ndarray:
@@ -100,12 +147,18 @@ def spline_table(knot_vectors: Sequence[np.ndarray]) -> SplineTable:
         stop.append(knots[-4])
         spacing.append((knots[-4] - knots[3]) / n)
         count.append(n)
+    poly = (
+        _CLAMPED_CUBIC_POLY.copy()
+        if min(count) >= 4
+        else np.empty((0, 4, 4), dtype=float)
+    )
     return SplineTable(
         knots=np.stack(rows),
         start=np.asarray(start),
         spacing=np.asarray(spacing),
         stop=np.asarray(stop),
         n_intervals=np.asarray(count, dtype=np.int64),
+        poly=poly,
     )
 
 
@@ -137,6 +190,35 @@ def bspline_basis(
     interval = do("astype", do("floor", u), "int64")
     interval = do("where", interval < 0, 0 * interval, interval)
     interval = do("where", interval > last, last, interval)
+
+    if table.poly.shape[0] == 5:
+        t = u - interval
+        t2 = t * t
+        t3 = t2 * t
+        zero_i = 0 * interval
+        left_c = do("where", interval < 2, interval, zero_i + 2)
+        rem = last - interval
+        right_c = do("where", rem < 2, 2 - rem, zero_i)
+        m = table.poly[left_c + right_c]
+        t_col = t[..., None]
+        t2_col = t2[..., None]
+        t3_col = t3[..., None]
+        raw_val = (
+            m[..., 0]
+            + m[..., 1] * t_col
+            + m[..., 2] * t2_col
+            + m[..., 3] * t3_col
+        )
+        mask_col = inside[..., None]
+        values = do("where", mask_col, raw_val, 0.0)
+        derivatives = None
+        if with_derivative:
+            raw_der = (
+                m[..., 1] + 2.0 * m[..., 2] * t_col + 3.0 * m[..., 3] * t2_col
+            ) / spacing[..., None]
+            derivatives = do("where", mask_col, raw_der, 0.0)
+        return interval, values, derivatives
+
     k = interval + 3
 
     def knot(offset: int) -> Any:

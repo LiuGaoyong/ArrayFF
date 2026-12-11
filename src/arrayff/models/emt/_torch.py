@@ -38,7 +38,7 @@ class EMTTorch(EMT, TorchPotential):
         parameters: Mapping[Any, Any] | None = None,
         asap_cutoff: bool = False,
         max_neighbors: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
         layout: str | None = None,
         dtype: torch.dtype = torch.float64,

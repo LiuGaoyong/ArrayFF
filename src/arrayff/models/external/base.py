@@ -25,11 +25,12 @@ class ExternalPotential(PotentialBase):
     """Base class for potentials backed by an external library or model."""
 
     name: str = "external"
+    _auto_jit = False
 
     def __init__(
         self,
         *,
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
         method: str = "auto",
@@ -56,7 +57,7 @@ class ExternalASEPotential(ExternalPotential):
         self,
         calculator: Any,
         *,
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
     ) -> None:

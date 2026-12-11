@@ -216,6 +216,7 @@ class PQEq(Potential[dict[str, Any]]):
         produces_charges=True,
         batched=False,
     )
+    _auto_jit = False
 
     def __init__(
         self,
@@ -234,10 +235,10 @@ class PQEq(Potential[dict[str, Any]]):
         ewald_accuracy: float = 1e-8,
         ewald_cutoff: float = 8.0,
         site_skin: float = 0.5,
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
     ) -> None:
         if solver_method not in ("dense", "cg"):

@@ -67,6 +67,18 @@ class CoulombSolver(abc.ABC):
         """Reciprocal/self/background contribution to ``J`` (or ``None``)."""
         return None
 
+    def lattice_matrix_and_structure(
+        self, system: System, nbrs: Any
+    ) -> tuple[Any | None, Any]:
+        """Return ``(lattice_matrix, structure)`` for reuse in derivatives."""
+        return self.lattice_matrix(system, nbrs), None
+
+    def lattice_operator(
+        self, system: System, nbrs: Any
+    ) -> tuple[Any, Any, Any] | None:
+        """Matrix-free ``(matvec, diag, structure)`` of the lattice sum."""
+        return None
+
     def lattice_derivatives(
         self,
         q: Any,
@@ -75,8 +87,10 @@ class CoulombSolver(abc.ABC):
         *,
         want_forces: bool,
         want_stress: bool,
+        structure: Any = None,
     ) -> tuple[Any, Any]:
         """``(forces, virial)`` of the lattice terms at fixed charges."""
+        del structure
         return None, None
 
     def real_space(
@@ -93,13 +107,43 @@ class CoulombSolver(abc.ABC):
         self, view: PairView, phi: Any, system: System, nbrs: Any
     ) -> Any:
         """Dense ``J`` from the real-space pair terms ``phi``."""
+        matrix, _ = self.assemble_with_structure(view, phi, system, nbrs)
+        return matrix
+
+    def assemble_with_structure(
+        self, view: PairView, phi: Any, system: System, nbrs: Any
+    ) -> tuple[Any, Any]:
+        """Dense ``J`` plus cached lattice structure for derivatives."""
         n = system.n_atoms
         flat = view.centre * n + view.neighbour
         matrix = do("reshape", segment_sum(phi, flat, n * n), (n, n))
-        lattice = self.lattice_matrix(system, nbrs)
+        lattice, structure = self.lattice_matrix_and_structure(system, nbrs)
         if lattice is not None:
             matrix = matrix + lattice
-        return matrix
+        return matrix, structure
+
+    def operator(
+        self, view: PairView, phi: Any, system: System, nbrs: Any
+    ) -> tuple[Any, Any, Any]:
+        """Matrix-free ``(matvec, diag, structure)`` for ``J v``."""
+        n = system.n_atoms
+        same = view.centre == view.neighbour
+        diag = segment_sum(do("where", same, phi, 0.0), view.centre, n)
+        lattice = self.lattice_operator(system, nbrs)
+        if lattice is None:
+
+            def matvec(v: Any) -> Any:
+                return view.to_atoms(phi * view.gather_j(v))
+
+            return matvec, diag, None
+
+        lat_mv, lat_diag, structure = lattice
+        diag = diag + lat_diag
+
+        def matvec(v: Any) -> Any:
+            return view.to_atoms(phi * view.gather_j(v)) + lat_mv(v)
+
+        return matvec, diag, structure
 
     def matrix(
         self, system: System, nbrs: Any, kernel: Any, params: Any

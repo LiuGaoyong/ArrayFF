@@ -552,13 +552,13 @@ def test_local_cluster_paths_match_full_delta():
     # Large enough that the cluster stays below ``max_fraction``.
     atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((8, 8, 8))
     atoms.rattle(0.05, seed=3)
-    cases = [EMT(), EAM(eam)]
+    cases = [EMT(backend="numpy"), EAM(eam, backend="numpy")]
     library = resolve_potential("library.meam", "meam").as_posix()
     if Path(library).exists():
         from arrayff.models.meam import MEAM
 
         meam = resolve_potential("Cu.meam", "meam").as_posix()
-        cases.append(MEAM(library, meam, ("Cu",)))
+        cases.append(MEAM(library, meam, ("Cu",), backend="numpy"))
     for potential in cases:
         used = []
         cluster = LocalEnergy._cluster_energies

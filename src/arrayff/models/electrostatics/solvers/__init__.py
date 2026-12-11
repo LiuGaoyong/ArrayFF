@@ -13,13 +13,23 @@ from arrayff.models.electrostatics.solvers.ewald import (
     ewald_setup,
     reciprocal_indices,
 )
+from arrayff.models.electrostatics.solvers.pme import (
+    PMELattice,
+    PMESetup,
+    PMESolver,
+    pme_setup,
+)
 
 __all__ = [
     "CoulombSolver",
     "DirectSolver",
     "EwaldSetup",
     "EwaldSolver",
+    "PMELattice",
+    "PMESetup",
+    "PMESolver",
     "ReciprocalLattice",
     "ewald_setup",
+    "pme_setup",
     "reciprocal_indices",
 ]

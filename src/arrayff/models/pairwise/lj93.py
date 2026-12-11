@@ -39,13 +39,13 @@ class LennardJones93(PairwisePotential):
         shift: bool = False,
         smooth: bool = False,
         layout: str = "edges",
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
     ) -> None:
         super().__init__(

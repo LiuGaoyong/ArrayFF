@@ -290,7 +290,12 @@ def design_matrix(
 ) -> DesignMatrix:
     """Feature blocks of ``structures`` for the knots of ``model``."""
     if model.backend != "numpy":
-        raise ValueError("design_matrix needs a numpy backed model")
+        model = type(model)(
+            model.parameters,
+            backend="numpy",
+            builder=model.builder,
+            skin=model.skin,
+        )
     columns = _Columns(model, fit_onebody)
     energies, force_blocks, stress_blocks = [], [], []
     for atoms in structures:

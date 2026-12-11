@@ -94,6 +94,9 @@ class QEqTorch(_ChargeTorch, QEq):
         ewald_cutoff: float = 10.0,
         shielded_cutoff: float = 20.0,
         charge_response: str = "frozen",
+        solver_method: str = "dense",
+        skin: float = 0.0,
+        builder: str = "auto",
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -109,6 +112,9 @@ class QEqTorch(_ChargeTorch, QEq):
             ewald_cutoff=ewald_cutoff,
             shielded_cutoff=shielded_cutoff,
             charge_response=charge_response,
+            solver_method=solver_method,
+            skin=skin,
+            builder=builder,
             backend="torch",
             dtype=dtype,
         )
@@ -136,6 +142,9 @@ class EEMTorch(_ChargeTorch, EEM):
         shielded_cutoff: float = 20.0,
         charge_response: str = "frozen",
         ke: float | None = None,
+        solver_method: str = "dense",
+        skin: float = 0.0,
+        builder: str = "auto",
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -153,6 +162,9 @@ class EEMTorch(_ChargeTorch, EEM):
             shielded_cutoff=shielded_cutoff,
             charge_response=charge_response,
             ke=ke,
+            solver_method=solver_method,
+            skin=skin,
+            builder=builder,
             backend="torch",
             dtype=dtype,
         )

@@ -50,13 +50,13 @@ class LennardJones(PairwisePotential):
         shift: bool | None = None,
         smooth: bool = False,
         layout: str = "edges",
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
     ) -> None:
         self.kim = sigma is None and epsilon is None

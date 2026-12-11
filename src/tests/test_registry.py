@@ -57,11 +57,15 @@ def test_composite_spec_matches_manual_sum():
 
 
 def test_shared_options_follow_signatures():
-    built = build_potential("lj+qeq", lj=LJ, qeq=QEQ, skin=0.3)
+    built = build_potential(
+        "lj+qeq", lj=LJ, qeq=QEQ, skin=0.3, max_neighbors=32
+    )
     lj, qeq = built.components
     assert lj.skin == 0.3
-    # QEq's constructor has no ``skin``: the shared option is not routed.
-    assert qeq.skin == 0.0
+    assert qeq.skin == 0.3
+    assert lj.max_neighbors == 32
+    # QEq's constructor has no ``max_neighbors``: the option is not routed.
+    assert qeq.max_neighbors is None
 
 
 def test_flat_options_are_ambiguous_for_composites():

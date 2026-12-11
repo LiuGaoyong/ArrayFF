@@ -325,12 +325,12 @@ class ReaxFF(Potential[dict[str, Any]]):
         thb_cut: float = 0.001,
         thb_cutsq: float = 0.00001,
         nonb_cut: float | None = None,
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
         charge_response: str = "frozen",
         element_map: Mapping[int | str, int | str] | None = None,
@@ -385,6 +385,8 @@ class ReaxFF(Potential[dict[str, Any]]):
             kernel=ReaxFFShieldedKernel(1.0, cutoff=self.swb, inner=self.swa),
             solver="direct",
             ke=_QEQ_KE,
+            backend=self.backend,
+            jit=False,
         )
         self._tables: dict[tuple[int, ...], Any] = {}
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}

@@ -52,7 +52,7 @@ def test_autodiff_only_model_names_the_extra(monkeypatch):
         name = "toy"
 
         def __init__(self) -> None:
-            super().__init__(cutoff=2.0)
+            super().__init__(cutoff=2.0, backend="numpy")
 
         def element_parameters(self, elements):
             return {}

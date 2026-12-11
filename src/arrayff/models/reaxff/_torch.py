@@ -161,7 +161,7 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         charge_response: str = "frozen",
         bond_cut: float = 5.0,
         hbond_cut: float = 7.5,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
         element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,

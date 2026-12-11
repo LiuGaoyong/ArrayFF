@@ -94,7 +94,7 @@ class NeighborListABC(ABC):
         cutoff: float,
         *,
         backend: str | Literal["numpy", "jax", "torch"] = "numpy",
-        builder: NeighborListBackendType = "scipy",
+        builder: NeighborListBackendType = "auto",
         device: Any = None,
     ) -> Self:
         pass
@@ -153,7 +153,7 @@ class NeighborEdgeList(NeighborListABC):
         cutoff: float,
         *,
         backend: str | Literal["numpy", "jax", "torch"] = "numpy",
-        builder: NeighborListBackendType = "scipy",
+        builder: NeighborListBackendType = "auto",
         device: Any = None,
     ) -> Self:
         """Build a flat neighbour edge list for ``atoms``.
@@ -327,7 +327,7 @@ class NeighborPaddedTable(NeighborListABC):
         cutoff: float,
         *,
         backend: str | Literal["numpy", "jax", "torch"] = "numpy",
-        builder: NeighborListBackendType = "scipy",
+        builder: NeighborListBackendType = "auto",
         max_neighbors: int | None = None,
         device: Any = None,
     ) -> Self:

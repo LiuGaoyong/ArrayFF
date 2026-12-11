@@ -52,14 +52,25 @@ class EwaldSetup:
 
 
 def reciprocal_indices(cell: np.ndarray, kcut: float) -> np.ndarray:
-    """Integer ``m`` with ``0 < |2 pi m @ inv(cell).T| <= kcut``."""
+    """Half-space integer ``m`` with ``0 < |2 pi m @ inv(cell).T| <= kcut``.
+
+    Only one vector from each ``(m, -m)`` inversion pair is kept (the
+    lexicographically positive half-space); the reciprocal weight is doubled
+    in :meth:`EwaldSolver._reciprocal` accordingly.
+    """
     cell = np.asarray(cell, dtype=float)
     extent = np.ceil(kcut * np.linalg.norm(cell, axis=1) / (2.0 * pi))
     axes = [np.arange(-int(n), int(n) + 1) for n in extent]
     grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+    half = (
+        (grid[:, 0] > 0)
+        | ((grid[:, 0] == 0) & (grid[:, 1] > 0))
+        | ((grid[:, 0] == 0) & (grid[:, 1] == 0) & (grid[:, 2] > 0))
+    )
+    grid = grid[half]
     k = 2.0 * pi * grid @ np.linalg.inv(cell).T
     norm = np.linalg.norm(k, axis=1)
-    return grid[(norm > 0.0) & (norm <= kcut)]
+    return grid[norm <= kcut]
 
 
 def ewald_setup(
@@ -148,11 +159,11 @@ class EwaldSolver(CoulombSolver):
     def _reciprocal(
         cell: Any, kvectors: Any, alpha: float
     ) -> tuple[Any, Any, Any]:
-        """Return ``k (K, 3)``, ``|k|^2`` and the Ewald weight ``A(k)``."""
+        """Return ``k (K, 3)``, ``|k|^2`` and half-space weight ``2 A(k)``."""
         reciprocal = 2.0 * pi * do("transpose", do("linalg.inv", cell))
         k = do("matmul", kvectors, reciprocal)
         k2 = do("sum", k * k, axis=-1)
-        weight = 4.0 * pi * do("exp", -k2 / (4.0 * alpha * alpha)) / k2
+        weight = 8.0 * pi * do("exp", -k2 / (4.0 * alpha * alpha)) / k2
         return k, k2, weight
 
     def _structure(self, system: System, nbrs: Any):
@@ -165,8 +176,10 @@ class EwaldSolver(CoulombSolver):
         volume = do("abs", do("linalg.det", cell))
         return alpha, k, k2, weight, do("cos", phase), do("sin", phase), volume
 
-    def lattice_matrix(self, system: System, nbrs: Any) -> Any:
-        alpha, _, _, weight, cos, sin, volume = self._structure(system, nbrs)
+    def _lattice_from_structure(
+        self, structure: Any, system: System
+    ) -> Any:
+        alpha, _, _, weight, cos, sin, volume = structure
         reciprocal = do("matmul", cos * weight, do("transpose", cos)) + do(
             "matmul", sin * weight, do("transpose", sin)
         )
@@ -179,6 +192,39 @@ class EwaldSolver(CoulombSolver):
         )
         return matrix - do("diag", self_term)
 
+    def lattice_matrix(self, system: System, nbrs: Any) -> Any:
+        return self._lattice_from_structure(
+            self._structure(system, nbrs), system
+        )
+
+    def lattice_matrix_and_structure(
+        self, system: System, nbrs: Any
+    ) -> tuple[Any, Any]:
+        structure = self._structure(system, nbrs)
+        return self._lattice_from_structure(structure, system), structure
+
+    def lattice_operator(
+        self, system: System, nbrs: Any
+    ) -> tuple[Any, Any, Any]:
+        """Matrix-free ``(matvec, diag_scalar, structure)`` lattice sum."""
+        structure = self._structure(system, nbrs)
+        alpha, _, _, weight, cos, sin, volume = structure
+        inv_vol = 1.0 / volume
+        w_vol = weight * inv_vol
+        bg_coeff = pi / (volume * alpha * alpha)
+        self_coeff = 2.0 * alpha / _SQRT_PI
+        diag_scalar = do("sum", w_vol) - bg_coeff - self_coeff
+
+        def matvec(v: Any) -> Any:
+            cos_v = do("matmul", v, cos)
+            sin_v = do("matmul", v, sin)
+            recip = do("matmul", cos, cos_v * w_vol) + do(
+                "matmul", sin, sin_v * w_vol
+            )
+            return recip - bg_coeff * do("sum", v) - self_coeff * v
+
+        return matvec, diag_scalar, structure
+
     def lattice_derivatives(
         self,
         q: Any,
@@ -187,14 +233,20 @@ class EwaldSolver(CoulombSolver):
         *,
         want_forces: bool,
         want_stress: bool,
+        structure: Any = None,
     ) -> tuple[Any, Any]:
-        alpha, k, k2, weight, cos, sin, volume = self._structure(system, nbrs)
+        if structure is None:
+            structure = self._structure(system, nbrs)
+        alpha, k, k2, weight, cos, sin, volume = structure
         cos_q = do("matmul", q, cos)
         sin_q = do("matmul", q, sin)
         forces = None
         if want_forces:
-            term = q[:, None] * (sin * cos_q[None, :] - cos * sin_q[None, :])
-            forces = do("matmul", term * weight[None, :], k) / volume
+            wk_cos = (weight * cos_q)[:, None] * k
+            wk_sin = (weight * sin_q)[:, None] * k
+            forces = (q[:, None] / volume) * (
+                do("matmul", sin, wk_cos) - do("matmul", cos, wk_sin)
+            )
         virial = None
         if want_stress:
             e_k = 0.5 * weight * (cos_q**2 + sin_q**2) / volume

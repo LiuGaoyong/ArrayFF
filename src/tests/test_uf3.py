@@ -296,3 +296,24 @@ def test_uf3_torch_matches_and_trains():
     assert exported.energy(atoms) == pytest.approx(
         float(model(atoms, forces=False)["energy"].detach()), rel=1e-12
     )
+
+
+def test_analytic_uniform_bspline_matches_deboor():
+    import dataclasses as dc
+
+    from arrayff.core.bspline import bspline_basis, clamped_knots, spline_table
+
+    for n_intervals in (4, 5, 10, 16):
+        fast_tbl = spline_table([clamped_knots(1.0, 5.5, n_intervals)])
+        ref_tbl = dc.replace(fast_tbl, poly=np.empty((0, 4, 4), dtype=float))
+        x = np.linspace(0.8, 5.7, 300)
+        rows = np.zeros(len(x), dtype=np.int64)
+        f_fast, b_fast, s_fast = bspline_basis(
+            x, fast_tbl, rows, with_derivative=True
+        )
+        f_ref, b_ref, s_ref = bspline_basis(
+            x, ref_tbl, rows, with_derivative=True
+        )
+        np.testing.assert_array_equal(f_fast, f_ref)
+        np.testing.assert_allclose(b_fast, b_ref, atol=1e-13)
+        np.testing.assert_allclose(s_fast, s_ref, atol=1e-12)

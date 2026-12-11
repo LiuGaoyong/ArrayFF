@@ -26,6 +26,7 @@ import numpy as np
 from ase import Atoms
 from ase.data import atomic_numbers, chemical_symbols
 
+from arrayff.core.backend import resolve_backend
 from arrayff.core.dispatch import to_backend, to_numpy
 from arrayff.core.exceptions import ScopeError
 from arrayff.core.stress import stress_finite_difference
@@ -99,24 +100,31 @@ class PotentialBase(abc.ABC):
     dtype: Any
     supports_charges: bool = False
     capabilities: Capabilities = Capabilities()
+    _auto_jit: ClassVar[bool] = True
 
     def __init__(
         self,
         *,
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
     ) -> None:
-        if backend == "numpy" and device not in (None, "cpu"):
+        resolved_backend, resolved_jit = resolve_backend(
+            backend,
+            device=device,
+            jit=jit,
+            auto_jit=self._auto_jit,
+        )
+        if resolved_backend == "numpy" and device not in (None, "cpu"):
             raise ValueError(
                 f"the numpy backend runs on the CPU only, got device={device!r}"
             )
-        self.backend = backend
+        self.backend = resolved_backend
         self.dtype = dtype
         self.device = device
-        self.jit = bool(jit)
+        self.jit = resolved_jit
         if method not in _METHODS:
             raise ValueError(
                 f"method must be one of {_METHODS}, got {method!r}"
@@ -269,13 +277,13 @@ class Potential[ParamsT](PotentialBase):
         self,
         cutoff: float,
         *,
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
         layout: str | None = None,
         element_map: Mapping[int | str, int | str] | None = None,
@@ -298,7 +306,10 @@ class Potential[ParamsT](PotentialBase):
         self._z_lookup, self._symbol_lookup = _parse_element_map(element_map)
         self._neighbors = NeighborCache(self.skin)
         self._evaluator = Evaluator(
-            self, backend=backend, jit=jit, to_backend=self._to_backend
+            self,
+            backend=self.backend,
+            jit=self.jit,
+            to_backend=self._to_backend,
         )
 
     def _map_elements(self, elements: np.ndarray) -> np.ndarray:
@@ -542,6 +553,8 @@ def _to_numpy_result(result: dict[str, Any], *, single: bool) -> dict[str, Any]:
     converted: dict[str, Any] = {}
     for name, value in result.items():
         array = np.asarray(to_numpy(value))
+        if not array.flags.writeable:
+            array = array.copy()
         if single and name == "energy":
             converted[name] = float(array.reshape(-1)[0])
         elif single and name == "stress":

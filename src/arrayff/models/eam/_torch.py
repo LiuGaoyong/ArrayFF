@@ -152,7 +152,7 @@ class EAMTorch(EAM, TorchPotential):
         drho: float = 0.05,
         nr: int = 100,
         max_neighbors: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
         layout: str | None = None,
         element_map: Mapping[int | str, int | str] | None = None,

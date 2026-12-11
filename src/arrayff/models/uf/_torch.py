@@ -39,7 +39,7 @@ class UF3Torch(UF3, TorchPotential):
         n_intervals_3b: int | None = None,
         max_neighbors: int | None = None,
         max_triplets: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
         layout: str | None = None,
         element_map: Mapping[int | str, int | str] | None = None,
