@@ -18,10 +18,11 @@ from arrayff.models._torch import TorchPotential
 from arrayff.models.base import Capabilities
 from arrayff.models.electrostatics.charges.base import per_element
 from arrayff.models.electrostatics.eem import EEM
+from arrayff.models.electrostatics.fixed import Coulomb
 from arrayff.models.electrostatics.pqeq import PQEq
 from arrayff.models.electrostatics.qeq import QEq
 
-__all__ = ["EEMTorch", "PQEqTorch", "QEqTorch"]
+__all__ = ["CoulombTorch", "EEMTorch", "PQEqTorch", "QEqTorch"]
 
 
 class _ChargeTorch(TorchPotential):
@@ -613,3 +614,78 @@ def _projected_minres(
         sn = keep(active, sn_new, sn)
         phibar = keep(active, sn_new * phibar, phibar)
     return solution.detach()
+
+
+class CoulombTorch(Coulomb, TorchPotential):
+    """Fixed-charge Coulomb potential with trainable per-element charges."""
+
+    def __init__(
+        self,
+        species: list[int] | tuple[int, ...],
+        charges: dict[int, float] | float = 0.0,
+        *,
+        solver: Any = "auto",
+        cutoff: float = 10.0,
+        alpha: float = 0.2,
+        ewald_accuracy: float = 1e-6,
+        pme_threshold: int = 512,
+        pme_grid_spacing: float | None = None,
+        skin: float = 0.0,
+        builder: str = "auto",
+        dtype: torch.dtype = torch.float64,
+        device: Any = None,
+    ) -> None:
+        self.elements = sorted(int(z) for z in species)
+        if isinstance(charges, dict):
+            init_map = {z: float(charges[z]) for z in self.elements}
+        else:
+            init_map = {z: float(charges) for z in self.elements}
+        nn.Module.__init__(self)
+        Coulomb.__init__(
+            self,
+            charges=init_map,
+            solver=solver,
+            cutoff=cutoff,
+            alpha=alpha,
+            ewald_accuracy=ewald_accuracy,
+            pme_threshold=pme_threshold,
+            pme_grid_spacing=pme_grid_spacing,
+            skin=skin,
+            builder=builder,
+            backend="torch",
+            dtype=dtype,
+        )
+        init_arr = np.array([init_map[z] for z in self.elements], dtype=float)
+        self.charges_param = nn.Parameter(
+            torch.as_tensor(init_arr, dtype=dtype)
+        )
+        self._init_placement(dtype, device)
+
+    def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
+        found = [int(z) for z in elements]
+        if not set(found) <= set(self.elements):
+            raise ValueError(
+                f"CoulombTorch was built for elements {self.elements}, "
+                f"got {found}"
+            )
+        index = [self.elements.index(z) for z in found]
+        return {"species_charges": self.charges_param[index]}
+
+    def as_potential(self, **kwargs: Any) -> Coulomb:
+        q_map = {
+            z: float(v)
+            for z, v in zip(
+                self.elements, self.charges_param.detach().cpu().tolist()
+            )
+        }
+        return Coulomb(
+            charges=q_map,
+            solver=self.solver,
+            cutoff=self.cutoff,
+            alpha=self.alpha,
+            ke=self.ke,
+            **kwargs,
+        )
+
+    def forward(self, atoms: Any) -> torch.Tensor:
+        return self.energy_tensor(atoms)

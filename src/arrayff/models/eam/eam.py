@@ -28,7 +28,7 @@ from arrayff.core.interp import (
 )
 from arrayff.core.system import System, graph_sum, graph_volume
 from arrayff.data import resolve_potential
-from arrayff.io.eam_setfl import EAMTable, read_setfl
+from arrayff.io.eam_setfl import EAMTable, read_eam
 from arrayff.models.base import Potential
 from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import pair_view
@@ -62,7 +62,7 @@ class EAM(Potential[dict[str, Any]]):
         if isinstance(potential, EAMTable):
             self.table = potential
         else:
-            self.table = read_setfl(
+            self.table = read_eam(
                 resolve_potential(potential, self.data_subdir)
             )
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
@@ -89,15 +89,21 @@ class EAM(Potential[dict[str, Any]]):
         index = np.array([self.table.index_of(int(z)) for z in mapped])
         size = len(elements)
         rphi = self.table.rphi[np.ix_(index, index)].reshape(size * size, -1)
+        is_fs = self.table.is_fs
+        if is_fs:
+            density = self.table.density[np.ix_(index, index)].reshape(
+                size * size, -1
+            )
+        else:
+            density = self.table.density[index]
         dr, drho = self.table.dr, self.table.drho
         result = {
             "size": size,
+            "is_fs": is_fs,
             "embedded": self._to_backend(
                 spline_coefficients(self.table.embedded[index], drho)
             ),
-            "density": self._to_backend(
-                spline_coefficients(self.table.density[index], dr)
-            ),
+            "density": self._to_backend(spline_coefficients(density, dr)),
             "rphi": self._to_backend(spline_coefficients(rphi, dr)),
             "nr": self.table.nr,
             "dr": dr,
@@ -130,19 +136,23 @@ class EAM(Potential[dict[str, Any]]):
         dr = params["dr"]
         k_r, s_r = spline_segment(params["rphi"].shape[1], r_safe, 0.0, dr)
 
+        is_fs = bool(params.get("is_fs", False))
+        den_rows_j = (
+            species_j * params["size"] + species_i if is_fs else species_j
+        )
         # phi_ab(r) = (r * phi)(r) / r
         rphi = spline_rows_at(
             params["rphi"], pair_rows, k_r, s_r, with_slope=with_derivatives
         )
         density_j = spline_rows_at(
-            params["density"], species_j, k_r, s_r, with_slope=with_derivatives
+            params["density"], den_rows_j, k_r, s_r, with_slope=with_derivatives
         )
         if with_derivatives:
             rphi, drphi = rphi
             density_j, density_slope_j = density_j
         pair = do("where", inside, rphi * inv_r, 0.0)
 
-        # rho_i = sum_j rho_{a_j}(r_ij)
+        # rho_i = sum_j rho_{a_j -> a_i}(r_ij)
         density = view.to_atoms(do("where", inside, density_j, 0.0))
         embedding = spline_rows(
             params["embedded"],
@@ -158,12 +168,14 @@ class EAM(Potential[dict[str, Any]]):
         if not with_derivatives:
             return energies, view, None
 
-        # rho_{a_i}(r_ij) enters rho_j: F'_j pairs with the centre's density.
+        # rho_{a_i -> a_j}(r_ij) enters rho_j: F'_j pairs with the centre's
+        # density contribution.
         if params["size"] == 1:
             density_slope_i = density_slope_j  # type: ignore
         else:
+            den_rows_i = pair_rows if is_fs else species_i
             density_slope_i = spline_rows_at(
-                params["density"], species_i, k_r, s_r, slope_only=True
+                params["density"], den_rows_i, k_r, s_r, slope_only=True
             )
         dphi = (drphi - rphi * inv_r) * inv_r  # type: ignore
         dE_dr = (

@@ -13,11 +13,14 @@ from typing import Any
 from arrayff.models.base import Potential, PotentialBase
 from arrayff.models.composite import CompositePotential
 from arrayff.models.eam.eam import EAM
+from arrayff.models.electrostatics.fixed import Coulomb
 from arrayff.models.emt.emt import EMT
+from arrayff.models.meam import MEAM
+from arrayff.models.pairwise.buck import Buckingham
 from arrayff.models.pairwise.lj import LennardJones
 from arrayff.models.pairwise.lj93 import LennardJones93 as LJ93
 from arrayff.models.pairwise.morse import Morse
-from arrayff.models.meam import MEAM
+from arrayff.models.pairwise.zbl import ZBL
 from arrayff.models.reaxff import ReaxFF
 from arrayff.models.uf import UF2, UF3
 from arrayff.models.registry import (
@@ -40,7 +43,11 @@ __all__ = [
     "UF3",
     "UF3Torch",  # type: ignore
     "ArrayFFCalculator",  # type: ignore
+    "Buckingham",
+    "BuckinghamTorch",  # type: ignore
     "CompositePotential",
+    "Coulomb",
+    "CoulombTorch",  # type: ignore
     "EAMTorch",  # type: ignore
     "EMTTorch",  # type: ignore
     "LJ93Torch",  # type: ignore
@@ -51,6 +58,8 @@ __all__ = [
     "PairwiseTorch",  # type: ignore
     "Potential",
     "PotentialBase",
+    "ZBL",
+    "ZBLTorch",  # type: ignore
     "available_potentials",
     "build_potential",
     "get_potential",
@@ -60,10 +69,13 @@ __all__ = [
 
 _LAZY: dict[str, str] = {
     "ArrayFFCalculator": "arrayff.interfaces.ase",
+    "BuckinghamTorch": "arrayff.models.pairwise._torch",
+    "CoulombTorch": "arrayff.models.electrostatics._torch",
     "LJTorch": "arrayff.models.pairwise._torch",
     "MorseTorch": "arrayff.models.pairwise._torch",
     "LJ93Torch": "arrayff.models.pairwise._torch",
     "PairwiseTorch": "arrayff.models.pairwise._torch",
+    "ZBLTorch": "arrayff.models.pairwise._torch",
     "EMTTorch": "arrayff.models.emt._torch",
     "UF3Torch": "arrayff.models.uf._torch",
     "ReaxFFTorch": "arrayff.models.reaxff._torch",

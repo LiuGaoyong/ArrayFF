@@ -83,11 +83,24 @@ class PairwisePotential(Potential[PairParameters]):
     ) -> tuple[dict[str, Any], Any, Any]:
         """Mix parameters and optional shift energy on the ``(S, S)`` grid."""
         form = self.form
-        mixed_grid = form.mix(
-            {name: params.values[name][:, None] for name in form.param_names},
-            {name: params.values[name][None, :] for name in form.param_names},
-            params.mixing,
-        )
+        per_elem = [
+            name
+            for name in form.param_names
+            if len(params.values[name].shape) == 1
+        ]
+        mixed_grid: dict[str, Any] = {
+            name: params.values[name]
+            for name in form.param_names
+            if len(params.values[name].shape) == 2
+        }
+        if per_elem:
+            mixed_grid.update(
+                form.mix(
+                    {name: params.values[name][:, None] for name in per_elem},
+                    {name: params.values[name][None, :] for name in per_elem},
+                    params.mixing,
+                )
+            )
         if params.cutoff is None:
             cutoff_grid: Any = self.cutoff
         else:

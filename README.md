@@ -8,6 +8,12 @@
 The Force Field Library Based on Multiple Array Backends like NumPy, PyTorch
 and JAX.
 
+ArrayFF is designed as a pure-Python drop-in alternative to the LAMMPS
+potential engine—reading standard LAMMPS potential files directly—while
+providing end-to-end differentiable **potential training** (`TorchModel` and
+`arrayff train`) and **additive potential composition** (`CompositePotential`,
+e.g. `"lj+qeq"`, `"eam+qeq"`, `"uf3+qeq+lj"`).
+
 Kernels are written once against a small dispatch layer, so the backend is
 chosen by the arrays you pass in: NumPy (and autograd) run on a built-in
 dispatcher, PyTorch and JAX go through
@@ -58,8 +64,9 @@ per_atom = atoms.calc.get_property("energies", atoms)
 ```
 
 `build_potential` and `ArrayFFCalculator` take a name or a sum of names
-(`lj`, `lj93`, `morse`, `emt`, `eam`, `meam`, `uf2`, `uf3`, `reaxff`, `qeq`,
-`eem`, `pqeq`, `nequip`). Options shared by every component (`backend`,
+(`lj`, `lj93`, `morse`, `buck`, `zbl`, `emt`, `eam` / `eam_fs`, `meam`,
+`uf2`, `uf3`, `reaxff`, `coul`, `qeq`, `eem`, `pqeq`, `nequip`). Options
+shared by every component (`backend`,
 `dtype`, `device`, `jit`, `method`, `builder`, `skin`, `max_neighbors`) are
 passed directly; options of one component go in a dict named after it:
 
@@ -134,11 +141,13 @@ Charge models and ReaxFF keep their own tables.
 
 ### Short-ranged potentials
 
-- **Lennard-Jones, LJ 9-3, Morse**: generic pairwise layer, optional energy
-shift and smooth switch.
+- **Lennard-Jones, LJ 9-3, Morse, Buckingham, ZBL**: generic pairwise layer,
+  optional energy shift and smooth switch (`Buckingham` supports per-element
+  mixing or explicit per-pair `(A, rho, C)` tables; `ZBL` matches LAMMPS
+  `pair_style zbl inner outer` with additive polynomial switching).
 - **EMT**: matches `ase.calculators.emt` (including `asap_cutoff`).
-- **EAM**: setfl tables with the not-a-knot cubic spline of
-`ase.calculators.eam` (continuous forces).
+- **EAM / EAM-FS**: `setfl` (`eam/alloy`) and Finnis-Sinclair (`eam/fs`) tables
+  with the not-a-knot cubic spline of `ase.calculators.eam` (continuous forces).
 - **MEAM**: LAMMPS `library.meam` plus an optional `.meam` parameter file.
 Partial densities `rho^(0..3)`, `G(Gamma)` (`ibar` 0/1/3/4/-5), `augt1`,
 the pair potential of the fcc/bcc reference crystal and elliptical
@@ -196,6 +205,10 @@ energy, forces = composite.energy_and_forces(atoms)
 A charge model is assembled from a charge model (`QEqCharges`,
 `EEMCharges`), a Coulomb kernel and a solver:
 
+- **Coulomb (`coul`)**: fixed-charge electrostatics (per-element charge mapping
+  or `atoms.get_initial_charges()`), supporting `direct`, `ewald`, `pme`,
+  `wolf` and `dsf` (`coul/dsf`), composable with short-range potentials such as
+  `"buck+coul"`.
 - **QEq** (Rappe-Goddard, `chi q + 1/2 J q^2`) and **EEM** (Mortier,
 `chi q + eta q^2`).
 - Kernels: `"shielded"` (default, `1/sqrt(r^2 + lambda^2)`), `"gaussian"`
@@ -398,7 +411,7 @@ follows the suffix:
 
 | Suffix | Content |
 | --- | --- |
-| `.eam.alloy` / `.setfl` | EAM alloy setfl table |
+| `.eam.alloy` / `.setfl` / `.eam.fs` | EAM alloy setfl or Finnis-Sinclair (`eam/fs`) table |
 | `.ffield` / `.reax` | ReaxFF force field |
 | `.meam` / `.library` | MEAM library, plus `<stem>.params.meam` |
 | `.uf3` | UF2/UF3 LAMMPS table |
@@ -546,12 +559,13 @@ For the full 64–1000 atom CPU inference speed comparison across all models
 
 | Model | Validated against | Notes |
 |---|---|---|
-| Lennard-Jones (OpenKIM universal shifted or explicit), LJ 9-3, Morse | closed form, autodiff | per-atom energies |
+| Lennard-Jones (OpenKIM universal shifted or explicit), LJ 9-3, Morse, Buckingham, ZBL | closed form, autodiff, LAMMPS `pair_style buck` / `zbl` | per-atom energies |
 | EMT | `ase.calculators.emt` | per-atom energies |
-| EAM | `ase.calculators.eam` | per-atom energies |
+| EAM / EAM-FS | `ase.calculators.eam`, LAMMPS `pair_style eam/fs` (`AlFe_mm.eam.fs`) | per-atom energies |
 | MEAM | LAMMPS `pair_style meam` (Cu, Ni; ideal, displaced and rattled cells up to 256 atoms: energy, forces, per-atom energies) | fcc/bcc reference structures only; the second-nearest-neighbour (`nn2`) formulation and other reference lattices are not implemented |
 | UF2 / UF3 | LAMMPS `pair_style uf3` (Nb, NbMo; orthorhombic and triclinic cells: energy, forces, stress) | ridge fitting, analytic clamped cubic B-splines |
 | ReaxFF | LAMMPS `pair_style reaxff` + `fix qeq/reaxff`, term by term (C/H/O) | no per-atom energies |
+| `Coulomb` (`coul`, fixed charges) | LAMMPS `coul/dsf` and `coul/long` (Ewald), finite differences | `direct`, `ewald`, `pme`, `wolf`, `dsf` |
 | QEq / EEM | closed-form solve, finite differences, Madelung energy | dense (Cholesky/LU), matrix-free CG or MINRES; Ewald or Smooth PME (FFT) |
 | PQEq | finite differences; Gaussian-QEq limit for `K_s -> inf`; induced dipole `alpha E` | built-in parameter table not checked against the papers |
 | NequIP / External ASE (`NequIP`, `ExternalASEPotential`) | `nequip.integrations.ase.NequIPCalculator`, ASE calculators | optional `nequip` extra; trainable via `NequIPTorch` |
@@ -573,9 +587,12 @@ the NumPy result.
 | `LennardJones` (KIM or explicit sigma/epsilon) | yes | yes | yes | yes | yes | `LJTorch` |
 | `LJ93` | yes | yes | yes | yes | yes | `LJ93Torch` |
 | `Morse` | yes | yes | yes | yes | yes | `MorseTorch` |
+| `Buckingham` | yes | yes | yes | yes | yes | `BuckinghamTorch` |
+| `ZBL` | yes | yes | yes | yes | yes | `ZBLTorch` |
 | `EMT` | yes | yes | yes | yes | yes | `EMTTorch` |
-| `EAM` | yes | yes | yes | yes | yes | `EAMTorch` |
+| `EAM` / `EAM-FS` | yes | yes | yes | yes | yes | `EAMTorch` |
 | `MEAM` | yes | yes | yes | yes | yes | `MEAMTorch` |
+| `Coulomb` (fixed charges) | yes | yes | yes | yes | yes | `CoulombTorch` |
 | `QEq` / `EEM` (cluster / periodic) | yes | yes | yes | yes, envelope theorem | yes, frozen or relaxed charges | `QEqTorch` / `EEMTorch` |
 | `PQEq` | yes | yes | yes | yes, envelope theorem | yes, fixed relaxed charges and shells | `PQEqTorch` |
 | `UF2` / `UF3` | yes | yes | yes | yes | yes | `UF2Torch` / `UF3Torch` |

@@ -75,6 +75,7 @@ KERNEL_FUNCTIONS = {
     "_screening_terms",
     "_screening_gradient",
     "_meam_terms",
+    "_short_range_terms",
 }
 #: Kernels must exist in each of these modules (guards against renames).
 EXPECTED = {
@@ -83,6 +84,12 @@ EXPECTED = {
     "models/eam/eam.py": {"per_atom_energy", "analytic"},
     "models/emt/emt.py": {"per_atom_energy", "analytic"},
     "models/electrostatics/model.py": {"total_energy", "analytic", "_solve"},
+    "models/electrostatics/fixed.py": {
+        "total_energy",
+        "per_atom_energy",
+        "analytic",
+        "_short_range_terms",
+    },
     "models/electrostatics/solvers/ewald.py": {
         "pair_terms",
         "lattice_matrix",

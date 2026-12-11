@@ -163,6 +163,7 @@ class EAMTorch(EAM, TorchPotential):
         nrho: int = 100,
         drho: float = 0.05,
         nr: int = 100,
+        fs: bool = False,
         max_neighbors: int | None = None,
         builder: str = "auto",
         skin: float = 0.5,
@@ -183,6 +184,7 @@ class EAMTorch(EAM, TorchPotential):
                 nrho=nrho,
                 drho=drho,
                 nr=nr,
+                fs=fs,
             )
         self._element_map = None if element_map is None else dict(element_map)
         nn.Module.__init__(self)
@@ -224,7 +226,10 @@ class EAMTorch(EAM, TorchPotential):
         self,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         embedded = self.embedded_param
-        density = self.density_param * self._cutoff_mask[None, :]
+        if self.table.is_fs:
+            density = self.density_param * self._cutoff_mask[None, None, :]
+        else:
+            density = self.density_param * self._cutoff_mask[None, :]
         rphi_sym = 0.5 * (self.rphi_param + self.rphi_param.transpose(0, 1))
         rphi = rphi_sym * self._cutoff_mask[None, None, :]
         return embedded, density, rphi
@@ -238,7 +243,14 @@ class EAMTorch(EAM, TorchPotential):
         )
         embedded, density, rphi = self._effective_tables()
         emb_sel = embedded.index_select(0, idx)
-        den_sel = density.index_select(0, idx)
+        if self.table.is_fs:
+            den_sel = (
+                density.index_select(0, idx)
+                .index_select(1, idx)
+                .reshape(size * size, -1)
+            )
+        else:
+            den_sel = density.index_select(0, idx)
         rphi_sel = (
             rphi.index_select(0, idx)
             .index_select(1, idx)
@@ -247,6 +259,7 @@ class EAMTorch(EAM, TorchPotential):
         dr, drho = self.table.dr, self.table.drho
         return {
             "size": size,
+            "is_fs": self.table.is_fs,
             "embedded": _torch_spline_coefficients(emb_sel, drho),
             "density": _torch_spline_coefficients(den_sel, dr),
             "rphi": _torch_spline_coefficients(rphi_sel, dr),

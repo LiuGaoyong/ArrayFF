@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from arrayff.models.electrostatics._torch import (
+        CoulombTorch,
         EEMTorch,
         PQEqTorch,
         QEqTorch,
@@ -28,6 +29,7 @@ from arrayff.models.electrostatics.charges import (
     QEqCharges,
 )
 from arrayff.models.electrostatics.eem import EEM
+from arrayff.models.electrostatics.fixed import Coulomb
 from arrayff.models.electrostatics.kernels import (
     KE,
     CoulombKernel,
@@ -51,8 +53,10 @@ __all__ = [
     "KE",
     "EEM",
     "ChargeModel",
+    "Coulomb",
     "CoulombKernel",
     "CoulombSolver",
+    "CoulombTorch",
     "DirectSolver",
     "EEMCharges",
     "EEMTorch",
@@ -72,6 +76,7 @@ __all__ = [
 ]
 
 _LAZY = {
+    "CoulombTorch": "arrayff.models.electrostatics._torch",
     "QEqTorch": "arrayff.models.electrostatics._torch",
     "EEMTorch": "arrayff.models.electrostatics._torch",
     "PQEqTorch": "arrayff.models.electrostatics._torch",

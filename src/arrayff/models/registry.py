@@ -74,8 +74,26 @@ _BUILTINS: dict[str, Entry] = {
     "morse": Entry(
         f"{_M}.pairwise.morse:Morse", torch=f"{_M}.pairwise._torch:MorseTorch"
     ),
+    "buck": Entry(
+        f"{_M}.pairwise.buck:Buckingham",
+        torch=f"{_M}.pairwise._torch:BuckinghamTorch",
+        aliases=("buckingham",),
+    ),
+    "zbl": Entry(
+        f"{_M}.pairwise.zbl:ZBL", torch=f"{_M}.pairwise._torch:ZBLTorch"
+    ),
     "emt": Entry(f"{_M}.emt.emt:EMT", torch=f"{_M}.emt._torch:EMTTorch"),
-    "eam": Entry(f"{_M}.eam.eam:EAM", torch=f"{_M}.eam._torch:EAMTorch"),
+    "eam": Entry(
+        f"{_M}.eam.eam:EAM",
+        torch=f"{_M}.eam._torch:EAMTorch",
+        aliases=("eam_fs", "eam/fs"),
+    ),
+    "coul": Entry(
+        f"{_M}.electrostatics.fixed:Coulomb",
+        torch=f"{_M}.electrostatics._torch:CoulombTorch",
+        kind="charge",
+        aliases=("coulomb",),
+    ),
     "qeq": Entry(
         f"{_M}.electrostatics.qeq:QEq",
         torch=f"{_M}.electrostatics._torch:QEqTorch",

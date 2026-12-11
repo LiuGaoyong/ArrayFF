@@ -41,7 +41,7 @@ __all__ = [
 
 _FFIELD = (".ffield", ".reax")
 _MEAM = (".meam", ".library")
-_EAM = (".alloy", ".setfl", ".eam")
+_EAM = (".alloy", ".setfl", ".eam", ".fs")
 
 
 def exportable_component(model: Any) -> Any:
@@ -71,6 +71,9 @@ def default_suffix(component: Any) -> str:
     if name.startswith("MEAM"):
         return ".library"
     if name.startswith("EAM"):
+        table = getattr(component, "table", None)
+        if table is not None and getattr(table, "is_fs", False):
+            return ".eam.fs"
         return ".eam.alloy"
     if name.startswith(("UF3", "UF2")):
         return ".uf3"
@@ -157,14 +160,38 @@ def _json_parameters(model: Any) -> dict[str, Any]:
             "shift": True,
             "mixing": {"sigma": "arithmetic", "epsilon": "geometric"},
         }
-    if name in ("MorseTorch", "LJ93Torch"):
+    if name in ("MorseTorch", "LJ93Torch", "BuckinghamTorch"):
+        kind = {
+            "MorseTorch": "morse",
+            "LJ93Torch": "lj93",
+            "BuckinghamTorch": "buck",
+        }[name]
         data: dict[str, Any] = {
-            "model": "morse" if name == "MorseTorch" else "lj93",
+            "model": kind,
             "cutoff": float(model.cutoff),
         }
         for key, raw in model.raw.items():
             data[key] = _per_element(elements, torch.exp(raw))
         return data
+    if name == "ZBLTorch":
+        return {
+            "model": "zbl",
+            "inner": float(model.inner),
+            "cutoff": float(model.cutoff),
+            "z": _per_element(elements, torch.exp(model.raw_z)),
+            "ke": float(model.ke),
+        }
+    if name == "CoulombTorch":
+        return {
+            "model": "coul",
+            "charges": _per_element(elements, model.charges_param),
+            "solver": (
+                model.solver if isinstance(model.solver, str) else "custom"
+            ),
+            "cutoff": float(model.cutoff),
+            "alpha": float(model.alpha),
+            "ke": float(model.ke),
+        }
     if name in ("QEqTorch", "EEMTorch"):
         hardness = torch.exp(model.raw_hardness)
         key = "J" if name == "QEqTorch" else "eta"
@@ -301,14 +328,17 @@ def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
             write_uf3_json(parameters, path)
         return [path]
     if suffix in _EAM:
-        from arrayff.io.eam_setfl import write_setfl
+        from arrayff.io.eam_setfl import write_fs, write_setfl
 
         table = (
             model.as_parameters()
             if hasattr(model, "as_parameters")
             else model.table
         )
-        write_setfl(table, path)
+        if suffix == ".fs" or table.is_fs:
+            write_fs(table, path)
+        else:
+            write_setfl(table, path)
         return [path]
     if suffix == ".json":
         path.write_text(json.dumps(_json_parameters(model), indent=1))
