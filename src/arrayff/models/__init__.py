@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from arrayff.models.adp import ADP
 from arrayff.models.base import Potential, PotentialBase
 from arrayff.models.composite import CompositePotential
 from arrayff.models.eam.eam import EAM
@@ -22,7 +23,10 @@ from arrayff.models.pairwise.lj93 import LennardJones93 as LJ93
 from arrayff.models.pairwise.morse import Morse
 from arrayff.models.pairwise.zbl import ZBL
 from arrayff.models.reaxff import ReaxFF
+from arrayff.models.sw import StillingerWeber
+from arrayff.models.tersoff import Tersoff
 from arrayff.models.uf import UF2, UF3
+from arrayff.models.vashishta import Vashishta
 from arrayff.models.registry import (
     available_potentials,
     build_potential,
@@ -32,16 +36,24 @@ from arrayff.models.registry import (
 )
 
 __all__ = [
+    "ADP",
+    "ADPTorch",  # type: ignore
     "EAM",
     "EMT",
     "LJ93",
     "MEAM",
     "ReaxFF",
     "ReaxFFTorch",  # type: ignore
+    "StillingerWeber",
+    "SWTorch",  # type: ignore
+    "Tersoff",
+    "TersoffTorch",  # type: ignore
     "UF2",
     "UF2Torch",  # type: ignore
     "UF3",
     "UF3Torch",  # type: ignore
+    "Vashishta",
+    "VashishtaTorch",  # type: ignore
     "ArrayFFCalculator",  # type: ignore
     "Buckingham",
     "BuckinghamTorch",  # type: ignore
@@ -68,6 +80,7 @@ __all__ = [
 ]  # type: ignore
 
 _LAZY: dict[str, str] = {
+    "ADPTorch": "arrayff.models.adp._torch",
     "ArrayFFCalculator": "arrayff.interfaces.ase",
     "BuckinghamTorch": "arrayff.models.pairwise._torch",
     "CoulombTorch": "arrayff.models.electrostatics._torch",
@@ -75,6 +88,9 @@ _LAZY: dict[str, str] = {
     "MorseTorch": "arrayff.models.pairwise._torch",
     "LJ93Torch": "arrayff.models.pairwise._torch",
     "PairwiseTorch": "arrayff.models.pairwise._torch",
+    "SWTorch": "arrayff.models.sw._torch",
+    "TersoffTorch": "arrayff.models.tersoff._torch",
+    "VashishtaTorch": "arrayff.models.vashishta._torch",
     "ZBLTorch": "arrayff.models.pairwise._torch",
     "EMTTorch": "arrayff.models.emt._torch",
     "UF3Torch": "arrayff.models.uf._torch",

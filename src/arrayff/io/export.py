@@ -75,6 +75,14 @@ def default_suffix(component: Any) -> str:
         if table is not None and getattr(table, "is_fs", False):
             return ".eam.fs"
         return ".eam.alloy"
+    if name.startswith("ADP"):
+        return ".adp"
+    if name.startswith(("SW", "StillingerWeber")):
+        return ".sw"
+    if name.startswith("Tersoff"):
+        return ".tersoff"
+    if name.startswith("Vashishta"):
+        return ".vashishta"
     if name.startswith(("UF3", "UF2")):
         return ".uf3"
     return ".json"
@@ -339,6 +347,49 @@ def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
             write_fs(table, path)
         else:
             write_setfl(table, path)
+        return [path]
+    if suffix == ".adp":
+        from arrayff.io.adp import write_adp
+
+        table = (
+            model.as_parameters()
+            if hasattr(model, "as_parameters")
+            else model.table
+        )
+        write_adp(table, path)
+        return [path]
+    if suffix == ".sw":
+        from arrayff.io.sw import write_sw
+
+        params = (
+            model.as_parameters()
+            if hasattr(model, "as_parameters")
+            else model.parameters
+        )
+        write_sw(params, path)
+        return [path]
+    if (
+        suffix in (".tersoff", ".mod", ".zbl")
+        or ".tersoff" in path.name.lower()
+    ):
+        from arrayff.io.tersoff import write_tersoff
+
+        params = (
+            model.as_parameters()
+            if hasattr(model, "as_parameters")
+            else model.parameters
+        )
+        write_tersoff(params, path)
+        return [path]
+    if suffix == ".vashishta":
+        from arrayff.io.vashishta import write_vashishta
+
+        params = (
+            model.as_parameters()
+            if hasattr(model, "as_parameters")
+            else model.parameters
+        )
+        write_vashishta(params, path)
         return [path]
     if suffix == ".json":
         path.write_text(json.dumps(_json_parameters(model), indent=1))

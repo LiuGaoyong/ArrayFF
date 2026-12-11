@@ -88,6 +88,21 @@ _BUILTINS: dict[str, Entry] = {
         torch=f"{_M}.eam._torch:EAMTorch",
         aliases=("eam_fs", "eam/fs"),
     ),
+    "adp": Entry(f"{_M}.adp.adp:ADP", torch=f"{_M}.adp._torch:ADPTorch"),
+    "sw": Entry(
+        f"{_M}.sw.sw:StillingerWeber",
+        torch=f"{_M}.sw._torch:SWTorch",
+        aliases=("stillinger-weber",),
+    ),
+    "tersoff": Entry(
+        f"{_M}.tersoff.tersoff:Tersoff",
+        torch=f"{_M}.tersoff._torch:TersoffTorch",
+        aliases=("tersoff_mod", "tersoff_zbl"),
+    ),
+    "vashishta": Entry(
+        f"{_M}.vashishta.vashishta:Vashishta",
+        torch=f"{_M}.vashishta._torch:VashishtaTorch",
+    ),
     "coul": Entry(
         f"{_M}.electrostatics.fixed:Coulomb",
         torch=f"{_M}.electrostatics._torch:CoulombTorch",

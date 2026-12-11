@@ -23,6 +23,10 @@ _LAMMPS = (
     "test_buck_zbl.py::test_zbl_matches_lammps",
     "test_eam_fs.py::test_eam_fs_matches_lammps",
     "test_coulomb.py::test_coulomb_matches_lammps",
+    "test_sw.py::test_sw_matches_lammps",
+    "test_tersoff.py::test_tersoff_matches_lammps",
+    "test_adp.py::test_adp_matches_lammps",
+    "test_vashishta.py::test_vashishta_matches_lammps",
 )
 
 

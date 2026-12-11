@@ -76,12 +76,32 @@ KERNEL_FUNCTIONS = {
     "_screening_gradient",
     "_meam_terms",
     "_short_range_terms",
+    "_sw_terms",
+    "_tersoff_terms",
+    "_fc_standard",
+    "_fc_mod",
+    "_zbl_raw",
+    "_adp_terms",
+    "_vashishta_terms",
+    "_raw_pair",
 }
 #: Kernels must exist in each of these modules (guards against renames).
 EXPECTED = {
     "models/base.py": {"total_energy"},
     "models/pairwise/base.py": {"per_atom_energy", "analytic"},
     "models/eam/eam.py": {"per_atom_energy", "analytic"},
+    "models/adp/adp.py": {"per_atom_energy", "analytic", "_adp_terms"},
+    "models/sw/sw.py": {"per_atom_energy", "analytic", "_sw_terms"},
+    "models/tersoff/tersoff.py": {
+        "per_atom_energy",
+        "analytic",
+        "_tersoff_terms",
+    },
+    "models/vashishta/vashishta.py": {
+        "per_atom_energy",
+        "analytic",
+        "_vashishta_terms",
+    },
     "models/emt/emt.py": {"per_atom_energy", "analytic"},
     "models/electrostatics/model.py": {"total_energy", "analytic", "_solve"},
     "models/electrostatics/fixed.py": {

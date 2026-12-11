@@ -64,8 +64,9 @@ per_atom = atoms.calc.get_property("energies", atoms)
 ```
 
 `build_potential` and `ArrayFFCalculator` take a name or a sum of names
-(`lj`, `lj93`, `morse`, `buck`, `zbl`, `emt`, `eam` / `eam_fs`, `meam`,
-`uf2`, `uf3`, `reaxff`, `coul`, `qeq`, `eem`, `pqeq`, `nequip`). Options
+(`lj`, `lj93`, `morse`, `buck`, `zbl`, `emt`, `eam` / `eam_fs`, `adp`,
+`sw`, `tersoff`, `vashishta`, `meam`, `uf2`, `uf3`, `reaxff`, `coul`,
+`qeq`, `eem`, `pqeq`, `nequip`). Options
 shared by every component (`backend`,
 `dtype`, `device`, `jit`, `method`, `builder`, `skin`, `max_neighbors`) are
 passed directly; options of one component go in a dict named after it:
@@ -148,6 +149,14 @@ Charge models and ReaxFF keep their own tables.
 - **EMT**: matches `ase.calculators.emt` (including `asap_cutoff`).
 - **EAM / EAM-FS**: `setfl` (`eam/alloy`) and Finnis-Sinclair (`eam/fs`) tables
   with the not-a-knot cubic spline of `ase.calculators.eam` (continuous forces).
+- **ADP**: LAMMPS `.adp` Angular Dependent Potential adding dipole and
+  quadrupole distortions on top of EAM using only pair tables.
+- **Stillinger-Weber (`sw`)**: LAMMPS `.sw` two- and three-body potential
+  (single- and multi-element, e.g. `Si.sw`, `GaN.sw`).
+- **Tersoff (`tersoff`)**: LAMMPS `.tersoff`, `.tersoff.mod` and `.tersoff.zbl`
+  bond-order potentials with closed-form forces and stress.
+- **Vashishta (`vashishta`)**: LAMMPS `.vashishta` shifted-force two-body plus
+  three-body potential (e.g. `SiC.vashishta`, `SiO.*.vashishta`).
 - **MEAM**: LAMMPS `library.meam` plus an optional `.meam` parameter file.
 Partial densities `rho^(0..3)`, `G(Gamma)` (`ibar` 0/1/3/4/-5), `augt1`,
 the pair potential of the fcc/bcc reference crystal and elliptical
@@ -412,6 +421,10 @@ follows the suffix:
 | Suffix | Content |
 | --- | --- |
 | `.eam.alloy` / `.setfl` / `.eam.fs` | EAM alloy setfl or Finnis-Sinclair (`eam/fs`) table |
+| `.adp` | Angular Dependent Potential table |
+| `.sw` | Stillinger-Weber parameter file |
+| `.tersoff` / `.tersoff.mod` / `.tersoff.zbl` | Tersoff parameter file |
+| `.vashishta` | Vashishta parameter file |
 | `.ffield` / `.reax` | ReaxFF force field |
 | `.meam` / `.library` | MEAM library, plus `<stem>.params.meam` |
 | `.uf3` | UF2/UF3 LAMMPS table |
@@ -562,6 +575,10 @@ For the full 64–1000 atom CPU inference speed comparison across all models
 | Lennard-Jones (OpenKIM universal shifted or explicit), LJ 9-3, Morse, Buckingham, ZBL | closed form, autodiff, LAMMPS `pair_style buck` / `zbl` | per-atom energies |
 | EMT | `ase.calculators.emt` | per-atom energies |
 | EAM / EAM-FS | `ase.calculators.eam`, LAMMPS `pair_style eam/fs` (`AlFe_mm.eam.fs`) | per-atom energies |
+| ADP | LAMMPS `pair_style adp` (`AlCu.adp`), autodiff | per-atom energies, pair-only angular terms |
+| Stillinger-Weber (`sw`) | LAMMPS `pair_style sw` (`Si.sw`, `GaN.sw`), autodiff, FD | per-atom energies |
+| Tersoff (`tersoff`) | LAMMPS `tersoff` (`SiC.tersoff`), `tersoff/mod` (`Si.tersoff.mod`), `tersoff/zbl` (`SiC.tersoff.zbl`), autodiff | per-atom energies |
+| Vashishta (`vashishta`) | LAMMPS `pair_style vashishta` (`SiC.vashishta`), autodiff | per-atom energies |
 | MEAM | LAMMPS `pair_style meam` (Cu, Ni; ideal, displaced and rattled cells up to 256 atoms: energy, forces, per-atom energies) | fcc/bcc reference structures only; the second-nearest-neighbour (`nn2`) formulation and other reference lattices are not implemented |
 | UF2 / UF3 | LAMMPS `pair_style uf3` (Nb, NbMo; orthorhombic and triclinic cells: energy, forces, stress) | ridge fitting, analytic clamped cubic B-splines |
 | ReaxFF | LAMMPS `pair_style reaxff` + `fix qeq/reaxff`, term by term (C/H/O) | no per-atom energies |
@@ -591,6 +608,10 @@ the NumPy result.
 | `ZBL` | yes | yes | yes | yes | yes | `ZBLTorch` |
 | `EMT` | yes | yes | yes | yes | yes | `EMTTorch` |
 | `EAM` / `EAM-FS` | yes | yes | yes | yes | yes | `EAMTorch` |
+| `ADP` | yes | yes | yes | yes | yes | `ADPTorch` |
+| `StillingerWeber` (`sw`) | yes | yes | yes | yes | yes | `SWTorch` |
+| `Tersoff` (`standard`/`mod`/`zbl`) | yes | yes | yes | yes | yes | `TersoffTorch` |
+| `Vashishta` | yes | yes | yes | yes | yes | `VashishtaTorch` |
 | `MEAM` | yes | yes | yes | yes | yes | `MEAMTorch` |
 | `Coulomb` (fixed charges) | yes | yes | yes | yes | yes | `CoulombTorch` |
 | `QEq` / `EEM` (cluster / periodic) | yes | yes | yes | yes, envelope theorem | yes, frozen or relaxed charges | `QEqTorch` / `EEMTorch` |
