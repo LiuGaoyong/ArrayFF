@@ -16,7 +16,6 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from arrayff.core.atoms import atoms_to_arrays
 from arrayff.core.dispatch import do, dtype_of, segment_sum, to_backend
 from arrayff.core.tree import static_field
 
@@ -77,17 +76,22 @@ class System:
         dtype: Any = None,
         device: Any = None,
     ) -> System:
-        positions, numbers, cell, _ = atoms_to_arrays(
-            atoms, backend, dtype, device
-        )
         elements, species = np.unique(
             np.asarray(atoms.numbers, dtype=np.int64), return_inverse=True
         )
         options = dict(dtype=dtype, device=device)
+        positions = to_backend(
+            np.asarray(atoms.positions, dtype=np.float64), backend, **options
+        )
+        cell = to_backend(
+            np.asarray(atoms.cell.array, dtype=np.float64).reshape(1, 3, 3),
+            backend,
+            **options,
+        )
         return cls(
             positions=positions,
             species=to_backend(species.astype(np.int64), backend, **options),
-            cell=do("reshape", cell, (1, 3, 3)),
+            cell=cell,
             elements=elements,
             pbc=np.asarray(atoms.pbc, dtype=bool).reshape(1, 3),
         )

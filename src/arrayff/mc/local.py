@@ -192,8 +192,8 @@ class LocalEnergy:
         (and updates shifts in place after a wrap), so flattening runs once
         per rebuild instead of once per step.
         """
-        pairs = table.pairs.to_backend("numpy")
         if self._edges_of is not table or self._edges is None:
+            pairs = table.pairs.to_backend("numpy")
             if isinstance(pairs, NeighborPaddedTable):
                 edges = pairs.to_edgelist()
             else:
@@ -203,8 +203,14 @@ class LocalEnergy:
             order = np.argsort(source, kind="stable")
             start = np.searchsorted(source[order], np.arange(n_atoms + 1))
             self._edges_of = table
-            self._edges = (source[order], target[order], order, start)
-        source, target, order, start = self._edges
+            cached = (source[order], target[order], order, start, pairs)
+            self._edges = cached
+        else:
+            cached = self._edges
+            pairs = cached[4]
+            if table.pairs is not pairs:
+                pairs = table.pairs.to_backend("numpy")
+        source, target, order, start, _ = cached
         return source, target, order, start, pairs
 
     def _from_table(
@@ -232,11 +238,11 @@ class LocalEnergy:
             table, len(atoms)
         )
         moved = np.unique(self._moved(move, trial))
-        spans = [np.arange(start[m], start[m + 1]) for m in moved]
+        spans = [np.arange(int(start[m]), int(start[m + 1])) for m in moved]
         around = np.concatenate([target[s] for s in spans] + [moved])
         affected = np.unique(around)
         rows = np.concatenate(
-            [np.arange(start[a], start[a + 1]) for a in affected]
+            [np.arange(int(start[a]), int(start[a + 1])) for a in affected]
         )
         nodes = np.union1d(affected, target[rows])
         if len(nodes) > self.max_fraction * len(atoms):

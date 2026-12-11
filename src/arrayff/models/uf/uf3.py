@@ -269,12 +269,27 @@ class UF3(Potential[dict[str, Any]]):
         self._param_cache[key] = params
         return params
 
+    _cache_coefficients: bool = True
+
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
+        if self._cache_coefficients:
+            key = tuple(int(z) for z in elements)
+            cached = self._param_cache.get(key)
+            if cached is not None and "pair_coeff" in cached:
+                return cached
+            params = dict(self._static_parameters(elements))
+            pair_coeff, triple_coeff = self._coefficients()
+            params["pair_coeff"] = pair_coeff
+            if triple_coeff is not None:
+                cells, strides = pack_triple_cells(triple_coeff)
+                params["triple_cells"] = cells
+                params["triple_strides"] = strides
+            self._param_cache[key] = params
+            return params
         params = dict(self._static_parameters(elements))
         pair_coeff, triple_coeff = self._coefficients()
         params["pair_coeff"] = pair_coeff
         if triple_coeff is not None:
-            params["triple_coeff"] = triple_coeff
             cells, strides = pack_triple_cells(triple_coeff)
             params["triple_cells"] = cells
             params["triple_strides"] = strides

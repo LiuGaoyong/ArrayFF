@@ -324,6 +324,11 @@ class Trainer:
 
         device = model._placement.device
         per_atom = bool(loss_cfg.get("per_atom_energy", True))
+        trainable = (
+            [p for p in model.parameters() if p.requires_grad]
+            if grad_clip is not None
+            else ()
+        )
 
         def closure() -> Any:
             optimizer.zero_grad()
@@ -334,10 +339,7 @@ class Trainer:
             loss = compute_loss(residuals, loss_cfg, weights=weights)
             loss.backward()
             if grad_clip is not None:
-                torch.nn.utils.clip_grad_norm_(
-                    [p for p in model.parameters() if p.requires_grad],
-                    grad_clip,
-                )
+                torch.nn.utils.clip_grad_norm_(trainable, grad_clip)
             return loss
 
         model.train()

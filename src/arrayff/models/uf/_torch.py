@@ -96,10 +96,10 @@ class UF3Torch(UF3, TorchPotential):
         for row, key in enumerate(self.pair_keys):
             pair_mask[row, : len(self.parameters.twobody[key][1]) - trim] = 1
         self.pair_param = nn.Parameter(
-            torch.as_tensor(self.pair_coeff, dtype=dtype)
+            torch.tensor(np.array(self.pair_coeff, copy=True), dtype=dtype)
         )
         self.register_buffer(
-            "pair_mask", torch.as_tensor(pair_mask, dtype=dtype)
+            "pair_mask", torch.tensor(pair_mask, dtype=dtype)
         )
         if self.triple_coeff is not None:
             triple_mask = np.zeros_like(self.triple_coeff)
@@ -109,12 +109,16 @@ class UF3Torch(UF3, TorchPotential):
                     (row,) + tuple(slice(0, n - trim) for n in shape)
                 ] = 1
             self.triple_param = nn.Parameter(
-                torch.as_tensor(self.triple_coeff, dtype=dtype)
+                torch.tensor(
+                    np.array(self.triple_coeff, copy=True), dtype=dtype
+                )
             )
             self.register_buffer(
-                "triple_mask", torch.as_tensor(triple_mask, dtype=dtype)
+                "triple_mask", torch.tensor(triple_mask, dtype=dtype)
             )
         self._init_placement(dtype, device)
+
+    _cache_coefficients: bool = False
 
     def _coefficients(self) -> tuple[Any, Any]:
         pair = self.pair_param * self.pair_mask
@@ -130,13 +134,15 @@ class UF3Torch(UF3, TorchPotential):
             None if t is None else t.detach().cpu().numpy()
             for t in self._coefficients()
         )
+        assert pair is not None
         for row, key in enumerate(self.pair_keys):
             knots, coeff = parameters.twobody[key]
             parameters.twobody[key] = (knots, pair[row, : len(coeff)].copy())
-        for row, key in enumerate(self.triple_keys):
-            knots, coeff = parameters.threebody[key]
-            index = (row,) + tuple(slice(0, n) for n in coeff.shape)
-            parameters.threebody[key] = (knots, triple[index].copy())
+        if triple is not None:
+            for row, key in enumerate(self.triple_keys):
+                knots, coeff = parameters.threebody[key]
+                index = (row,) + tuple(slice(0, n) for n in coeff.shape)
+                parameters.threebody[key] = (knots, triple[index].copy())
         return parameters
 
 

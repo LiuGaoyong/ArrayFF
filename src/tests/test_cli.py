@@ -202,7 +202,7 @@ def test_emt_training_and_export(tmp_path, capsys):
     losses = [float(r["train_eval_loss"]) for r in rows]
     assert losses == sorted(losses, reverse=True)
     rebuilt = EMT(**read_emt_json(out / "emt.json"))
-    from arrayff.cli.training import model_from_checkpoint
+    from arrayff.train import model_from_checkpoint
 
     model, _ = model_from_checkpoint(out / "best.pt")
     atoms = bulk("Cu", "fcc", a=3.6, cubic=True)
@@ -265,7 +265,7 @@ def test_single_file_export_of_two_components_fails_before_training(
 def test_two_trainable_components_export_to_directory_or_table(
     tmp_path, capsys, export, files
 ):
-    from arrayff.cli.training import model_from_checkpoint
+    from arrayff.train import model_from_checkpoint
     from arrayff.io.export import read_parameters_json
 
     config = _lj_morse_config(tmp_path, export)
@@ -347,7 +347,7 @@ def test_morse_config_file_lbfgs_eval_and_export(tmp_path, capsys):
         r0=again["r0"], depth=again["depth"], a=again["a"], cutoff=6.0
     )
     atoms = bulk("Cu", "fcc", a=3.6, cubic=True)
-    from arrayff.cli.training import model_from_checkpoint
+    from arrayff.train import model_from_checkpoint
 
     model, _ = model_from_checkpoint(tmp_path / "run" / "best.pt")
     assert rebuilt.energy(atoms) == pytest.approx(
@@ -358,7 +358,7 @@ def test_morse_config_file_lbfgs_eval_and_export(tmp_path, capsys):
 @pytest.mark.parametrize("implicit", [None, True, False])
 def test_pqeq_force_training_prints_the_gradient_note(tmp_path, implicit):
     from arrayff.cli.config import build_config
-    from arrayff.cli.training import train
+    from arrayff.train import train
 
     from arrayff.models.electrostatics.pqeq import PQEq
     from ase import Atoms
@@ -462,7 +462,7 @@ def test_reaxff_training_and_ffield_export(tmp_path, capsys):
         rows[0]["train_eval_loss"]
     )
     exported = ReaxFF(tmp_path / "run" / "trained.ffield", charges="none")
-    from arrayff.cli.training import model_from_checkpoint
+    from arrayff.train import model_from_checkpoint
 
     model, _ = model_from_checkpoint(tmp_path / "run" / "best.pt")
     component = model.component("reaxff")

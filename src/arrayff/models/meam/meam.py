@@ -280,22 +280,29 @@ def _embedding_terms(
 
 
 def _shell_terms(
-    r, species, params, rc, delr, choices, slopes=True
+    r, species, params, rc, delr, choices, slopes=True, cutoff=None
 ) -> tuple[Any, Any]:
     """Background density of the reference shell of ``species`` at ``r``,
     and its derivative in ``r``."""
     re = params["re"][species]
     rozero = params["rozero"][species]
     beta = params["beta"][species]
-    fc, dfc = _cutoff_terms(r, rc, delr, slopes)
+    fc, dfc = _cutoff_terms(r, rc, delr, slopes) if cutoff is None else cutoff
     scaled = r / re - 1.0
+    z = params["z"][species]
+    if params.get("zero_angular_ref", False):
+        base0 = rozero * do("exp", -beta[..., 0] * scaled)
+        value = z * base0 * fc
+        if not slopes:
+            return value, None
+        dw0 = base0 * (dfc - beta[..., 0] / re * fc)
+        return value, z * dw0
     w, dw = [], []
     for k in range(4):
         base = rozero * do("exp", -beta[..., k] * scaled)
         w.append(base * fc)
         if slopes:
             dw.append(base * (dfc - beta[..., k] / re * fc))
-    z = params["z"][species]
     sums = [params[name][species] for name in ("s1", "s2", "s3")]
     rho = [s * w[k + 1] ** 2 for k, s in enumerate(sums)]
     value, d0, dl = _background_terms(
@@ -328,14 +335,16 @@ def _reference_density(params, rc, delr, choices):
 
 
 def _phi_terms(
-    r, species, params, reference, rc, delr, choices, slopes=True
+    r, species, params, reference, rc, delr, choices, slopes=True, cutoff=None
 ) -> tuple[Any, Any]:
     """Pair potential of the reference crystal of ``species`` and its
     derivative in ``r``.
 
     ``reference`` is the reference density of ``species`` (per entry).
     """
-    rho, drho = _shell_terms(r, species, params, rc, delr, choices, slopes)
+    rho, drho = _shell_terms(
+        r, species, params, rc, delr, choices, slopes, cutoff=cutoff
+    )
     esub = params["esub"][species]
     embedding, slope = _embedding_terms(
         rho, reference, params["asub"][species], esub, slopes
@@ -395,8 +404,9 @@ def _screening_terms(
     second = triplets.edge_second
     d_first = view.vectors[first]
     d_second = view.vectors[second]
-    r1 = do("sum", d_first * d_first, axis=-1)
-    r2 = do("sum", d_second * d_second, axis=-1)
+    r2_edges = view.r * view.r
+    r1 = r2_edges[first]
+    r2 = r2_edges[second]
     gap = d_second - d_first
     r12 = do("sum", gap * gap, axis=-1)
     centre = species[triplets.center]
@@ -460,10 +470,8 @@ def _screening_gradient(g_screen, screen, terms, count):
     across = 2.0 * g_r12[:, None] * gap
     g_first = 2.0 * g_r1[:, None] * d_first - across
     g_second = 2.0 * g_r2[:, None] * d_second + across
-    return segment_sum(
-        do("concatenate", [g_first, g_second], axis=0),
-        do("concatenate", [first, second], axis=0),
-        count,
+    return segment_sum(g_first, first, count) + segment_sum(
+        g_second, second, count
     )
 
 
@@ -491,22 +499,59 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
     ]
     w = [value * weight for value in base]
     unit = view.vectors / r[:, None]
-    outer = unit[:, :, None] * unit[:, None, :]
-    cubic = outer[:, :, :, None] * unit[:, None, None, :]
+    ux, uy, uz = unit[:, 0], unit[:, 1], unit[:, 2]
+    uxx, uyy, uzz = ux * ux, uy * uy, uz * uz
+    uxy, uxz, uyz = ux * uy, ux * uz, uy * uz
+    # Exploit total symmetry of u_a u_b (6 unique) and u_a u_b u_c (10 unique)
+    # to cut tensor2/tensor3 scatter-gather bandwidth by 33% / 63%.
+    u2_sym = do("stack", [uxx, uyy, uzz, uxy, uxz, uyz], axis=-1)
+    u3_sym = do(
+        "stack",
+        [
+            uxx * ux,
+            uyy * uy,
+            uzz * uz,
+            uxx * uy,
+            uxx * uz,
+            ux * uyy,
+            uyy * uz,
+            ux * uzz,
+            uy * uzz,
+            uxy * uz,
+        ],
+        axis=-1,
+    )
     rho0 = view.to_atoms(w[0])
     linear = view.to_atoms(w[1][:, None] * unit)
-    tensor2 = view.to_atoms(
-        do("reshape", w[2][:, None, None] * outer, (count, 9))
-    )
+    tensor2 = view.to_atoms(w[2][:, None] * u2_sym)
     trace2 = view.to_atoms(w[2])
-    tensor3 = view.to_atoms(
-        do("reshape", w[3][:, None, None, None] * cubic, (count, 27))
-    )
+    tensor3 = view.to_atoms(w[3][:, None] * u3_sym)
     linear3 = view.to_atoms(w[3][:, None] * unit)
     rho1 = do("sum", linear * linear, axis=-1)
-    rho2 = do("sum", tensor2 * tensor2, axis=-1) - trace2 * trace2 / 3.0
-    rho3 = do("sum", tensor3 * tensor3, axis=-1) - 0.6 * do(
-        "sum", linear3 * linear3, axis=-1
+    t2_sq = tensor2 * tensor2
+    rho2 = (
+        t2_sq[:, 0]
+        + t2_sq[:, 1]
+        + t2_sq[:, 2]
+        + 2.0 * (t2_sq[:, 3] + t2_sq[:, 4] + t2_sq[:, 5])
+        - trace2 * trace2 / 3.0
+    )
+    t3_sq = tensor3 * tensor3
+    rho3 = (
+        t3_sq[:, 0]
+        + t3_sq[:, 1]
+        + t3_sq[:, 2]
+        + 3.0
+        * (
+            t3_sq[:, 3]
+            + t3_sq[:, 4]
+            + t3_sq[:, 5]
+            + t3_sq[:, 6]
+            + t3_sq[:, 7]
+            + t3_sq[:, 8]
+        )
+        + 6.0 * t3_sq[:, 9]
+        - 0.6 * do("sum", linear3 * linear3, axis=-1)
     )
     background, d0, dl = _background_terms(
         rho0,
@@ -527,7 +572,15 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
         derivatives,
     )
     phi, dphi = _phi_terms(
-        r, centre, params, reference[centre], rc, delr, choices, derivatives
+        r,
+        centre,
+        params,
+        reference[centre],
+        rc,
+        delr,
+        choices,
+        derivatives,
+        cutoff=(fc, dfc),
     )
     energies = embedding + view.to_atoms(0.5 * phi * weight)
     if not derivatives:
@@ -538,16 +591,39 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
     f2 = view.gather_i(slope * dl[1])
     f3 = view.gather_i(slope * dl[2])
     a = view.gather_i(linear)
+    b_sym = view.gather_i(tensor2)
+    b00, b11, b22 = b_sym[:, 0], b_sym[:, 1], b_sym[:, 2]
+    b01, b02, b12 = b_sym[:, 3], b_sym[:, 4], b_sym[:, 5]
     bu = do(
-        "sum",
-        do("reshape", view.gather_i(tensor2), (count, 3, 3))
-        * unit[:, None, :],
+        "stack",
+        [
+            b00 * ux + b01 * uy + b02 * uz,
+            b01 * ux + b11 * uy + b12 * uz,
+            b02 * ux + b12 * uy + b22 * uz,
+        ],
         axis=-1,
     )
+    c_sym = view.gather_i(tensor3)
+    c000, c111, c222 = c_sym[:, 0], c_sym[:, 1], c_sym[:, 2]
+    c001, c002, c011 = c_sym[:, 3], c_sym[:, 4], c_sym[:, 5]
+    c112, c022, c122 = c_sym[:, 6], c_sym[:, 7], c_sym[:, 8]
+    c012 = c_sym[:, 9]
     cuu = do(
-        "sum",
-        do("reshape", view.gather_i(tensor3), (count, 3, 9))
-        * do("reshape", outer, (count, 1, 9)),
+        "stack",
+        [
+            c000 * uxx
+            + c011 * uyy
+            + c022 * uzz
+            + 2.0 * (c001 * uxy + c002 * uxz + c012 * uyz),
+            c001 * uxx
+            + c111 * uyy
+            + c122 * uzz
+            + 2.0 * (c011 * uxy + c012 * uxz + c112 * uyz),
+            c002 * uxx
+            + c112 * uyy
+            + c222 * uzz
+            + 2.0 * (c012 * uxy + c022 * uxz + c122 * uyz),
+        ],
         axis=-1,
     )
     d = view.gather_i(linear3)
@@ -738,6 +814,7 @@ class MEAM(Potential[dict[str, Any]]):
             np.array([int(e.ibar) for e in found], dtype=np.int64)
         )
         params["index"] = self._to_backend(np.arange(size, dtype=np.int64))
+        params["zero_angular_ref"] = bool(np.all(sums == 0.0))
         self._param_cache[key] = params
         return params
 
@@ -844,10 +921,12 @@ class MEAM(Potential[dict[str, Any]]):
                     gradient, view.neighbour, view.n_atoms
                 )
             if "stress" in want:
-                outer = view.vectors[:, :, None] * gradient[:, None, :]
                 if system.n_graphs == 1:
-                    virial = do("sum", outer, axis=0)[None]
+                    virial = do(
+                        "einsum", "ei,ej->ij", view.vectors, gradient
+                    )[None]
                 else:
+                    outer = view.vectors[:, :, None] * gradient[:, None, :]
                     virial = graph_sum(view.to_atoms(outer), system)
                 virial = 0.5 * (virial + do("swapaxes", virial, -1, -2))
                 out["stress"] = virial / graph_volume(system)[:, None, None]

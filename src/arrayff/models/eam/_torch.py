@@ -31,55 +31,67 @@ __all__ = ["EAMTorch"]
 _KERNEL_HALF = 30
 
 
+_TRIDIAG4_KERNEL_CACHE: dict[tuple[Any, str], torch.Tensor] = {}
+_TRIDIAG4_INV_CACHE: dict[tuple[int, Any, str], torch.Tensor] = {}
+
+
 def _tridiag4_kernel(dtype: torch.dtype, device: Any) -> torch.Tensor:
-    """1D convolution kernel for ``inv(tridiag(1, 4, 1))``."""
+    """Cached 1D convolution kernel for ``inv(tridiag(1, 4, 1))``."""
+    key = (dtype, str(device))
+    cached = _TRIDIAG4_KERNEL_CACHE.get(key)
+    if cached is not None:
+        return cached
     lam = 2.0 - math.sqrt(3.0)
     scale = 1.0 / (2.0 * math.sqrt(3.0))
     offsets = np.arange(-_KERNEL_HALF, _KERNEL_HALF + 1, dtype=np.float64)
     weights = ((-1.0) ** np.abs(offsets)) * scale * (lam ** np.abs(offsets))
-    return torch.as_tensor(weights, dtype=dtype, device=device).view(1, 1, -1)
+    kernel = torch.tensor(weights, dtype=dtype, device=device).view(1, 1, -1)
+    _TRIDIAG4_KERNEL_CACHE[key] = kernel
+    return kernel
+
+
+def _tridiag4_inverse(n: int, dtype: torch.dtype, device: Any) -> torch.Tensor:
+    """Cached dense inverse of ``tridiag(1, 4, 1)`` for small ``n <= 256``."""
+    key = (n, dtype, str(device))
+    cached = _TRIDIAG4_INV_CACHE.get(key)
+    if cached is not None:
+        return cached
+    mat = torch.diag(torch.full((n,), 4.0, dtype=dtype, device=device))
+    if n > 1:
+        off = torch.ones(n - 1, dtype=dtype, device=device)
+        mat = mat + torch.diag(off, 1) + torch.diag(off, -1)
+    inv = torch.linalg.inv(mat)
+    _TRIDIAG4_INV_CACHE[key] = inv
+    return inv
 
 
 def _solve_tridiag4(rhs: torch.Tensor) -> torch.Tensor:
     """Solve ``(tridiag(1, 4, 1)) x = rhs`` along the last axis.
 
-    For small sizes (``n <= 256``) this uses a direct solve; for large grids
-    it uses odd-periodic reflection plus 1D convolution with the exact Green's
-    function (accurate to ``< 1e-15`` in float64 and ``O(n)`` memory/time).
+    For small sizes (``n <= 256``) this uses a cached matrix inverse; for
+    large grids it uses odd-periodic reflection plus 1D convolution with the
+    exact Green's function (accurate to ``< 1e-15`` in float64 and ``O(n)``
+    memory/time).
     """
     n = rhs.shape[-1]
     if n == 0:
         return rhs
     if n <= 256:
-        mat = torch.diag(
-            torch.full((n,), 4.0, dtype=rhs.dtype, device=rhs.device)
-        )
-        if n > 1:
-            off = torch.ones(n - 1, dtype=rhs.dtype, device=rhs.device)
-            mat = mat + torch.diag(off, 1) + torch.diag(off, -1)
-        return torch.linalg.solve(mat, rhs.transpose(-1, -2)).transpose(-1, -2)
+        inv = _tridiag4_inverse(n, rhs.dtype, rhs.device)
+        return rhs @ inv.transpose(-1, -2)
 
     # Odd reflection across -1 and n enforces Dirichlet zero boundary
     # conditions at indices -1 and n, matching the finite tridiagonal matrix.
-    k = min(_KERNEL_HALF, n)
-    left = -torch.flip(rhs[..., :k], dims=(-1,))
-    right = -torch.flip(rhs[..., n - k :], dims=(-1,))
+    # For n > 256 we always have n > _KERNEL_HALF, so k == _KERNEL_HALF - 1
+    # gives [left (k), 0, rhs, 0, right (k)] with _KERNEL_HALF entries on each
+    # side.
+    k = _KERNEL_HALF - 1
+    left = -torch.flip(rhs[..., 1 : k + 1], dims=(-1,))
+    right = -torch.flip(rhs[..., n - k - 1 : n - 1], dims=(-1,))
     zeros = torch.zeros(
         (*rhs.shape[:-1], 1), dtype=rhs.dtype, device=rhs.device
     )
     padded = torch.cat([left, zeros, rhs, zeros, right], dim=-1)
-    if k < _KERNEL_HALF:
-        pad = _KERNEL_HALF - k
-        padded = F.pad(padded, (pad, pad))
-    # Remove the extra 1-element zero slots outside the kernel window:
-    # index 0 of rhs sits at offset k + 1 in [left, 0, rhs, 0, right].
-    # We need exactly _KERNEL_HALF elements before rhs[..., 0] and after
-    # rhs[..., -1].
-    if k == _KERNEL_HALF:
-        # [left (k-1), 0, rhs, 0, right (k-1)] has k elements on each side.
-        padded = torch.cat(
-            [left[..., 1:], zeros, rhs, zeros, right[..., :-1]], dim=-1
-        )
     kernel = _tridiag4_kernel(rhs.dtype, rhs.device)
     lead = rhs.shape[:-1]
     flat = padded.reshape(-1, 1, padded.shape[-1])

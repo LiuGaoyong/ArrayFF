@@ -100,6 +100,40 @@ def spline_coefficients(table: np.ndarray, dx: float) -> np.ndarray:
     return np.ascontiguousarray(np.transpose(spline.c, (2, 1, 0)))
 
 
+def spline_segment(
+    n_segments: int, x: Any, x0: float, dx: float
+) -> tuple[Any, Any]:
+    """Return ``(segment_index, local_offset)`` for uniform-grid splines."""
+    k, f = _segment(x, n_segments, x0, dx)
+    return k, f * dx
+
+
+def spline_rows_at(
+    coefficients: Any,
+    rows: Any,
+    k: Any,
+    s: Any,
+    *,
+    with_slope: bool = False,
+    slope_only: bool = False,
+) -> Any:
+    """Evaluate cubic splines using precomputed ``(k, s)``."""
+    if type(coefficients) is not type(s):
+        coefficients = _prepare(coefficients, s, infer_backend(s))
+    flat = do("reshape", coefficients, (-1,))
+    base = (rows * coefficients.shape[1] + k) * 4
+    c0 = flat[base]
+    c1 = flat[base + 1]
+    c2 = flat[base + 2]
+    if slope_only:
+        return (3.0 * c0 * s + 2.0 * c1) * s + c2
+    c3 = flat[base + 3]
+    value = ((c0 * s + c1) * s + c2) * s + c3
+    if not with_slope:
+        return value
+    return value, (3.0 * c0 * s + 2.0 * c1) * s + c2
+
+
 def spline_rows(
     coefficients: Any,
     rows: Any,
@@ -115,18 +149,7 @@ def spline_rows(
     grid the first/last polynomial piece is extrapolated, like ASE.  Returns
     the value, or ``(value, d value / d x)`` when ``with_slope`` is set.
     """
-    coefficients = _prepare(coefficients, x, infer_backend(x))
-    k, f = _segment(x, coefficients.shape[1], x0, dx)
-    s = f * dx
-    # One flat offset, then four 1-D gathers: much cheaper than four
-    # multi-axis gathers (or one (..., 4) gather) and the same values.
-    flat = do("reshape", coefficients, (-1,))
-    base = (rows * coefficients.shape[1] + k) * 4
-    c0 = flat[base]
-    c1 = flat[base + 1]
-    c2 = flat[base + 2]
-    c3 = flat[base + 3]
-    value = ((c0 * s + c1) * s + c2) * s + c3
-    if not with_slope:
-        return value
-    return value, (3.0 * c0 * s + 2.0 * c1) * s + c2
+    if type(coefficients) is not type(x):
+        coefficients = _prepare(coefficients, x, infer_backend(x))
+    k, s = spline_segment(coefficients.shape[1], x, x0, dx)
+    return spline_rows_at(coefficients, rows, k, s, with_slope=with_slope)

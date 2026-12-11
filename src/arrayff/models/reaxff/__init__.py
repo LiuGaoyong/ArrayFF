@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from arrayff.models.reaxff._torch import ReaxFFTorch
 
 from arrayff.models.reaxff.model import KCAL, TERMS, ReaxFF
 

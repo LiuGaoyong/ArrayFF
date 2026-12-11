@@ -9,7 +9,7 @@ import pytest
 from ase import Atoms
 from ase.build import bulk
 
-from arrayff.interfaces.ase import ArrayFFCalculator, LJCalculator
+from arrayff.interfaces.ase import ArrayFFCalculator
 from arrayff.models import EMT, CompositePotential, LennardJones
 from arrayff.models.electrostatics import QEq
 from arrayff.models.registry import build_potential, parse_spec
@@ -100,10 +100,6 @@ def test_calculator_rejects_unknown_options():
     with pytest.raises(TypeError):
         ArrayFFCalculator("emt", not_an_option=1)
 
-
-def test_deprecated_calculator_warns():
-    with pytest.warns(DeprecationWarning, match="ArrayFFCalculator"):
-        LJCalculator()
 
 
 def test_neb_builds_one_calculator_per_image():

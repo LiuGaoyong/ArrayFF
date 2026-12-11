@@ -105,21 +105,24 @@ class _Columns:
             self.pair.append(table)
         self.pair.append(np.full(model.pair_coeff.shape[1], -1, np.int64))
         self.triple = []
-        for row, key in enumerate(model.triple_keys):
-            coeff = p.threebody[key][1]
-            free = [n - trim for n in coeff.shape]
-            table = np.full(model.triple_coeff.shape[1:], -1, dtype=np.int64)
-            symmetric = key[1] == key[2]
-            for a in range(max(free[0], 0)):
-                for b in range(max(free[1], 0)):
-                    if symmetric and b < a:
-                        continue
-                    for c in range(max(free[2], 0)):
-                        table[a, b, c] = len(labels)
-                        if symmetric:
-                            table[b, a, c] = len(labels)
-                        labels.append(("3b", key, a, b, c))
-            self.triple.append(table)
+        if model.triple_coeff is not None:
+            for row, key in enumerate(model.triple_keys):
+                coeff = p.threebody[key][1]
+                free = [n - trim for n in coeff.shape]
+                table = np.full(
+                    model.triple_coeff.shape[1:], -1, dtype=np.int64
+                )
+                symmetric = key[1] == key[2]
+                for a in range(max(free[0], 0)):
+                    for b in range(max(free[1], 0)):
+                        if symmetric and b < a:
+                            continue
+                        for c in range(max(free[2], 0)):
+                            table[a, b, c] = len(labels)
+                            if symmetric:
+                                table[b, a, c] = len(labels)
+                            labels.append(("3b", key, a, b, c))
+                self.triple.append(table)
         if model.triple_coeff is not None:
             self.triple.append(
                 np.full(model.triple_coeff.shape[1:], -1, dtype=np.int64)
@@ -181,6 +184,7 @@ def _structure(
     if want_forces or want_stress:
         grad = slope[:, :, None] * (vectors / r[:, None])[:, None, :]
         if want_forces:
+            assert forces is not None
             for axis in range(3):
                 _scatter(
                     forces, 3 * centre[:, None] + axis, cols, grad[..., axis]
@@ -192,6 +196,7 @@ def _structure(
                     -grad[..., axis],
                 )
         if want_stress:
+            assert virial is not None
             for p_, (a, b) in enumerate(_VOIGT):
                 _scatter(
                     virial,
@@ -221,6 +226,7 @@ def _structure(
         x1 = np.where(swap, r_ik, r_ij)
         x2 = np.where(swap, r_ij, r_ik)
         tables = model.triple_tables
+        assert tables is not None
         f1, b1, s1 = bspline_basis(x1, tables[0], trow, with_derivative=True)
         f2, b2, s2 = bspline_basis(x2, tables[1], trow, with_derivative=True)
         f3, b3, s3 = bspline_basis(r_jk, tables[2], trow, with_derivative=True)
@@ -246,6 +252,7 @@ def _structure(
             grad_ij = g_ij[..., None] * u_ij - g3[..., None] * u_jk
             grad_ik = g_ik[..., None] * u_ik + g3[..., None] * u_jk
             if want_forces:
+                assert forces is not None
                 for axis in range(3):
                     _scatter(
                         forces,
@@ -266,6 +273,7 @@ def _structure(
                         -grad_ik[..., axis],
                     )
             if want_stress:
+                assert virial is not None
                 for p_, (a, b) in enumerate(_VOIGT):
                     _scatter(
                         virial,
@@ -276,6 +284,7 @@ def _structure(
                     )
     stress = None
     if want_stress:
+        assert virial is not None
         stress = virial[:6] / atoms.get_volume()
     return energy, forces, stress
 
@@ -331,10 +340,17 @@ def _apply(model: UF3, labels: list[tuple], solution: np.ndarray) -> UF3:
                 coeff[b, a, c] = value
     return type(model)(
         parameters,
+        backend=model.backend,
+        dtype=model.dtype,
+        device=model.device,
         builder=model.builder,
         skin=model.skin,
         layout=model.layout,
         max_neighbors=model.max_neighbors,
+        max_triplets=model.max_triplets,
+        jit=model.jit,
+        method=model.method,
+        element_map=getattr(model, "_element_map", None),
     )
 
 
@@ -384,12 +400,14 @@ def ridge_fit(
         energy_weight * np.asarray(energies, dtype=float) / np.ravel(scale)
     )
     if use_forces:
+        assert forces is not None and matrix.forces is not None
         blocks.append(force_weight * matrix.forces)
         targets.append(
             force_weight
             * np.concatenate([np.asarray(f, float).reshape(-1) for f in forces])
         )
     if use_stress:
+        assert stresses is not None and matrix.stress is not None
         rows = [
             np.asarray(s, float)[tuple(np.array(_VOIGT).T)]
             for s, atoms in zip(stresses, structures)

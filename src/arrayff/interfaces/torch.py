@@ -367,17 +367,18 @@ class TorchModel(nn.Module):
         if stress and any(a.cell.rank != 3 for a in structures):
             raise ValueError("stress requires a fully periodic cell")
         offsets = np.concatenate(([0], np.cumsum([len(a) for a in structures])))
-        positions = torch.as_tensor(
-            np.concatenate([np.asarray(a.positions) for a in structures]),
-            dtype=self._placement.dtype,
-            device=self._placement.device,
-        )
         components = self.components
         needs_leaf = (forces or stress) and not all(
             hasattr(c, "forward_batch") or self._analytic(c, forces, stress)
             for c in components
         )
-        leaf = positions.requires_grad_(True) if needs_leaf else positions
+        leaf: torch.Tensor | None = None
+        if needs_leaf:
+            leaf = torch.as_tensor(
+                np.concatenate([np.asarray(a.positions) for a in structures]),
+                dtype=self._placement.dtype,
+                device=self._placement.device,
+            ).requires_grad_(True)
 
         want = ("energy",) + ("forces",) * forces + ("stress",) * stress
         energy_terms, force_terms, stress_terms = [], [], []
@@ -417,6 +418,15 @@ class TorchModel(nn.Module):
                     if produces:
                         charge_parts.append(out["charges"])
                     continue
+                if leaf is None:
+                    leaf = torch.as_tensor(
+                        np.concatenate(
+                            [np.asarray(a.positions) for a in structures]
+                        ),
+                        dtype=self._placement.dtype,
+                        device=self._placement.device,
+                    )
+                assert leaf is not None
                 system = system.replace(positions=leaf[start:stop])
                 if stress:
                     # Strain is a second leaf so that the single backward
@@ -477,7 +487,7 @@ class TorchModel(nn.Module):
                     autodiff_total,
                     inputs,
                     create_graph=self.training,
-                    retain_graph=True,
+                    retain_graph=self.training,
                 )
             )
             if forces:
@@ -490,7 +500,13 @@ class TorchModel(nn.Module):
                 stress_terms.append(torch.cat(sigma))
         if forces:
             total = (
-                sum(force_terms) if force_terms else torch.zeros_like(positions)
+                sum(force_terms)
+                if force_terms
+                else torch.zeros(
+                    (int(offsets[-1]), 3),
+                    dtype=self._placement.dtype,
+                    device=self._placement.device,
+                )
             )
             if position_gradient is not None:
                 total = total - position_gradient

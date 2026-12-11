@@ -69,12 +69,20 @@ class NeighborCache[T]:
             and self._key == key
             and self._positions is not None
         ):
+            tolerance = self.skin / 2.0 if self.skin > 0.0 else 0.0
+            delta = positions - self._positions
+            if len(delta) == 0:
+                return self._value
+            raw_disp = float(
+                np.sqrt(np.einsum("ij,ij->i", delta, delta).max())
+            )
+            if self._drift + raw_disp <= tolerance:
+                return self._value
             cell = np.asarray(atoms.cell.array, dtype=np.float64)
             periodic = np.asarray(atoms.pbc, dtype=bool)
             displacement, wrap = _displacement_and_wrap(
                 self._positions, positions, cell, periodic
             )
-            tolerance = self.skin / 2.0 if self.skin > 0.0 else 0.0
             if self._drift + displacement <= tolerance and _absorb_wrap(
                 self._value, wrap
             ):
@@ -188,12 +196,12 @@ def _absorb_wrap(value: Any, wrap: np.ndarray) -> bool:
     from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
 
     if isinstance(pairs, NeighborEdgeList):
-        if pairs.shift_x.dtype.kind not in "iu":
-            return False
         if not all(
             isinstance(array, np.ndarray)
             for array in (pairs.source, pairs.shift_x)
         ):
+            return False
+        if pairs.shift_x.dtype.kind not in "iu":
             return False
         source = np.asarray(pairs.source)
         target = np.asarray(pairs.target)

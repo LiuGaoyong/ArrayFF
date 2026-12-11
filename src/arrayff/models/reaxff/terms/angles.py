@@ -143,15 +143,18 @@ def valence_angles(
     exp_coa2 = do("exp", gp[GP.p_coa2] * state.delta_val[j])
     tot_i = state.total[angles.first] - boa_ij
     tot_k = state.total[angles.second] - boa_jk
-    coa_base = (
-        do("exp", -p_coa3 * tot_i**2)
-        * do("exp", -p_coa3 * tot_k**2)
-        * do("exp", -p_coa4 * (boa_ij - 1.5) ** 2)
-        * do("exp", -p_coa4 * (boa_jk - 1.5) ** 2)
-        / (1.0 + exp_coa2)
-    )
+    coa_base = do(
+        "exp",
+        -p_coa3 * (tot_i * tot_i + tot_k * tot_k)
+        - p_coa4 * ((boa_ij - 1.5) ** 2 + (boa_jk - 1.5) ** 2),
+    ) / (1.0 + exp_coa2)
 
     want = adjoint is not None
+    d_f9 = (
+        ratio_slope(exp_pen3, exp_pen4, gp[GP.p_pen3], gp[GP.p_pen4])
+        if want
+        else None
+    )
     zero = 0.0 * boa_ij
     g_boa_ij, g_boa_jk, g_theta = zero, zero, zero
     g_dboc, g_sbo2, g_delta, g_dval = zero, zero, zero, zero
@@ -223,12 +226,7 @@ def valence_angles(
         g_boa_jk = g_boa_jk + masked(
             penalty * (-2.0 * p_pen2 * (boa_jk - 2.0))
         )
-        g_delta = g_delta + masked(
-            entry["p_pen1"]
-            * pen_ij
-            * pen_jk
-            * ratio_slope(exp_pen3, exp_pen4, gp[GP.p_pen3], gp[GP.p_pen4])
-        )
+        g_delta = g_delta + masked(entry["p_pen1"] * pen_ij * pen_jk * d_f9)
 
         # Coalition.
         g_tot_i = g_tot_i + masked(coalition * (-2.0 * p_coa3 * tot_i))

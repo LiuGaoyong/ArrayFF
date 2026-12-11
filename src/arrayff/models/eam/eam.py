@@ -20,7 +20,12 @@ from typing import Any, ClassVar
 import numpy as np
 
 from arrayff.core.dispatch import do
-from arrayff.core.interp import spline_coefficients, spline_rows
+from arrayff.core.interp import (
+    spline_coefficients,
+    spline_rows,
+    spline_rows_at,
+    spline_segment,
+)
 from arrayff.core.system import System, graph_sum, graph_volume
 from arrayff.data import resolve_potential
 from arrayff.io.eam_setfl import EAMTable, read_setfl
@@ -120,24 +125,32 @@ class EAM(Potential[dict[str, Any]]):
             do("logical_and", view.r < self.cutoff, view.r > 0.0)
         )
         r_safe = do("where", inside, view.r, self.cutoff)
+        inv_r = 1.0 / r_safe
         pair_rows = species_i * params["size"] + species_j
-        spline = dict(with_slope=with_derivatives)
         dr = params["dr"]
+        k_r, s_r = spline_segment(params["rphi"].shape[1], r_safe, 0.0, dr)
 
         # phi_ab(r) = (r * phi)(r) / r
-        rphi = spline_rows(params["rphi"], pair_rows, r_safe, 0.0, dr, **spline)
-        density_j = spline_rows(
-            params["density"], species_j, r_safe, 0.0, dr, **spline
+        rphi = spline_rows_at(
+            params["rphi"], pair_rows, k_r, s_r, with_slope=with_derivatives
+        )
+        density_j = spline_rows_at(
+            params["density"], species_j, k_r, s_r, with_slope=with_derivatives
         )
         if with_derivatives:
             rphi, drphi = rphi
             density_j, density_slope_j = density_j
-        pair = do("where", inside, rphi / r_safe, 0.0)
+        pair = do("where", inside, rphi * inv_r, 0.0)
 
         # rho_i = sum_j rho_{a_j}(r_ij)
         density = view.to_atoms(do("where", inside, density_j, 0.0))
         embedding = spline_rows(
-            params["embedded"], species, density, 0.0, params["drho"], **spline
+            params["embedded"],
+            species,
+            density,
+            0.0,
+            params["drho"],
+            with_slope=with_derivatives,
         )
         if with_derivatives:
             embedding, d_embedded = embedding
@@ -146,16 +159,19 @@ class EAM(Potential[dict[str, Any]]):
             return energies, view, None
 
         # rho_{a_i}(r_ij) enters rho_j: F'_j pairs with the centre's density.
-        _, density_slope_i = spline_rows(
-            params["density"], species_i, r_safe, 0.0, dr, with_slope=True
-        )
-        dphi = drphi / r_safe - rphi / (r_safe * r_safe)  # type: ignore
+        if params["size"] == 1:
+            density_slope_i = density_slope_j  # type: ignore
+        else:
+            density_slope_i = spline_rows_at(
+                params["density"], species_i, k_r, s_r, slope_only=True
+            )
+        dphi = (drphi - rphi * inv_r) * inv_r  # type: ignore
         dE_dr = (
             dphi
             + view.gather_i(d_embedded) * density_slope_j  # type: ignore
             + view.gather_j(d_embedded) * density_slope_i  # type: ignore
         )
-        coefficient = do("where", inside, dE_dr / r_safe, 0.0)
+        coefficient = do("where", inside, dE_dr * inv_r, 0.0)
         return energies, view, coefficient
 
     def per_atom_energy(

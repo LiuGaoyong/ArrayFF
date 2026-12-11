@@ -133,7 +133,7 @@ def _tree_get_distance_pairs(
     if not isinstance(cell, Cell):
         cell = Cell.new(cell=cell)
     if pbc is None:
-        pbc = np.asarray(getattr(cell, "pbc", np.ones(3, dtype=bool)))
+        pbc = np.linalg.norm(np.asarray(cell, dtype=float), axis=1) > 0.0
     pbc = np.asarray(pbc, dtype=bool)
     if not pbc.any():
         source, target, dist = query(
@@ -219,7 +219,7 @@ def _pymatgen_get_distance_pairs(
     max_distance = float(max_distance)
     assert max_distance > 0
     if pbc is None:
-        pbc = np.asarray(getattr(cell, "pbc", np.ones(3, dtype=bool)))
+        pbc = np.linalg.norm(np.asarray(cell, dtype=float), axis=1) > 0.0
     pbc = np.asarray(pbc, dtype=bool)
 
     if not pbc.any():
@@ -258,7 +258,7 @@ def _pymatgen_get_distance_pairs(
             np.ascontiguousarray(p2, dtype=float),
             r=max_distance,
             pbc=np.ascontiguousarray(pbc, dtype=np.int64),
-            lattice=np.ascontiguousarray(cell.array, dtype=float),
+            lattice=np.ascontiguousarray(np.asarray(cell, dtype=float)),
             tol=1e-8,
         )
         shift = np.asarray(shift, int)
@@ -269,7 +269,8 @@ def _pymatgen_get_distance_pairs(
         assert source.shape == (len(source),), "Impossible"
         assert target.shape == (len(target),), "Impossible"
         assert shift.shape == (len(source), 3), "Impossible"
-        assert source.max() < l1 and target.max() < l2
+        if len(source) > 0:
+            assert source.max() < l1 and target.max() < l2
         self_pair = (source == target) & (distance <= 1e-5)
         cond = np.logical_not(self_pair)  # exclude self pair
         return (
@@ -335,7 +336,7 @@ def distance_pairs(
     assert p1.shape[1] == p2.shape[1] == 3
     cell = Cell.new(cell)
     if pbc is None:
-        pbc = np.asarray(getattr(cell, "pbc", np.ones(3, dtype=bool)))
+        pbc = np.linalg.norm(np.asarray(cell, dtype=float), axis=1) > 0.0
     pbc = np.asarray(pbc, dtype=bool)
     if pbc.any() and not np.isfinite(cutoff):
         raise ValueError("cutoff must be finite for a periodic cell")
@@ -452,6 +453,7 @@ def _matscipy_neighbor_list(
             cutoff=float(cutoff),
             backend="scipy",
             cell=None,
+            pbc=a.pbc,
         )
 
 
@@ -577,7 +579,11 @@ def neighbor_list(
         if s not in quantities:
             quantities += s
 
-    if len(a) <= 1 and not np.asarray(a.pbc, dtype=bool).any():
+    if len(a) == 0 or (
+        len(a) == 1
+        and not self_interaction
+        and not np.asarray(a.pbc, dtype=bool).any()
+    ):
         empty: list[np.ndarray] = []
         for quantity in old_quantities:
             if quantity in ("i", "j"):
@@ -607,7 +613,7 @@ def neighbor_list(
     msg = "The {} backend is not supported for non-empty indices."
     if backend == "ase_kdtree":
         return _ase_neighbor_list_kdtree(
-            quantities=quantities,
+            quantities=old_quantities,
             a=a,
             cutoff=float(cutoff),
             indices=indices,

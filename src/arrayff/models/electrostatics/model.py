@@ -272,6 +272,8 @@ class Electrostatics(Potential[dict[str, Any]]):
     def _solve(self, matrix: Any, chi: Any) -> Any:
         if self.solver_method == "cg":
             return self._solve_cg(matrix, chi)
+        if self.solver_method == "minres":
+            return self._solve_minres_operator(lambda v: matrix @ v, chi)
         return self._solve_dense(matrix, chi)
 
     def _solve_dense(self, matrix: Any, chi: Any) -> Any:
@@ -292,6 +294,20 @@ class Electrostatics(Potential[dict[str, Any]]):
                 return y - lam * z
             except LinAlgError:
                 pass
+        elif self.backend == "torch" and not self._compiles:
+            import torch
+
+            if isinstance(matrix, torch.Tensor) and isinstance(
+                chi, torch.Tensor
+            ):
+                chol, info = torch.linalg.cholesky_ex(matrix)
+                if int(info.item()) == 0:
+                    ones = torch.ones_like(chi)
+                    rhs_mat = torch.stack((-chi, ones), dim=1)
+                    sol = torch.cholesky_solve(rhs_mat, chol)
+                    y, z = sol[:, 0], sol[:, 1]
+                    lam = (y.sum() - self.charge_model.q_total) / z.sum()
+                    return y - lam * z
         top = do(
             "concatenate", [matrix, do("ones", (n, 1), like=matrix)], axis=1
         )
@@ -329,8 +345,14 @@ class Electrostatics(Potential[dict[str, Any]]):
             squared = do("sum", residual * residual)
             if float(np.asarray(to_numpy(squared))) < 1e-24:
                 break
+            rho_val = float(np.asarray(to_numpy(rho)))
+            if abs(rho_val) < 1e-30:
+                break
             curvature = matvec(direction)
-            alpha = rho / do("sum", direction * curvature)
+            denom = do("sum", direction * curvature)
+            if abs(float(np.asarray(to_numpy(denom)))) < 1e-30:
+                break
+            alpha = rho / denom
             solution = solution + alpha * direction
             residual = residual - alpha * curvature
             step = residual / diag
@@ -380,18 +402,19 @@ class Electrostatics(Potential[dict[str, Any]]):
             x = do("zeros", (n + 1,), like=rhs)
 
         r = rhs - aug_mv(x)
-        beta1 = float(np.asarray(to_numpy(do("sqrt", do("sum", r * r)))))
+        beta1_t = do("sqrt", do("sum", r * r))
+        beta1 = float(np.asarray(to_numpy(beta1_t)))
         if beta1 < 1e-13:
             return x[:n]
 
         v_prev = do("zeros", (n + 1,), like=rhs)
-        v = r / beta1
+        v = r / beta1_t
         w_prev = do("zeros", (n + 1,), like=rhs)
         w = do("zeros", (n + 1,), like=rhs)
         gamma_old, sigma_old = 1.0, 0.0
         gamma, sigma = 1.0, 0.0
-        beta_prev = 0.0
-        eta = beta1
+        beta_prev: Any = 0.0
+        eta: Any = beta1_t
         tol = 1e-12 * max(1.0, beta1)
         limit = max(2 * (n + 1), 1)
         for _ in range(limit):

@@ -40,18 +40,13 @@ __all__ = [
     "UF3",
     "UF3Torch",  # type: ignore
     "ArrayFFCalculator",  # type: ignore
-    "CompositePotential",  # type: ignore
-    "EAMCalculator",  # type: ignore
+    "CompositePotential",
     "EAMTorch",  # type: ignore
-    "EMTCalculator",  # type: ignore
     "EMTTorch",  # type: ignore
-    "LJ93Calculator",  # type: ignore
     "LJ93Torch",  # type: ignore
-    "LJCalculator",  # type: ignore
     "LJTorch",  # type: ignore
     "LennardJones",
     "Morse",
-    "MorseCalculator",  # type: ignore
     "MorseTorch",  # type: ignore
     "PairwiseTorch",  # type: ignore
     "Potential",
@@ -65,11 +60,6 @@ __all__ = [
 
 _LAZY: dict[str, str] = {
     "ArrayFFCalculator": "arrayff.interfaces.ase",
-    "LJCalculator": "arrayff.interfaces.ase",
-    "MorseCalculator": "arrayff.interfaces.ase",
-    "LJ93Calculator": "arrayff.interfaces.ase",
-    "EMTCalculator": "arrayff.interfaces.ase",
-    "EAMCalculator": "arrayff.interfaces.ase",
     "LJTorch": "arrayff.models.pairwise._torch",
     "MorseTorch": "arrayff.models.pairwise._torch",
     "LJ93Torch": "arrayff.models.pairwise._torch",

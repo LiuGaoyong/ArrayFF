@@ -112,7 +112,7 @@ def read_ffield(path: str | pathlib.Path) -> ReaxFFParameters:
     atoms: dict[str, dict[str, float]] = {}
     for _ in range(n_atoms):
         first = take().split()
-        symbol = first[0]
+        elem_symbol = first[0]
         values = [float(x) for x in first[1:9]]
         for _ in range(3):
             values += _values(take(), 8)
@@ -123,8 +123,8 @@ def read_ffield(path: str | pathlib.Path) -> ReaxFFParameters:
         }
         if record["mass"] < 21.0:
             record["valency_val"] = record["valency_boc"]
-        elements.append(symbol)
-        atoms[symbol] = record
+        elements.append(elem_symbol)
+        atoms[elem_symbol] = record
 
     def known(*indices: str) -> bool:
         # LAMMPS silently skips entries that refer to undefined elements.

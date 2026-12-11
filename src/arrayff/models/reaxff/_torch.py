@@ -337,8 +337,11 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
 
     def _refresh_reach(self) -> None:
         """Grow the table reach (and drop cached tables) when needed."""
+        reach_sections = ("general", "atom", "bond", "offdiag")
         key = tuple(
-            (p.data_ptr(), p._version) for p in self.ffield_params.values()
+            (self.ffield_params[s].data_ptr(), self.ffield_params[s]._version)
+            for s in reach_sections
+            if s in self.ffield_params
         )
         if key == self._reach_key:
             return

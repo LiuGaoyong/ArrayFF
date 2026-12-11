@@ -47,11 +47,21 @@ def evaluate_model(
     model.eval()
     collected: dict[str, list[np.ndarray]] = {}
     loss_total, count = 0.0, 0
+    want_f = float(active_weights.get("forces", 0.0)) > 0.0
+    want_s = float(active_weights.get("stress", 0.0)) > 0.0
+    needs_grad = (want_f or want_s) and not all(
+        (
+            not hasattr(c, "forward_batch")
+            and model._analytic(c, want_f, want_s)
+        )
+        for c in model.components
+    )
+    grad_ctx = torch.enable_grad if needs_grad else torch.no_grad
     ctx = ema.average_parameters(model) if ema is not None else nullcontext()
     with ctx:
         for start in range(0, len(structures), batch_size):
             batch = structures[start : start + batch_size]
-            with torch.enable_grad():  # autodiff forces need a graph
+            with grad_ctx():
                 out = predict_batch(model, batch, active_weights)
             residuals = compute_residuals(
                 out, batch, device, per_atom_energy=per_atom

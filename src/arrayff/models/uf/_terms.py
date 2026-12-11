@@ -93,11 +93,27 @@ def two_body(
     first, basis, slope = bspline_basis(
         r, params["pair_knots"], rows, with_derivative=with_derivative
     )
-    coeff = params["pair_coeff"][rows[..., None], _four(first)]
-    value = do("where", inside, do("sum", coeff * basis, axis=-1), 0.0)
+    pair_coeff = params["pair_coeff"]
+    flat = do("reshape", pair_coeff, (-1,))
+    base = rows * pair_coeff.shape[1] + first
+    c0, c1, c2, c3 = flat[base], flat[base + 1], flat[base + 2], flat[base + 3]
+    value = do(
+        "where",
+        inside,
+        c0 * basis[..., 0]
+        + c1 * basis[..., 1]
+        + c2 * basis[..., 2]
+        + c3 * basis[..., 3],
+        0.0,
+    )
     coefficient = None
     if with_derivative:
-        derivative = do("sum", coeff * slope, axis=-1)
+        derivative = (
+            c0 * slope[..., 0]
+            + c1 * slope[..., 1]
+            + c2 * slope[..., 2]
+            + c3 * slope[..., 3]
+        )
         # Both directions of a pair carry V(r): the pair force uses 2 V'.
         coefficient = do("where", inside, 2.0 * derivative / r, 0.0)
     return TwoBody(view, value, coefficient)
@@ -143,9 +159,16 @@ def three_body(
 
     sq_jk = do("sum", d_jk * d_jk, axis=-1)
     if mask is not None:
-        sq_jk = do("where", mask, sq_jk, 1.0)
-        r_ij = do("where", mask, r_ij, 1.0)
-        r_ik = do("where", mask, r_ik, 1.0)
+        valid_jk = do("logical_and", mask, sq_jk > 0.0)
+        valid_ij = do("logical_and", mask, r_ij > 0.0)
+        valid_ik = do("logical_and", mask, r_ik > 0.0)
+    else:
+        valid_jk = sq_jk > 0.0
+        valid_ij = r_ij > 0.0
+        valid_ik = r_ik > 0.0
+    sq_jk = do("where", valid_jk, sq_jk, 1.0)
+    r_ij = do("where", valid_ij, r_ij, 1.0)
+    r_ik = do("where", valid_ik, r_ik, 1.0)
     r_jk = do("sqrt", sq_jk)
 
     species = system.species
@@ -221,25 +244,32 @@ def three_body(
     cell_idx = ((rows * s1_n + f1) * s2_n + f2) * s3_n + f3
     coeff_16x4 = params["triple_cells"][cell_idx]
 
-    # Factored 3D contraction: (T,16,4)@(T,4,1) -> (T,4,4) -> (T,4) -> (T,)
-    m_b3 = do(
-        "reshape", do("matmul", coeff_16x4, b3[:, :, None]), (-1, 4, 4)
-    )
-    v_a = do("reshape", do("matmul", m_b3, b2[:, :, None]), (-1, 4))
-    value = do("sum", v_a * b1, axis=-1)
-    if mask is not None:
-        value = do("where", mask, value, 0.0)
+    # Factored 3D contraction: fuse b3/s3 and b2/s2 when derivatives are needed
+    # so the (T, 16, 4) coefficient table is streamed only once.
     if not with_derivative:
+        m_b3 = do(
+            "reshape", do("matmul", coeff_16x4, b3[:, :, None]), (-1, 4, 4)
+        )
+        v_a = do("reshape", do("matmul", m_b3, b2[:, :, None]), (-1, 4))
+        value = do("sum", v_a * b1, axis=-1)
+        if mask is not None:
+            value = do("where", mask, value, 0.0)
         return ThreeBody(
             value, None, None, d_ij, d_ik, center, first_atom, second_atom
         )
 
+    bs3 = do("stack", [b3, s3], axis=-1)
+    m_bs3 = do("reshape", do("matmul", coeff_16x4, bs3), (-1, 4, 4, 2))
+    m_b3, m_s3 = m_bs3[..., 0], m_bs3[..., 1]
+    bs2 = do("stack", [b2, s2], axis=-1)
+    v_bs2 = do("matmul", m_b3, bs2)
+    v_a, v_a_s2 = v_bs2[..., 0], v_bs2[..., 1]
+    value = do("sum", v_a * b1, axis=-1)
+    if mask is not None:
+        value = do("where", mask, value, 0.0)
+
     g1 = do("sum", v_a * s1, axis=-1)
-    v_a_s2 = do("reshape", do("matmul", m_b3, s2[:, :, None]), (-1, 4))
     g2 = do("sum", v_a_s2 * b1, axis=-1)
-    m_s3 = do(
-        "reshape", do("matmul", coeff_16x4, s3[:, :, None]), (-1, 4, 4)
-    )
     v_a_s3 = do("reshape", do("matmul", m_s3, b2[:, :, None]), (-1, 4))
     g3 = do("sum", v_a_s3 * b1, axis=-1)
 
@@ -248,9 +278,27 @@ def three_body(
         g_ik = do("where", swap, g1, g2)
     else:
         g_ij, g_ik = g1, g2
-    unit_jk = g3[:, None] * d_jk / r_jk[:, None]
-    grad_ij = g_ij[:, None] * d_ij / r_ij[:, None] - unit_jk
-    grad_ik = g_ik[:, None] * d_ik / r_ik[:, None] + unit_jk
+    unit_jk = do(
+        "where", valid_jk[:, None], g3[:, None] * d_jk / r_jk[:, None], 0.0
+    )
+    grad_ij = (
+        do(
+            "where",
+            valid_ij[:, None],
+            g_ij[:, None] * d_ij / r_ij[:, None],
+            0.0,
+        )
+        - unit_jk
+    )
+    grad_ik = (
+        do(
+            "where",
+            valid_ik[:, None],
+            g_ik[:, None] * d_ik / r_ik[:, None],
+            0.0,
+        )
+        + unit_jk
+    )
     if mask is not None:
         grad_ij = do("where", mask[:, None], grad_ij, 0.0)
         grad_ik = do("where", mask[:, None], grad_ik, 0.0)

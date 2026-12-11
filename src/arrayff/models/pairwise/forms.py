@@ -73,6 +73,12 @@ class PairForm(abc.ABC):
     def d_energy_dr(self, r: Any, params: dict[str, Any]) -> Any:
         """Return the analytic derivative ``d energy / d r``."""
 
+    def energy_and_derivative(
+        self, r: Any, params: dict[str, Any]
+    ) -> tuple[Any, Any]:
+        """Return ``(energy, d energy / d r)`` together."""
+        return self.energy(r, params), self.d_energy_dr(r, params)
+
     def cutoff_energy(self, rc: Any, params: dict[str, Any]) -> Any:
         """Energy at the cutoff, used for the shifted convention."""
         return self.energy(rc, params)
@@ -102,24 +108,38 @@ class GeneralizedLJ(PairForm):
         self.n = int(n)
         self.name = f"lj{m}-{n}"
 
+    def _powers(self, x: Any) -> tuple[Any, Any]:
+        if self.m == 12 and self.n == 6:
+            x2 = x * x
+            x6 = x2 * x2 * x2
+            return x6 * x6, x6
+        if self.m == 9 and self.n == 3:
+            x3 = x * x * x
+            return x3 * x3 * x3, x3
+        return x**self.m, x**self.n
+
     def energy(self, r: Any, params: dict[str, Any]) -> Any:
-        x = params["r0"] / r
+        xm, xn = self._powers(params["r0"] / r)
         prefactor = params["depth"]
         return prefactor * (
-            (self.n / (self.m - self.n)) * x**self.m
-            - (self.m / (self.m - self.n)) * x**self.n
+            (self.n / (self.m - self.n)) * xm
+            - (self.m / (self.m - self.n)) * xn
         )
 
     def d_energy_dr(self, r: Any, params: dict[str, Any]) -> Any:
-        x = params["r0"] / r
-        prefactor = params["depth"]
+        xm, xn = self._powers(params["r0"] / r)
         factor = self.m * self.n / (self.m - self.n)
-        return (
-            -prefactor
-            * (params["r0"] / (r * r))
-            * factor
-            * (x ** (self.m - 1) - x ** (self.n - 1))
-        )
+        return -params["depth"] * factor * (xm - xn) / r
+
+    def energy_and_derivative(
+        self, r: Any, params: dict[str, Any]
+    ) -> tuple[Any, Any]:
+        xm, xn = self._powers(params["r0"] / r)
+        depth = params["depth"]
+        inv_diff = 1.0 / (self.m - self.n)
+        val = depth * ((self.n * inv_diff) * xm - (self.m * inv_diff) * xn)
+        deriv = -depth * (self.m * self.n * inv_diff) * (xm - xn) / r
+        return val, deriv
 
 
 class Morse(PairForm):
@@ -145,3 +165,13 @@ class Morse(PairForm):
             * params["depth"]
             * (exponent - exponent * exponent)
         )
+
+    def energy_and_derivative(
+        self, r: Any, params: dict[str, Any]
+    ) -> tuple[Any, Any]:
+        exponent = do("exp", -params["a"] * (r - params["r0"]))
+        exp2 = exponent * exponent
+        depth = params["depth"]
+        val = depth * (exp2 - 2.0 * exponent)
+        deriv = 2.0 * params["a"] * depth * (exponent - exp2)
+        return val, deriv

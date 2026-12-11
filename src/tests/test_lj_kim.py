@@ -15,7 +15,7 @@ from ase.collections.collection import Collection
 from numpy.typing import ArrayLike
 
 from arrayff.models import LennardJones
-from arrayff.models.pairwise.calculator import LJCalculator
+from arrayff import ArrayFFCalculator
 from arrayff.models.pairwise.lj_kim import KIM_LJ_PARAMETERS
 
 dct_collection: dict[str, Collection] = {
@@ -87,7 +87,7 @@ class Test_LJ_KIM:
     )
     def test_spe(self, col_name: str, atoms_name: str) -> None:
         atoms: Atoms = dct_collection[col_name][atoms_name]
-        atoms.calc = LJCalculator()
+        atoms.calc = ArrayFFCalculator("lj")
         atoms.get_potential_energy()
         atoms.get_forces()
         if atoms.cell is not None:

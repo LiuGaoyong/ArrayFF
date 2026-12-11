@@ -148,7 +148,7 @@ def _train(args: argparse.Namespace) -> int:
 
 
 def _evaluate(args: argparse.Namespace) -> int:
-    from arrayff.cli.training import (
+    from arrayff.train import (
         evaluate_model,
         load_structures,
         model_from_checkpoint,
@@ -168,8 +168,8 @@ def _evaluate(args: argparse.Namespace) -> int:
 
 
 def _export(args: argparse.Namespace) -> int:
-    from arrayff.cli.training import model_from_checkpoint
     from arrayff.io.export import export
+    from arrayff.train import model_from_checkpoint
 
     model, _ = model_from_checkpoint(args.checkpoint)
     for path in export(model, _export_path(args.out)):

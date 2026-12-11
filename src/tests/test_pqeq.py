@@ -582,7 +582,11 @@ def test_relax_trial_matches_full_rebuild():
             assert energy == pytest.approx(ref_energy, abs=1e-11)
             np.testing.assert_allclose(charges, ref_charges, atol=1e-11)
             np.testing.assert_allclose(gradient, ref_gradient, atol=1e-10)
-            np.testing.assert_allclose(hessian, ref_hessian, rtol=1e-12)
+            np.testing.assert_allclose(
+                hessian[:, None, None] * np.eye(3)[None],
+                ref_hessian,
+                rtol=1e-12,
+            )
 
 
 def test_relax_trial_rows_follow_table_rebuild():

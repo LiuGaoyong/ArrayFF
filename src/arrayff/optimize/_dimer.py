@@ -121,7 +121,7 @@ def call_dimer(
             for _ in range(max_steps):
                 _trajectory_record(container=data, object=dim_rlx)
                 converged = dim_rlx.run(fmax=fmax, steps=1)
-                if np.any(np.isinf(data[-1].positions)):
+                if np.any(np.isinf(atoms.positions)):
                     raise RuntimeError(_ERR_MSG)
                 if np.any(np.isnan(atoms.positions)):
                     raise RuntimeError(_ERR_MSG)

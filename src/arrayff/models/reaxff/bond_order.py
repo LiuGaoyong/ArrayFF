@@ -179,6 +179,7 @@ def bond_state(
     params: dict[str, Any],
     *,
     bond_cut: float,
+    keep: bool = True,
 ) -> BondState:
     atom, pair, gp = params["atom"], params["pair"], params["gp"]
     species = system.species
@@ -198,7 +199,8 @@ def bond_state(
         ratio = r / do("where", has, pair[r0][si, sj], 1.0)
         power, scale = pair[p2][si, sj], pair[p1][si, sj]
         scaled = scale * ratio**power
-        slopes.append(do("where", has, scaled * power / r, 0.0))
+        if keep:
+            slopes.append(do("where", has, scaled * power / r, 0.0))
         return do("where", has, do("exp", scaled), 0.0)
 
     raw_s = (1.0 + bo_cut) * term("has_sigma", "r_s", "p_bo1", "p_bo2")
@@ -219,9 +221,12 @@ def bond_state(
     dpi, dpj = deltap[source], deltap[target]
     val_i, val_j = atom["valency"][si], atom["valency"][sj]
     e1i, e1j = do("exp", -p_boc1 * dpi), do("exp", -p_boc1 * dpj)
-    e2i, e2j = do("exp", -p_boc2 * dpi), do("exp", -p_boc2 * dpj)
+    a_i, a_j = -p_boc2 * dpi, -p_boc2 * dpj
+    a_max = do("maximum", a_i, a_j)
+    e2i_s = do("exp", a_i - a_max)
+    e2j_s = do("exp", a_j - a_max)
     f2 = e1i + e1j
-    f3 = -1.0 / p_boc2 * do("log", 0.5 * (e2i + e2j))
+    f3 = -1.0 / p_boc2 * (a_max + do("log", 0.5 * (e2i_s + e2j_s)))
     f1 = 0.5 * (
         (val_i + f2) / (val_i + f2 + f3) + (val_j + f2) / (val_j + f2 + f3)
     )
@@ -264,23 +269,27 @@ def bond_state(
     delta_lp = nlp_opt - nlp
     heavy = atom["heavy"][species]
     delta_lp_temp = do("where", heavy, 0.0 * nlp, delta_lp)
-    parts = {
-        "raw_s": raw_s,
-        "raw_pi": raw_pi,
-        "raw_pi2": raw_pi2,
-        "bonded": bonded,
-        "bo_p": bo_p,
-        "bo_pi_p": bo_pi_p,
-        "bo_pi2_p": bo_pi2_p,
-        "f1": f1,
-        "f4": f4,
-        "f5": f5,
-        "f45": f45,
-        "explp1": explp1,
-        "kept": (raw_bo, raw_bo_s, raw_bo_pi, raw_bo_pi2),
-        "slopes": slopes,
-        "overcoordination": (e1i, e1j, e2i, e2j, f2, f3),
-    }
+    parts: dict[str, Any] = (
+        {
+            "raw_s": raw_s,
+            "raw_pi": raw_pi,
+            "raw_pi2": raw_pi2,
+            "bonded": bonded,
+            "bo_p": bo_p,
+            "bo_pi_p": bo_pi_p,
+            "bo_pi2_p": bo_pi2_p,
+            "f1": f1,
+            "f4": f4,
+            "f5": f5,
+            "f45": f45,
+            "explp1": explp1,
+            "kept": (raw_bo, raw_bo_s, raw_bo_pi, raw_bo_pi2),
+            "slopes": slopes,
+            "overcoordination": (e1i, e1j, e2i_s, e2j_s, f2, f3),
+        }
+        if keep
+        else {}
+    )
     return BondState(
         vectors=vectors,
         r=r,

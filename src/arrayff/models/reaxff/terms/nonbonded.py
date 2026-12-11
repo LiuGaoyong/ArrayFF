@@ -154,8 +154,8 @@ def van_der_waals(
     else:
         fn13 = r
         dfn13 = 1.0
-    exp1 = do("exp", alpha * (1.0 - fn13 / r_vdw))
     exp2 = do("exp", 0.5 * alpha * (1.0 - fn13 / r_vdw))
+    exp1 = exp2 * exp2
     depth = pair["D"][si, sj]
     energy = depth * (exp1 - 2.0 * exp2)
     slope = -depth * alpha / r_vdw * (exp1 - exp2) * dfn13
@@ -189,7 +189,7 @@ def coulomb(
     qq = view.gather_i(charges) * view.gather_j(charges)
     if adjoint is not None:
         adjoint.add("edge_r", 0.5 * C_ELE * qq * shielded_slope(kernel))
-    return 0.5 * C_ELE * do("sum", qq * kernel.taper / kernel.denominator)
+    return 0.5 * C_ELE * do("sum", qq * kernel.phi)
 
 
 def polarization(system: System, params: dict[str, Any], charges: Any) -> Any:

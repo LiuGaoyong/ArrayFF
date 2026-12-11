@@ -115,6 +115,10 @@ class LennardJones(PairwisePotential):
             return self.cutoff
 
     def element_parameters(self, elements: np.ndarray) -> PairParameters:
+        key = tuple(int(z) for z in elements)
+        cached = self._param_cache.get(key)
+        if cached is not None:
+            return cached
         if self.kim:
             try:
                 rows = [KIM_LJ_PARAMETERS[int(z)] for z in elements]
@@ -136,7 +140,7 @@ class LennardJones(PairwisePotential):
             raise ValueError("epsilon must be non-negative")
 
         values = {"r0": SIGMA_TO_R0 * sigma, "depth": epsilon}
-        return PairParameters(
+        params = PairParameters(
             elements=np.asarray(elements, dtype=np.int64),
             values={
                 name: self._to_backend(value)
@@ -145,3 +149,5 @@ class LennardJones(PairwisePotential):
             mixing=self.mixing,
             cutoff=None if cutoff is None else self._to_backend(cutoff),
         )
+        self._param_cache[key] = params
+        return params

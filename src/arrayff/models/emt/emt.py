@@ -277,15 +277,16 @@ class EMT(Potential[dict[str, Any]]):
         chi = params["n0"][species_j] / params["n0"][species_i]
 
         r = view.r
-        inside = view.valid(r < params["cutoff"])
-        weight = 1.0 / (1.0 + do("exp", params["acut"] * (r - params["rc"])))
+        inside = view.valid(do("logical_and", r < params["cutoff"], r > 0.0))
+        r_safe = do("where", inside, r, params["rc"])
+        weight = 1.0 / (
+            1.0 + do("exp", params["acut"] * (r_safe - params["rc"]))
+        )
         weight = do("where", inside, weight, 0.0)
 
-        exp_eta_j = do("exp", -eta2_j * (r - beta * s0_j))
+        exp_eta_j = do("exp", -eta2_j * (r_safe - beta * s0_j))
         sigma1 = view.to_atoms(exp_eta_j * chi * weight)
-        has_neighbor = (
-            view.to_atoms(do("where", inside, r * 0.0 + 1.0, 0.0)) > 0
-        )
+        has_neighbor = sigma1 > 0.0
         sigma1_safe = do("where", has_neighbor, sigma1, 1.0)
         eta2 = params["eta2"][species]
         ds = -do("log", sigma1_safe * params["inv12gamma1"][species]) / (
@@ -300,41 +301,52 @@ class EMT(Potential[dict[str, Any]]):
         e_embedding = e0 * (1.0 + lam * ds) * exp_lam + 6.0 * v0 * exp_kappa
 
         nhalf = params["neghalfv0overgamma2"][species]
+        single_species = len(params["s0"]) == 1
         es = (
             view.gather_i(nhalf)
-            * do("exp", -kappa_j * (r / beta - s0_j))
+            * do("exp", -kappa_j * (r_safe / beta - s0_j))
             * chi
             * weight
         )
-        eo = (
-            view.gather_j(nhalf)
-            * do("exp", -kappa_i * (r / beta - s0_i))
-            / chi
-            * weight
-        )
-        e_pair = 0.5 * view.to_atoms(es + eo)
+        if single_species:
+            eo = es
+            e_pair = view.to_atoms(es)
+        else:
+            eo = (
+                view.gather_j(nhalf)
+                * do("exp", -kappa_i * (r_safe / beta - s0_i))
+                / chi
+                * weight
+            )
+            e_pair = 0.5 * view.to_atoms(es + eo)
 
         energies = do("where", has_neighbor, e_embedding + e_pair - e0, -e0)
         if not with_derivatives:
             return energies, view, None
 
         dw_dr_over_w = do("where", inside, params["acut"] * (weight - 1.0), 0.0)
-        exp_eta_i = do("exp", -eta2_i * (r - beta * s0_i))
         dsigma1s = exp_eta_j * chi * weight * (dw_dr_over_w - eta2_j)
-        dsigma1o = exp_eta_i / chi * weight * (dw_dr_over_w - eta2_i)
+        if single_species:
+            dsigma1o = dsigma1s
+        else:
+            exp_eta_i = do("exp", -eta2_i * (r_safe - beta * s0_i))
+            dsigma1o = exp_eta_i / chi * weight * (dw_dr_over_w - eta2_i)
         dE_dds = -e0 * lam * lam * ds * exp_lam - 6.0 * v0 * kappa * exp_kappa
         dE_dsigma1 = dE_dds / (-beta * eta2 * sigma1_safe)
         embedding_derivative = (
             view.gather_i(dE_dsigma1) * dsigma1s
             + view.gather_j(dE_dsigma1) * dsigma1o
         )
-        pair_derivative = es * (dw_dr_over_w - kappa_j / beta) + eo * (
-            dw_dr_over_w - kappa_i / beta
-        )
+        if single_species:
+            pair_derivative = 2.0 * es * (dw_dr_over_w - kappa_j / beta)
+        else:
+            pair_derivative = es * (dw_dr_over_w - kappa_j / beta) + eo * (
+                dw_dr_over_w - kappa_i / beta
+            )
         derivative = do(
             "where", inside, embedding_derivative + pair_derivative, 0.0
         )
-        coefficient = do("where", inside, derivative / r, 0.0)
+        coefficient = do("where", inside, derivative / r_safe, 0.0)
         return energies, view, coefficient
 
     def per_atom_energy(

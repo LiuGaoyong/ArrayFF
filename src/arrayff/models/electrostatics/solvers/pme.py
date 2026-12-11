@@ -387,24 +387,15 @@ class PMESolver(CoulombSolver):
         if want_forces:
             phi_flat = do("reshape", phi_grid, (-1,))
             phi_64 = do("reshape", phi_flat[flat_idx], (-1, 4, 4, 4))
-            dwx3 = (
-                dwx[:, :, None, None]
-                * wy[:, None, :, None]
-                * wz[:, None, None, :]
-            )
-            dwy3 = (
-                wx[:, :, None, None]
-                * dwy[:, None, :, None]
-                * wz[:, None, None, :]
-            )
-            dwz3 = (
-                wx[:, :, None, None]
-                * wy[:, None, :, None]
-                * dwz[:, None, None, :]
-            )
-            fx_u = -q * float(nx) * do("sum", dwx3 * phi_64, axis=(1, 2, 3))
-            fy_u = -q * float(ny) * do("sum", dwy3 * phi_64, axis=(1, 2, 3))
-            fz_u = -q * float(nz) * do("sum", dwz3 * phi_64, axis=(1, 2, 3))
+            # Separable contractions avoid materializing three (N, 4, 4, 4)
+            # derivative weight tensors.
+            p_xy = do("einsum", "nijk,nk->nij", phi_64, wz)
+            p_x = do("einsum", "nij,nj->ni", p_xy, wy)
+            fx_u = -q * float(nx) * do("sum", p_x * dwx, axis=-1)
+            p_y = do("einsum", "nij,ni->nj", p_xy, wx)
+            fy_u = -q * float(ny) * do("sum", p_y * dwy, axis=-1)
+            p_z = do("einsum", "nijk,ni,nj->nk", phi_64, wx, wy)
+            fz_u = -q * float(nz) * do("sum", p_z * dwz, axis=-1)
             f_frac = do("stack", [fx_u, fy_u, fz_u], axis=-1)
             forces = do("matmul", f_frac, do("transpose", inv_cell))
         virial = None

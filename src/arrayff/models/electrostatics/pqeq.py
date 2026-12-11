@@ -93,10 +93,10 @@ _LBFGS_MEMORY = 8
 
 def _lbfgs_direction(
     gradient: np.ndarray,
-    hessian: np.ndarray,
+    stiffness: np.ndarray,
     history: list[tuple[np.ndarray, np.ndarray, float]],
 ) -> np.ndarray:
-    """L-BFGS two-loop step ``H^-1 g`` with a per-atom 3x3 ``H0``.
+    """L-BFGS two-loop step ``H^-1 g`` with per-atom diagonal ``H0 = k I_3``.
 
     ``history`` holds ``(s, y, 1 / (s . y))`` pairs, oldest first.  With an
     empty history this is the preconditioned Newton step.
@@ -107,7 +107,7 @@ def _lbfgs_direction(
         a = rho * float(s @ r)
         alphas.append(a)
         r -= a * y
-    r = np.linalg.solve(hessian, r.reshape(-1, 3)[..., None])[..., 0].ravel()
+    r = (r.reshape(-1, 3) / stiffness[:, None]).ravel()
     for (s, y, rho), a in zip(history, reversed(alphas), strict=True):
         b = rho * float(y @ r)
         r += (a - b) * s
@@ -960,8 +960,7 @@ class PQEq(Potential[dict[str, Any]]):
         if self.field is not None:
             gradient = gradient + zeta[:, None] * self.field
         stiffness = np.maximum(spring + pair * second, 0.1 * spring)
-        hessian = stiffness[:, None, None] * np.eye(3)[None]
-        return energy, charges, gradient, hessian
+        return energy, charges, gradient, stiffness
 
     def relax(self, atoms: Atoms) -> tuple[np.ndarray, np.ndarray]:
         """Return ``(charges, shell displacements)`` at the joint minimum.
@@ -1074,44 +1073,77 @@ class PQEq(Potential[dict[str, Any]]):
         )
         return core_force - shell_gradient
 
-    def _stress(
-        self, atoms: Atoms, charges: np.ndarray, displacement: np.ndarray
-    ) -> np.ndarray:
-        """Closed-form stress at the relaxed charges and shells.
-
-        ``q`` is stationary under a strain-independent constraint and the
-        shell gradient vanishes, so ``dE/d strain`` is the virial at fixed
-        ``q`` and ``u`` (the displacement strains with the cell): the site
-        pair virial, the reciprocal-space virial, the own core-shell pair
-        and the spring.
-        """
-        if not np.asarray(atoms.pbc).all():
-            return np.zeros((1, 3, 3))
+    def _forces_and_stress(
+        self,
+        atoms: Atoms,
+        charges: np.ndarray,
+        displacement: np.ndarray,
+        *,
+        want_forces: bool,
+        want_stress: bool,
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Fused closed-form envelope forces and stress."""
+        periodic = bool(np.asarray(atoms.pbc).all())
+        need_stress = want_stress and periodic
+        if not want_forces and not need_stress:
+            return None, (np.zeros((1, 3, 3)) if want_stress else None)
         system, nbrs, kernel, params, solver = self._ghost(atoms, displacement)
         sites = self._site_charges(atoms, charges)
         view, _phi, dphi = solver.real_space(system, nbrs, kernel, params)
         product = view.gather_i(sites) * view.gather_j(sites)
         coefficient = self.ke * product * dphi / view.r
-        virial = np.asarray(to_numpy(view.virial(coefficient, system)))[0]
-        _, lattice = solver.lattice_derivatives(
-            sites, system, nbrs, want_forces=False, want_stress=True
+        lattice_f, lattice_v = solver.lattice_derivatives(
+            sites,
+            system,
+            nbrs,
+            want_forces=want_forces,
+            want_stress=need_stress,
         )
-        if lattice is not None:
-            virial = virial + self.ke * np.asarray(to_numpy(lattice))
         n = len(atoms)
-        _value, first, _ = self._intra(atoms, displacement, nbrs)
-        distance = np.linalg.norm(displacement, axis=1)
-        safe = np.where(distance > 1e-12, distance, 1.0)
-        pair = self.ke * sites[:n] * sites[n:] * first / safe
-        own = np.where(distance > 1e-12, pair, 0.0)
-        data = self._element_data(np.asarray(atoms.numbers))
-        spring = data["spring"][data["species"]]
-        weight = own + spring
-        virial = virial + np.einsum(
-            "n,ni,nj->ij", weight, displacement, displacement
+        forces: np.ndarray | None = None
+        if want_forces:
+            site_f = np.asarray(to_numpy(view.forces(coefficient)), dtype=float)
+            if lattice_f is not None:
+                site_f = site_f + self.ke * np.asarray(
+                    to_numpy(lattice_f), dtype=float
+                )
+            forces = site_f[:n] + site_f[n:]
+            if self.field is not None:
+                forces = forces + charges[:, None] * self.field
+        stress: np.ndarray | None = None
+        if want_stress:
+            if not periodic:
+                stress = np.zeros((1, 3, 3))
+            else:
+                virial = np.asarray(
+                    to_numpy(view.virial(coefficient, system))
+                )[0]
+                if lattice_v is not None:
+                    virial = virial + self.ke * np.asarray(to_numpy(lattice_v))
+                _value, first, _ = self._intra(atoms, displacement, nbrs)
+                distance = np.linalg.norm(displacement, axis=1)
+                safe = np.where(distance > 1e-12, distance, 1.0)
+                pair = self.ke * sites[:n] * sites[n:] * first / safe
+                own = np.where(distance > 1e-12, pair, 0.0)
+                data = self._element_data(np.asarray(atoms.numbers))
+                spring = data["spring"][data["species"]]
+                weight = own + spring
+                virial = virial + np.einsum(
+                    "n,ni,nj->ij", weight, displacement, displacement
+                )
+                virial = 0.5 * (virial + virial.T)
+                stress = (virial / float(atoms.get_volume())).reshape(1, 3, 3)
+        return forces, stress
+
+    def _stress(
+        self, atoms: Atoms, charges: np.ndarray, displacement: np.ndarray
+    ) -> np.ndarray:
+        """Closed-form stress at the relaxed charges and shells."""
+        _, stress = self._forces_and_stress(
+            atoms, charges, displacement, want_forces=False, want_stress=True
         )
-        virial = 0.5 * (virial + virial.T)
-        return (virial / float(atoms.get_volume())).reshape(1, 3, 3)
+        assert stress is not None
+        return stress
 
     def _strain_difference(
         self, atoms: Atoms, charges: np.ndarray, displacement: np.ndarray
@@ -1214,11 +1246,13 @@ class PQEq(Potential[dict[str, Any]]):
         )
         solver = self._direct if nbrs.reciprocal is None else self._ewald
         kernel = self._kernel(system.elements)
-        coulomb = solver.matrix(sites, nbrs, kernel, params)
         site_q = do("concatenate", [core_q, shell_q], axis=0)
-        energy = 0.5 * self.ke * do(
-            "sum", site_q * do("matmul", coulomb, site_q)
-        )
+        view, phi, _ = solver.real_space(sites, nbrs, kernel, params)
+        jq = view.to_atoms(phi * view.gather_j(site_q))
+        lattice_op = solver.lattice_operator(sites, nbrs)
+        if lattice_op is not None:
+            jq = jq + lattice_op[0](site_q)
+        energy = 0.5 * self.ke * do("sum", site_q * jq)
         own = self._own_coupling(system, nbrs, params)
         energy = energy + self.ke * do("sum", core_q * shell_q * own)
         energy = energy + do(
@@ -1276,14 +1310,17 @@ class PQEq(Potential[dict[str, Any]]):
         if "forces" not in want and "stress" not in want:
             return out
         atoms, charges, displacement = self._numpy_state(system, params)
-        if "forces" in want:
-            out["forces"] = self._to_backend(
-                self._core_forces(atoms, charges, displacement)
-            )
-        if "stress" in want:
-            out["stress"] = self._to_backend(
-                self._stress(atoms, charges, displacement)
-            )
+        forces, stress = self._forces_and_stress(
+            atoms,
+            charges,
+            displacement,
+            want_forces="forces" in want,
+            want_stress="stress" in want,
+        )
+        if forces is not None:
+            out["forces"] = self._to_backend(forces)
+        if stress is not None:
+            out["stress"] = self._to_backend(stress)
         return out
 
     # -- user API --------------------------------------------------------------

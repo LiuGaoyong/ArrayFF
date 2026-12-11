@@ -187,7 +187,9 @@ class CompositePotential(PotentialBase):
         builds from it with its own skin as margin) stays valid only that
         long.  A rebuild also drops the per-component views derived from it.
         """
-        cutoff = max(float(component.cutoff) for component in components)
+        cutoff = max(
+            float(component._cutoff_for(atoms)) for component in components
+        )
         skin = min(float(component.skin) for component in components)
         builder = components[0].builder
         if self._shared is None or self._shared.skin != skin:
@@ -219,9 +221,9 @@ class CompositePotential(PotentialBase):
         cached = self._views.get(key)
         if cached is not None:
             return cached
-        reach = float(component.cutoff) + float(component.skin)
-        view = table.within(reach, System.from_atoms(atoms))
-        view = component._extend_neighbors(System.from_atoms(atoms), view)
+        reach = float(component._cutoff_for(atoms)) + float(component.skin)
+        sys_np = System.from_atoms(atoms)
+        view = table.within(reach, sys_np)
         pairs = view.pairs
         if getattr(component, "layout", "edges") == "padded":
             pairs = pairs.to_padded(
@@ -231,6 +233,7 @@ class CompositePotential(PotentialBase):
             component.backend, device=getattr(component, "device", None)
         )
         view = dc.replace(view, pairs=pairs)
+        view = component._extend_neighbors(sys_np, view)
         self._views[key] = view
         return view
 
@@ -257,17 +260,19 @@ def _shares_neighbor_table(component: PotentialBase) -> bool:
 
 def _evaluate_with_table(component, atoms, view, properties, method):
     """Run ``component`` on its (already filtered) view of the shared table."""
+    props = tuple(properties)
+    component._check_properties([atoms], props)
+    resolved = component.method if method is None else method
+    if resolved == "finite-difference":
+        return component.evaluate(atoms, properties=props, method=resolved)
     system = System.from_atoms(
         atoms,
         component.backend,
         dtype=component.dtype,
         device=getattr(component, "device", None),
     )
-    resolved = component._resolve_method(method)
     params = component.element_parameters(system.elements)
-    result = component._evaluator.compute(
-        system, view, params, tuple(properties), resolved
-    )
+    result = component._evaluator.compute(system, view, params, props, resolved)
     from arrayff.models.base import _to_numpy_result
 
     return _to_numpy_result(result, single=True)

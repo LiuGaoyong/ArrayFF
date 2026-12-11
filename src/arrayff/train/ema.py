@@ -79,11 +79,16 @@ class ExponentialMovingAverage:
             for name, param in model.named_parameters():
                 if name in self.shadow:
                     backup[name] = param.detach().clone()
-                    param.copy_(
-                        self.shadow[name].to(
+                    shadow = self.shadow[name]
+                    if (
+                        shadow.device != param.device
+                        or shadow.dtype != param.dtype
+                    ):
+                        shadow = shadow.to(
                             device=param.device, dtype=param.dtype
                         )
-                    )
+                        self.shadow[name] = shadow
+                    param.copy_(shadow)
         try:
             yield
         finally:

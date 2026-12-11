@@ -13,7 +13,14 @@ imported lazily.
 from __future__ import annotations
 
 import importlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from arrayff.models.electrostatics._torch import (
+        EEMTorch,
+        PQEqTorch,
+        QEqTorch,
+    )
 
 from arrayff.models.electrostatics.charges import (
     ChargeModel,
@@ -58,7 +65,6 @@ __all__ = [
     "PairGaussianKernel",
     "PointKernel",
     "QEq",
-    "QEqCalculator",
     "QEqCharges",
     "QEqTorch",
     "ReaxFFShieldedKernel",
@@ -66,7 +72,6 @@ __all__ = [
 ]
 
 _LAZY = {
-    "QEqCalculator": "arrayff.interfaces.ase",
     "QEqTorch": "arrayff.models.electrostatics._torch",
     "EEMTorch": "arrayff.models.electrostatics._torch",
     "PQEqTorch": "arrayff.models.electrostatics._torch",

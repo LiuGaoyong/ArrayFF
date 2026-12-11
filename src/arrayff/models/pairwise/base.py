@@ -60,6 +60,7 @@ class PairwisePotential(Potential[PairParameters]):
         super().__init__(cutoff, layout=layout, **kwargs)
         self.shift = bool(shift)
         self.smooth = bool(smooth)
+        self._param_cache: dict[tuple[int, ...], PairParameters] = {}
 
     # -- hooks ---------------------------------------------------------------
     @abc.abstractmethod
@@ -77,6 +78,28 @@ class PairwisePotential(Potential[PairParameters]):
         rule = params.mixing.get("cutoff", "geometric")
         return MIXERS[rule](params.cutoff[first], params.cutoff[second])
 
+    def _pair_tables(
+        self, params: PairParameters
+    ) -> tuple[dict[str, Any], Any, Any]:
+        """Mix parameters and optional shift energy on the ``(S, S)`` grid."""
+        form = self.form
+        mixed_grid = form.mix(
+            {name: params.values[name][:, None] for name in form.param_names},
+            {name: params.values[name][None, :] for name in form.param_names},
+            params.mixing,
+        )
+        if params.cutoff is None:
+            cutoff_grid: Any = self.cutoff
+        else:
+            rule = params.mixing.get("cutoff", "geometric")
+            cutoff_grid = MIXERS[rule](
+                params.cutoff[:, None], params.cutoff[None, :]
+            )
+        shift_grid = (
+            form.cutoff_energy(cutoff_grid, mixed_grid) if self.shift else None
+        )
+        return mixed_grid, cutoff_grid, shift_grid
+
     # -- shared kernel ---------------------------------------------------------
     def _pairs(
         self,
@@ -91,21 +114,29 @@ class PairwisePotential(Potential[PairParameters]):
         view = pair_view(system, nbrs.pairs)
         first = view.gather_i(system.species)
         second = view.gather_j(system.species)
-        mixed = form.mix(
-            {name: params.values[name][first] for name in form.param_names},
-            {name: params.values[name][second] for name in form.param_names},
-            params.mixing,
+        mixed_grid, cutoff_grid, shift_grid = self._pair_tables(params)
+        mixed = {
+            name: mixed_grid[name][first, second] for name in form.param_names
+        }
+        cutoff = (
+            cutoff_grid
+            if params.cutoff is None
+            else cutoff_grid[first, second]
         )
-        cutoff = self._pair_cutoff(first, second, params)
         inside = view.valid(do("logical_and", view.r < cutoff, view.r > 0.0))
         r_safe = do("where", inside, view.r, cutoff)
 
-        value = form.energy(r_safe, mixed)
-        if self.shift:
-            value = value - form.cutoff_energy(cutoff, mixed)
-        derivative = None
         if with_derivative:
-            derivative = form.d_energy_dr(r_safe, mixed)
+            if hasattr(form, "energy_and_derivative"):
+                value, derivative = form.energy_and_derivative(r_safe, mixed)
+            else:
+                value = form.energy(r_safe, mixed)
+                derivative = form.d_energy_dr(r_safe, mixed)
+        else:
+            value = form.energy(r_safe, mixed)
+            derivative = None
+        if shift_grid is not None:
+            value = value - shift_grid[first, second]
         if self.smooth:
             switch, d_switch = quintic_switch(
                 r_safe, _SWITCH_START * cutoff, cutoff
@@ -138,12 +169,13 @@ class PairwisePotential(Potential[PairParameters]):
         view, value, coefficient = self._pairs(
             system, nbrs, params, with_derivative=with_derivative
         )
-        energies = 0.5 * view.to_atoms(value)
         out: dict[str, Any] = {}
-        if "energy" in want:
-            out["energy"] = graph_sum(energies, system)
-        if "energies" in want:
-            out["energies"] = energies
+        if "energy" in want or "energies" in want:
+            energies = 0.5 * view.to_atoms(value)
+            if "energy" in want:
+                out["energy"] = graph_sum(energies, system)
+            if "energies" in want:
+                out["energies"] = energies
         if "forces" in want:
             # F_i = -dV/dr * d r / d r_i = +dV/dr * (r_j - r_i) / r
             out["forces"] = view.forces(coefficient)

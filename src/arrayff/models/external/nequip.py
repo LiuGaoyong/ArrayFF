@@ -442,9 +442,13 @@ class NequIP(ExternalPotential):
             self.r_max = float(r_max if r_max is not None else inferred_cut)
             self.type_map = explicit_map or inferred_map
 
-        self._torch_dtype = (
-            dtype if isinstance(dtype, torch.dtype) else torch.float64
-        )
+        if isinstance(dtype, torch.dtype):
+            self._torch_dtype = dtype
+        elif dtype is not None:
+            name = getattr(dtype, "__name__", str(dtype))
+            self._torch_dtype = getattr(torch, name, torch.float64)
+        else:
+            self._torch_dtype = torch.float64
         self._torch_device = (
             torch.device("cpu") if device is None else torch.device(device)
         )
@@ -470,7 +474,15 @@ class NequIP(ExternalPotential):
             raise ValueError("stress requires a fully periodic cell")
         # NequIP's GraphModel (StressForceOutput / ForceOutput) computes
         # forces and stress internally; avoid wrapping a second displacement.
-        has_builtin_derivs = hasattr(self._module, "type_names")
+        has_builtin_derivs = hasattr(self._module, "type_names") and (
+            hasattr(self._module, "model")
+            or type(self._module).__name__ in {
+                "GraphModel",
+                "ForceOutput",
+                "StressForceOutput",
+                "RecursiveScriptModule",
+            }
+        )
         data, pos, displacement = atoms_to_atomic_data(
             structures,
             r_max=self.r_max,
@@ -574,7 +586,18 @@ class NequIP(ExternalPotential):
             return out
 
         torch = require("torch", extra="torch")
-        with torch.enable_grad():
+        has_builtin = hasattr(self._module, "type_names") and (
+            hasattr(self._module, "model")
+            or type(self._module).__name__ in {
+                "GraphModel",
+                "ForceOutput",
+                "StressForceOutput",
+                "RecursiveScriptModule",
+            }
+        )
+        need_deriv = has_builtin or "forces" in props or "stress" in props
+        ctx = torch.enable_grad() if need_deriv else torch.no_grad()
+        with ctx:
             res = self._run_module(
                 [atoms],
                 forces="forces" in props,
@@ -603,6 +626,9 @@ class NequIP(ExternalPotential):
         return converted
 
 
+_NEQUIP_TORCH_CONCRETE: dict[type, type] = {}
+
+
 class NequIPTorch(NequIP):
     """Trainable ``torch.nn.Module`` wrapper for NequIP models.
 
@@ -614,13 +640,16 @@ class NequIPTorch(NequIP):
     def __new__(cls, *args: Any, **kwargs: Any) -> Any:
         torch = require("torch", extra="torch")
         if not issubclass(cls, torch.nn.Module):
-            # Dynamically create a concrete subclass mixing nn.Module only
-            # when torch is available, keeping module import torch-free.
-            concrete = type(
-                "NequIPTorch",
-                (cls, torch.nn.Module),
-                {"__module__": __name__},
-            )
+            concrete = _NEQUIP_TORCH_CONCRETE.get(cls)
+            if concrete is None:
+                # Dynamically create a concrete subclass mixing nn.Module only
+                # when torch is available, keeping module import torch-free.
+                concrete = type(
+                    cls.__name__,
+                    (cls, torch.nn.Module),
+                    {"__module__": cls.__module__},
+                )
+                _NEQUIP_TORCH_CONCRETE[cls] = concrete
             return object.__new__(concrete)
         return object.__new__(cls)
 

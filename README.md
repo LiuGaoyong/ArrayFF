@@ -156,8 +156,11 @@ JSON form; two-body (`UF2`) or two- plus three-body (`UF3`) terms.
 - **ReaxFF**: LAMMPS `ffield`; bond orders with corrections, bond,
 lone-pair, over/under-coordination, valence-angle, penalty, coalition,
 torsion, conjugation, hydrogen-bond, van der Waals and Coulomb terms.
-Charges from the built-in QEq/EEM solve (`charges="qeq"` / `"eem"`) or
-from an external charge model (`charges="none"`, e.g. `"reaxff+qeq"`).
+Charges from the built-in QEq/EEM solve (`charges="qeq"` / `"eem"`,
+`solver_method="auto" | "dense" | "cg"`: `"auto"` uses dense Cholesky for
+small systems and switches to $O(N)$ matrix-free CG on non-compiled paths
+above `cg_threshold`, default `64`) or from an external charge model
+(`charges="none"`, e.g. `"reaxff+qeq"`).
 Forces and stress are closed form (every term's derivative by the bond
 orders, `Delta` and the geometry, carried back through the bond order
 corrections as in LAMMPS), at fixed charges; they agree with
@@ -705,27 +708,47 @@ of the cell and a step evaluates the whole cell instead.
     (`n_intervals >= 4`), eliminating de Boor knot gathers and divisions;
   - active-triplet (`r < cutoff3`) and active-edge filtering on non-padded
     eager paths, plus edge-basis reuse when radial knots are shared;
-  - pre-packed 1D `(R * s1 * s2 * s3, 16, 4)` cell table replacing 4D
-    broadcast indexing with a single 1D gather and factored 3D matmul
-    contractions.
-- **Electrostatics (Ewald & Smooth PME)**:
+  - pre-packed 1D `(R * s1 * s2 * s3, 16, 4)` cell table cached across calls
+    on immutable `UF3` models, with fused batched matmuls so `(T, 16, 4)` is
+    streamed once for energy and derivatives.
+- **Pairwise, EAM & EMT kernels**:
+  - pairwise forms fuse `energy_and_derivative` (halving Morse `exp()` calls
+    and using repeated squaring for LJ 12-6 / 9-3), pre-mix parameters and
+    cutoff shifts on `(S, S)` species grids, and cache per-element tables;
+  - EAM shares radial spline segment lookups across `rphi`, `density_j`, and
+    `density_slope_i`, short-circuits single-element density slopes, and
+    caches `EAMTorch` tridiagonal Green's function kernels;
+  - EMT short-circuits single-species pair/density exponentials and checks
+    neighbour presence directly from `sigma1 > 0`.
+- **Electrostatics (Ewald, Smooth PME & PQEq)**:
   - Ewald uses half-space conjugate symmetry (halving reciprocal vectors and
     memory), caches the reciprocal structure across energy and derivative
     passes, and factors reciprocal forces without `(N, K)` temporaries;
   - `solver_method="dense"` uses Cholesky + Schur complement on SPD NumPy
-    matrices (falling back to LU when indefinite); `"cg"` and bordered
-    `"minres"` are matrix-free;
+    and PyTorch matrices (falling back to LU when indefinite); `"cg"` and
+    bordered `"minres"` are matrix-free;
   - `solver="pme"` (`PMESolver`, auto-selected for `N >= pme_threshold` with
     iterative solvers) computes the reciprocal sum in $O(N \log N)$ via cubic
-    cardinal B-spline spreading and 3D `rfftn`/`irfftn`.
+    cardinal B-spline spreading, 3D `rfftn`/`irfftn`, and separable force
+    contractions (no `(N, 4, 4, 4)` derivative temporaries);
+  - PQEq fuses core forces and stress into one real-space + Ewald pass,
+    evaluates `total_energy` matrix-free, and uses diagonal stiffness
+    preconditioning in L-BFGS.
 - **Backend & model-specific fast paths**:
-  - `do` calls with plain NumPy arrays skip `autoray` and go to a cached NumPy
-    function; under `autograd`, integer-gather backward uses `bincount`;
-  - ReaxFF on NumPy evaluates torsion derivatives only on dihedrals passing
-    the bond-order cut;
-  - MEAM prunes screening triplets whose factor cannot differ from 1 or whose
-    bond exceeds `rc` within the Verlet skin (256-atom Cu: 220k → 98k
-    triplets);
+  - `do` calls with plain NumPy arrays (including `einsum`/`stack`/
+    `concatenate`) skip `autoray` and go to a cached NumPy function; Torch
+    native reductions bind `torch.*` once; under `autograd`, integer-gather
+    backward uses `bincount`;
+  - `NeighborCache` checks raw Euclidean displacement before invoking
+    `ase.geometry.find_mic`, skipping Minkowski reduction on >99% of MD steps;
+  - ReaxFF on NumPy compacts active torsion rows before forward geometry,
+    halves VdW `exp()` calls (`exp1 = exp2 * exp2`), supports `solver_method="auto"`
+    ($O(N)$ matrix-free CG for larger systems and Cholesky factor reuse under
+    `charge_response="relaxed"`), and uses overflow-safe adjoints;
+  - MEAM compresses symmetric `tensor2` (9 → 6) and `tensor3` (27 → 10)
+    scatter-gather channels, skips zero-weighted angular reference shells for
+    fcc/bcc, and prunes screening triplets within the Verlet skin (256-atom
+    Cu: 220k → 98k triplets);
   - PQEq reuses the 2N-site pair table and shell rows while the neighbour
     table is unchanged.
 

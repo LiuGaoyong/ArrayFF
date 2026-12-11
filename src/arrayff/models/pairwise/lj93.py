@@ -67,13 +67,17 @@ class LennardJones93(PairwisePotential):
         self.mixing = {"r0": "arithmetic", "depth": "geometric"}
 
     def element_parameters(self, elements: np.ndarray) -> PairParameters:
+        key = tuple(int(z) for z in elements)
+        cached = self._param_cache.get(key)
+        if cached is not None:
+            return cached
         r0 = _per_element(self.r0, elements)
         depth = _per_element(self.depth, elements)
         if np.any(r0 <= 0.0):
             raise ValueError("r0 must be positive")
         if np.any(depth < 0.0):
             raise ValueError("depth must be non-negative")
-        return PairParameters(
+        params = PairParameters(
             elements=np.asarray(elements, dtype=np.int64),
             values={
                 "r0": self._to_backend(r0),
@@ -82,3 +86,5 @@ class LennardJones93(PairwisePotential):
             mixing=self.mixing,
             cutoff=None,
         )
+        self._param_cache[key] = params
+        return params
