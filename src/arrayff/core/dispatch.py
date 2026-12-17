@@ -222,8 +222,17 @@ def _contains_autograd(value: Any) -> bool:
     return False
 
 
-_PLAIN_TYPES = (np.ndarray, int, float, bool, str, type(None))
-_NUMPY_LIKE_CREATION = frozenset(
+_PLAIN_TYPES = (
+    np.ndarray,
+    np.generic,
+    np.dtype,
+    int,
+    float,
+    bool,
+    str,
+    type(None),
+)
+_LIKE_CREATION = frozenset(
     {"zeros", "ones", "empty", "full", "eye", "arange"}
 )
 
@@ -301,15 +310,30 @@ def do(fn: str, *args: Any, like: Any = None, **kwargs: Any) -> Any:
                 impl = _torch_impl(fn)
                 _TORCH_FUNCS[fn] = impl
             return impl(*args, **kwargs)
-    elif type(like) is np.ndarray and fn in _NUMPY_LIKE_CREATION:
-        impl = _DO_CACHE.get(("numpy", fn))
-        if impl is None:
-            register_autograd_alias()
-            impl = get_function("numpy", fn)
-            _DO_CACHE["numpy", fn] = impl
-        if "dtype" not in kwargs:
-            return impl(*args, dtype=like.dtype, **kwargs)
-        return impl(*args, **kwargs)
+    elif like is not None and fn in _LIKE_CREATION:
+        if type(like) is np.ndarray:
+            impl = _DO_CACHE.get(("numpy", fn))
+            if impl is None:
+                register_autograd_alias()
+                impl = get_function("numpy", fn)
+                _DO_CACHE["numpy", fn] = impl
+            if "dtype" not in kwargs:
+                return impl(*args, dtype=like.dtype, **kwargs)
+            return impl(*args, **kwargs)
+        tensor = _torch_tensor()
+        if tensor is not None and isinstance(like, tensor):
+            impl = _TORCH_FUNCS.get(fn)
+            if impl is None:
+                impl = _torch_impl(fn)
+                _TORCH_FUNCS[fn] = impl
+            if "dtype" not in kwargs and "device" not in kwargs:
+                return impl(
+                    *args, dtype=like.dtype, device=like.device, **kwargs
+                )
+            kw = dict(kwargs)
+            kw.setdefault("dtype", like.dtype)
+            kw.setdefault("device", like.device)
+            return impl(*args, **kw)
     register_autograd_alias()
     if (
         like is None
@@ -372,7 +396,15 @@ def to_backend(
             # torch's float32 default (important for scalar parameters).
             result = torch.as_tensor(np.asarray(array))
         if dtype is not None and result.is_floating_point():
-            result = result.to(dtype)
+            target_dtype = dtype
+            if not isinstance(dtype, torch.dtype):
+                name = np.dtype(dtype).name
+                target_dtype = getattr(torch, name, None)
+                if not isinstance(target_dtype, torch.dtype):
+                    raise TypeError(
+                        f"Unsupported torch floating dtype: {dtype!r}"
+                    )
+            result = result.to(target_dtype)
         if device is not None:
             result = result.to(device)
         return result
@@ -384,12 +416,22 @@ def to_backend(
         if dtype is not None and jnp.issubdtype(result.dtype, jnp.floating):
             result = result.astype(dtype)
         if device is not None:
-            result = jax.device_put(result, device)
+            target = (
+                jax.devices(device)[0] if isinstance(device, str) else device
+            )
+            result = jax.device_put(result, target)
         return result
     if backend == "autograd":
+        if device not in (None, "cpu"):
+            raise ValueError(f"autograd arrays cannot live on {device!r}")
         import autograd.numpy as anp
 
-        return anp.asarray(array)  # type: ignore
+        result = anp.asarray(array)  # type: ignore
+        if dtype is not None and np.issubdtype(
+            np.asarray(result).dtype, np.floating
+        ):
+            result = result.astype(dtype)
+        return result
     raise ValueError(f"Unknown backend: {backend!r}")
 
 
@@ -542,14 +584,30 @@ def segment_sum(data: Any, segment_ids: Any, num_segments: int) -> Any:
     ``out[s] = sum(data[i] for i where segment_ids[i] == s)``; differentiable
     with respect to ``data`` on every backend.
     """
+    if type(data) is np.ndarray and type(segment_ids) is np.ndarray:
+        return _numpy_segment_sum(data, segment_ids, num_segments)
+    tensor = _torch_tensor()
+    if tensor is not None and isinstance(data, tensor):
+        if (
+            isinstance(segment_ids, tensor)
+            and segment_ids.device == data.device
+        ):
+            ids = segment_ids
+        else:
+            torch = sys.modules["torch"]
+            ids = torch.as_tensor(segment_ids, device=data.device)
+        data_t: Any = data
+        out = data_t.new_zeros((num_segments,) + tuple(data_t.shape[1:]))
+        return out.index_add(0, ids, data_t)
     register_autograd_alias()
     backend = backend_name(data)
     if backend == "torch":
         import torch
 
-        ids = torch.as_tensor(segment_ids, device=data.device)
-        out = data.new_zeros((num_segments,) + tuple(data.shape[1:]))
-        return out.index_add(0, ids, data)
+        data_t = data
+        ids = torch.as_tensor(segment_ids, device=data_t.device)
+        out = data_t.new_zeros((num_segments,) + tuple(data_t.shape[1:]))
+        return out.index_add(0, ids, data_t)
     if backend == "jax":
         import jax
 
@@ -558,6 +616,34 @@ def segment_sum(data: Any, segment_ids: Any, num_segments: int) -> Any:
     if backend == "autograd":
         return _autograd_segment_sum(data, ids, num_segments)
     return _numpy_segment_sum(np.asarray(data), ids, num_segments)
+
+
+def active_indices(mask: Any, *, keep_empty: bool = False) -> Any | None:
+    """Flat indices of True entries on eager NumPy or eager PyTorch.
+
+    Returns ``None`` under JAX, autograd, ``torch.func``, ``torch.jit.trace``,
+    or ``torch.compile`` so traced kernels preserve static shapes.  When
+    ``keep_empty`` is False (default), also returns ``None`` on an empty
+    PyTorch mask while autograd is enabled so callers with an empty-return
+    fast path do not drop downstream ``nn.Parameter`` tensors from the graph.
+    """
+    if type(mask) is np.ndarray:
+        return np.flatnonzero(mask)
+    tensor = _torch_tensor()
+    if tensor is not None and isinstance(mask, tensor):
+        torch = sys.modules["torch"]
+        if torch.jit.is_tracing():
+            return None
+        compiler = getattr(torch, "compiler", None)
+        if compiler is not None and compiler.is_compiling():
+            return None
+        if torch._C._functorch.is_functorch_wrapped_tensor(mask):
+            return None
+        idx = torch.nonzero(mask, as_tuple=True)[0]
+        if not keep_empty and idx.numel() == 0 and torch.is_grad_enabled():
+            return None
+        return idx
+    return None
 
 
 def to_numpy(array: Any) -> Any:

@@ -87,7 +87,7 @@ class UF3(Potential[dict[str, Any]]):
             parameters = read_uf3(
                 resolve_potential(potential, self.data_subdir)
             )
-        self.parameters = parameters
+        self._potential_params = parameters
         self.max_triplets = max_triplets
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
         self._build_tables()
@@ -105,10 +105,18 @@ class UF3(Potential[dict[str, Any]]):
             element_map=element_map,
         )
 
+    @property
+    def potential_params(self) -> UF3Parameters:
+        return self._potential_params
+
+    @property
+    def parameters(self) -> UF3Parameters:
+        return self._potential_params
+
     # -- tables ------------------------------------------------------------
     @property
     def uses_threebody(self) -> bool:
-        return self.bodies >= 3 and bool(self.parameters.threebody)
+        return self.bodies >= 3 and bool(self._potential_params.threebody)
 
     def _build_tables(self) -> None:
         """Global (element independent) spline and coefficient tables.
@@ -116,7 +124,7 @@ class UF3(Potential[dict[str, Any]]):
         The last row of every table is an all-zero interaction used for
         element combinations the parameter set does not cover.
         """
-        p = self.parameters
+        p = self._potential_params
         self.pair_keys = list(p.twobody)
         knots = [p.twobody[k][0] for k in self.pair_keys]
         coeffs = [p.twobody[k][1] for k in self.pair_keys]
@@ -171,11 +179,12 @@ class UF3(Potential[dict[str, Any]]):
 
     def _rows(self, elements: np.ndarray) -> dict[str, np.ndarray]:
         symbols = self._map_symbols(elements)
-        missing = [s for s in symbols if s not in self.parameters.elements]
+        known = self._potential_params.elements
+        missing = [s for s in symbols if s not in known]
         if missing:
             raise KeyError(
                 f"UF3 potential has no parameters for {missing}; elements: "
-                f"{list(self.parameters.elements)}"
+                f"{list(known)}"
             )
         size = len(symbols)
         zero2 = len(self.pair_keys)
@@ -202,7 +211,7 @@ class UF3(Potential[dict[str, Any]]):
                         )
                         triple_swap[a, b, c] = True
         onebody = np.array(
-            [float(self.parameters.onebody.get(s, 0.0)) for s in symbols]
+            [float(self._potential_params.onebody.get(s, 0.0)) for s in symbols]
         )
         return {
             "pair_row": pair_row,
@@ -259,11 +268,7 @@ class UF3(Potential[dict[str, Any]]):
                 knots_jk=table(self.triple_tables[2]),
                 cutoff3=self.cutoff3,
                 any_swap=bool(np.any(rows["triple_swap"])),
-                filter_active=(
-                    self.backend != "jax"
-                    and not self.jit
-                    and self.max_triplets is None
-                ),
+                filter_active=self.max_triplets is None,
                 shared_radial_knots=self._shared_radial_knots,
             )
         self._param_cache[key] = params

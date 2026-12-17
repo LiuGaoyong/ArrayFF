@@ -6,7 +6,6 @@ import pathlib
 
 import numpy as np
 import pytest
-import torch
 from _lammps_snapshot import (
     assert_frames_match,
     load_snapshot,
@@ -20,7 +19,6 @@ from arrayff import build_potential
 from arrayff.data import resolve_potential
 from arrayff.io.export import export
 from arrayff.models.interlayer import ILP, KolmogorovCrespi
-from arrayff.models.interlayer._torch import ILPTorch, KCTorch
 
 
 def _bilayer_graphene() -> tuple[Atoms, np.ndarray]:
@@ -84,7 +82,9 @@ def _write_lmp_full(path: pathlib.Path, atoms: Atoms, mols: np.ndarray) -> None:
         "Atoms",
         "",
     ]
-    for i, (p, m) in enumerate(zip(atoms.get_positions(), mols), start=1):
+    for i, (p, m) in enumerate(
+        zip(atoms.get_positions(), mols, strict=True), start=1
+    ):
         lines.append(f"{i} {m} 1 0.0 {p[0]:.15f} {p[1]:.15f} {p[2]:.15f}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -98,6 +98,7 @@ def _write_lmp_full(path: pathlib.Path, atoms: Atoms, mols: np.ndarray) -> None:
     ],
 )
 def test_interlayer_analytic_vs_autodiff(kind: str, kwargs: dict) -> None:
+    pytest.importorskip("autograd")
     atoms, _ = _bilayer_graphene()
     pot = build_potential(kind, **kwargs, backend="numpy")
     res_a = pot.evaluate(
@@ -121,6 +122,9 @@ def test_interlayer_analytic_vs_autodiff(kind: str, kwargs: dict) -> None:
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
 @pytest.mark.parametrize("kind", ["kc", "ilp"])
 def test_interlayer_backends(kind: str, backend: str) -> None:
+    if backend != "numpy":
+        pytest.importorskip(backend)
+        pytest.importorskip("autoray")
     atoms, _ = _bilayer_graphene()
     ref = build_potential(kind, cutoff=14.0, backend="numpy")
     pot = build_potential(kind, cutoff=14.0, backend=backend)
@@ -161,7 +165,7 @@ def _write_lmp_kcz(path: pathlib.Path, atoms: Atoms, mols: np.ndarray) -> None:
         fh.write(f"0.0 {c[2, 2]:.15g} zlo zhi\n")
         fh.write(f"{c[1, 0]:.15g} {c[2, 0]:.15g} {c[2, 1]:.15g} xy xz yz\n\n")
         fh.write("Masses\n\n1 12.011\n2 12.011\n\nAtoms\n\n")
-        for idx, (m, p) in enumerate(zip(mols, atoms.positions)):
+        for idx, (m, p) in enumerate(zip(mols, atoms.positions, strict=True)):
             fh.write(
                 f"{idx + 1} {int(m)} {p[0]:.15g} {p[1]:.15g} {p[2]:.15g}\n"
             )
@@ -237,6 +241,9 @@ def test_interlayer_matches_lammps(
 def test_interlayer_torch_gradients_export_and_composite(
     tmp_path: pathlib.Path,
 ) -> None:
+    torch = pytest.importorskip("torch")
+    from arrayff.models.interlayer._torch import ILPTorch, KCTorch
+
     atoms, _ = _bilayer_graphene()
     kc_mod = KCTorch("CC.KC-full", cutoff=14.0)
     e = kc_mod.energy_tensor(atoms)

@@ -18,7 +18,7 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from arrayff.core.bspline import bspline_basis
-from arrayff.core.dispatch import do, segment_sum
+from arrayff.core.dispatch import active_indices, do, segment_sum
 from arrayff.core.system import System, graph_sum
 from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import PairView, pair_view
@@ -34,11 +34,6 @@ __all__ = [
 ]
 
 
-def _four(first: Any) -> Any:
-    """``(..., 4)`` indices of the four non-zero basis functions."""
-    return do("stack", [first, first + 1, first + 2, first + 3], axis=-1)
-
-
 def pack_triple_cells(coeff: Any) -> tuple[Any, tuple[int, int, int]]:
     """Pre-pack ``(R, N1, N2, N3)`` 3B spline coefficients into 1D cells.
 
@@ -50,6 +45,10 @@ def pack_triple_cells(coeff: Any) -> tuple[Any, tuple[int, int, int]]:
     """
     _, n1, n2, n3 = coeff.shape
     s1, s2, s3 = int(n1) - 3, int(n2) - 3, int(n3) - 3
+    if hasattr(coeff, "unfold"):
+        # Zero-copy sliding window view on PyTorch tensors.
+        cells = coeff.unfold(1, 4, 1).unfold(2, 4, 1).unfold(3, 4, 1)
+        return cells.reshape(-1, 16, 4), (s1, s2, s3)
     w1 = do("stack", [coeff[:, i : s1 + i, :, :] for i in range(4)], axis=2)
     w2 = do(
         "stack", [w1[:, :, :, j : s2 + j, :] for j in range(4)], axis=4
@@ -202,16 +201,20 @@ def three_body(
 
     # On non-padded eager paths, drop skin-margin triplets whose r_ij or r_ik
     # is already outside cutoff3 (they contribute identically zero).
-    if mask is None and params.get("filter_active", False):
+    tri_active = None
+    if mask is None and params.get("filter_active", True):
         cutoff3 = params["cutoff3"]
-        active = do("logical_and", r_ij < cutoff3, r_ik < cutoff3)
-        edge_first = edge_first[active]
-        edge_second = edge_second[active]
-        center = center[active]
-        first_atom = first_atom[active]
-        second_atom = second_atom[active]
-        r_ij = r_ij[active]
-        r_ik = r_ik[active]
+        tri_active = active_indices(
+            do("logical_and", r_ij < cutoff3, r_ik < cutoff3)
+        )
+        if tri_active is not None:
+            edge_first = edge_first[tri_active]
+            edge_second = edge_second[tri_active]
+            center = center[tri_active]
+            first_atom = first_atom[tri_active]
+            second_atom = second_atom[tri_active]
+            r_ij = r_ij[tri_active]
+            r_ik = r_ik[tri_active]
 
     d_ij = vectors[edge_first]
     d_ik = vectors[edge_second]
@@ -242,7 +245,7 @@ def three_body(
     # When every active 3B row shares the same radial knot vector on ij/ik,
     # evaluate the B-spline basis once per edge instead of ~14x per edge.
     if params.get("shared_radial_knots", False):
-        if mask is None and params.get("filter_active", False):
+        if tri_active is not None:
             edge_active = edge_r < params["cutoff3"]
             eval_r = edge_r[edge_active]
             edge_rows = do(
@@ -314,6 +317,7 @@ def three_body(
             return ThreeBody(
                 value, None, None, d_ij, d_ik, center, first_atom, second_atom
             )
+        assert g1 is not None and g2 is not None and g3 is not None
     else:
         coeff_16x4 = params["triple_cells"][cell_idx]
 

@@ -9,9 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
-
-from arrayff.core.dispatch import do
+from arrayff.core.dispatch import active_indices, do
 from arrayff.core.system import System
 from arrayff.models.reaxff.bond_order import Adjoint, BondState
 from arrayff.models.reaxff.params import GP
@@ -37,19 +35,6 @@ def _cross(a: Any, b: Any) -> Any:
 
 def _dot(a: Any, b: Any) -> Any:
     return do("sum", a * b, axis=-1)
-
-
-def _active_rows(mask: Any) -> Any:
-    """Indices of the true rows of a NumPy ``mask``, else ``None``.
-
-    Only a small share of the dihedrals pass the bond order cut, and every
-    derivative is zero elsewhere, so eager NumPy evaluates the derivatives
-    on those rows only.  Other backends (and traced arrays) keep the dense
-    path, whose shapes do not depend on the data.
-    """
-    if type(mask) is not np.ndarray:
-        return None
-    return np.flatnonzero(mask)
 
 
 def torsions(
@@ -78,7 +63,7 @@ def torsions(
         bo_ij * bo_jk * bo_kl > thb_cut,
     )
     quad_i, quad_j, quad_k, quad_l = quads.i, quads.j, quads.k, quads.l
-    rows = _active_rows(active)
+    rows = active_indices(active)
     if rows is not None:
         if len(rows) == 0:
             zero_e = do("sum", bo_ij * 0.0)
@@ -222,8 +207,8 @@ def torsions(
     adjoint.scatter("total", g_dboc, centre_k)
 
     # Geometry: the two bond angles and the dihedral.
-    cos1, d1_ji, d1_jk = cos_gradient(d_ji, d_jk)
-    cos2, d2_mjk, d2_kl = cos_gradient(-d_jk, d_kl)
+    cos1, d1_ji, d1_jk = cos_gradient(d_ji, d_jk, dot=ac, n1=r_ij, n2=r_jk)
+    cos2, d2_mjk, d2_kl = cos_gradient(-d_jk, d_kl, dot=-cb, n1=r_jk, n2=r_kl)
     g_cos1 = -g_sin_ijk * cos1 / do("where", sin_ijk > 0.0, sin_ijk, 1.0)
     g_cos2 = -g_sin_jkl * cos2 / do("where", sin_jkl > 0.0, sin_jkl, 1.0)
     g_ji = g_cos1[:, None] * d1_ji

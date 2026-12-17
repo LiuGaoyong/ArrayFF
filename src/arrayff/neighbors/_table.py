@@ -32,7 +32,7 @@ __all__ = [
 class NeighborListABC(ABC):
     """Base class for neighbour tables."""
 
-    def _first_array(self) -> np.ndarray:
+    def _first_array(self) -> Any:
         """Return the first stored array (used for backend detection)."""
         return getattr(self, next(iter(self.__dataclass_fields__)))
 
@@ -109,22 +109,27 @@ class NeighborListABC(ABC):
 
 @dc.dataclass(frozen=True)
 class NeighborEdgeList(NeighborListABC):
-    source: np.ndarray
-    target: np.ndarray
-    shift_x: np.ndarray
-    shift_y: np.ndarray
-    shift_z: np.ndarray
+    source: Any
+    target: Any
+    shift_x: Any
+    shift_y: Any
+    shift_z: Any
 
     @cached_property
-    def shift(self) -> np.ndarray:
+    def shift(self) -> Any:
         """Return the combined ``(E, 3)`` shift array.
 
         Stays on the table backend: ``np.column_stack`` would silently detach
         (or fail on) torch/jax tensors.
         """
         parts = [self.shift_x, self.shift_y, self.shift_z]
-        if infer_backend(self.shift_x) == "numpy":
-            return np.column_stack(parts).astype(np.int64)
+        if type(self.shift_x) is np.ndarray:
+            out = np.column_stack(parts)
+            return (
+                out
+                if out.dtype == np.int64
+                else out.astype(np.int64, copy=False)
+            )
         return do("stack", parts, axis=-1)
 
     def __post_init__(self) -> None:
@@ -220,9 +225,17 @@ class NeighborEdgeList(NeighborListABC):
         target = np.asarray(to_numpy(self.target), dtype=np.int64)
         shift = np.asarray(to_numpy(self.shift), dtype=np.int64)
         if len(source) == 0:
-            return NeighborPaddedTable.empty(n_atoms).to_backend(
-                backend, device=device
+            width = 0 if max_neighbors is None else int(max_neighbors)
+            if width < 0:
+                raise ValueError(
+                    f"max_neighbors must be non-negative, got {max_neighbors}"
+                )
+            table = NeighborPaddedTable(
+                index=np.zeros((n_atoms, width), dtype=np.int64),
+                shift=np.zeros((n_atoms, width, 3), dtype=np.int64),
+                mask=np.zeros((n_atoms, width), dtype=bool),
             )
+            return table.to_backend(backend, device=device)
 
         counts = np.bincount(source, minlength=n_atoms)
         width = int(np.max(counts, initial=0))
@@ -234,16 +247,32 @@ class NeighborEdgeList(NeighborListABC):
                 )
             width = int(max_neighbors)
 
-        order = np.argsort(source, kind="stable")
-        rows = source[order]
+        n_e = len(source)
+        probe = min(n_e, 32)
+        if (
+            n_e < 2
+            or (
+                source[0] <= source[-1]
+                and bool(np.all(source[: probe - 1] <= source[1:probe]))
+                and bool(np.all(source[:-1] <= source[1:]))
+            )
+        ):
+            rows = source
+            ordered_target = target
+            ordered_shift = shift
+        else:
+            order = np.argsort(source, kind="stable")
+            rows = source[order]
+            ordered_target = target[order]
+            ordered_shift = shift[order]
         offsets = np.concatenate(([0], np.cumsum(counts)[:-1]))
-        cols = np.arange(len(order), dtype=np.int64) - offsets[rows]
+        cols = np.arange(n_e, dtype=np.int64) - offsets[rows]
 
         index = np.zeros((n_atoms, width), dtype=np.int64)
         table_shift = np.zeros((n_atoms, width, 3), dtype=np.int64)
         mask = np.zeros((n_atoms, width), dtype=bool)
-        index[rows, cols] = target[order]
-        table_shift[rows, cols] = shift[order]
+        index[rows, cols] = ordered_target
+        table_shift[rows, cols] = ordered_shift
         mask[rows, cols] = True
         table = NeighborPaddedTable(index=index, shift=table_shift, mask=mask)
         return table.to_backend(backend, device=device)
@@ -259,7 +288,7 @@ class NeighborMaskedEdgeList(NeighborEdgeList):
     atom 0 to itself with a zero shift and are ignored through ``mask``.
     """
 
-    mask: np.ndarray
+    mask: Any
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -285,9 +314,9 @@ class NeighborPaddedTable(NeighborListABC):
         ``(N, M)`` bool array, ``True`` for real neighbours.
     """
 
-    index: np.ndarray
-    shift: np.ndarray
-    mask: np.ndarray
+    index: Any
+    shift: Any
+    mask: Any
 
     def __post_init__(self) -> None:
         msg = r"The shape of `{}` must be {}, but got {}."

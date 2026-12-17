@@ -28,14 +28,6 @@ def _cell_volume(atoms: Atoms) -> float:
     return float(atoms.get_volume()) if atoms.cell.rank == 3 else 0.0
 
 
-def _prefer_conjugate_gradient(potential: Any) -> None:
-    """Charge solves inside a Monte Carlo run use the iterative solver."""
-    if getattr(potential, "solver_method", None) == "dense":
-        potential.solver_method = "cg"
-    for component in getattr(potential, "components", ()) or ():
-        _prefer_conjugate_gradient(component)
-
-
 def _resolve_potential(potential: Any) -> Any:
     """Return a :class:`PotentialBase` from a spec / calculator / potential."""
     from arrayff.models.base import PotentialBase
@@ -94,7 +86,6 @@ class MonteCarlo(Dynamics):
             loginterval=loginterval,
         )
         self._potential = _resolve_potential(potential)
-        _prefer_conjugate_gradient(self._potential)
         self.energy = float(self._potential.energy(self.atoms))
         self.rng = np.random.default_rng(rng)
         self.moves = list(moves)
@@ -449,6 +440,8 @@ class NVE(MonteCarlo):
         logfile: Any = None,
         trajectory: Any = None,
     ) -> None:
+        if demon_energy < 0.0:
+            raise ValueError("demon_energy must be non-negative")
         self.demon_energy = float(demon_energy)
         if moves is None:
             moves = [DisplacementMove(max_step)]

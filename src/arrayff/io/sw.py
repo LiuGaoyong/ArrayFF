@@ -8,6 +8,8 @@ from collections.abc import Iterable
 
 from ase.data import atomic_numbers
 
+from arrayff.io._text import strip_comment_tokens
+
 __all__ = ["SWEntry", "SWParameters", "read_sw", "write_sw"]
 
 _FIELDS = (
@@ -84,19 +86,10 @@ class SWParameters:
         return out
 
 
-def _strip_comments(text: str) -> list[str]:
-    tokens: list[str] = []
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if line:
-            tokens.extend(line.split())
-    return tokens
-
-
 def read_sw(path: str | pathlib.Path) -> SWParameters:
     """Read a LAMMPS ``.sw`` parameter file."""
     text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-    tokens = _strip_comments(text)
+    tokens = strip_comment_tokens(text)
     if len(tokens) % 14 != 0 or not tokens:
         raise ValueError(
             f"{path}: expected a multiple of 14 tokens per SW entry, "

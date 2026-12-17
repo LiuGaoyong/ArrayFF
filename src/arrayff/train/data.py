@@ -32,17 +32,18 @@ class Reference:
         self.energy = energy
         self.forces = forces
         self.stress = stress
-        self._tensors: dict[tuple[str, str], Any] = {}
+        self._tensors: dict[tuple[str, str, str], Any] = {}
 
-    def tensor(self, name: str, device: Any) -> Any:
-        """Reference ``forces``/``stress`` as a float64 tensor, cached."""
+    def tensor(self, name: str, device: Any, dtype: Any = None) -> Any:
+        """Reference ``forces``/``stress`` as a tensor of ``dtype``, cached."""
         import torch
 
-        key = (name, str(device))
+        target_dtype = torch.float64 if dtype is None else dtype
+        key = (name, str(device), str(target_dtype))
         value = self._tensors.get(key)
         if value is None:
             value = torch.as_tensor(
-                getattr(self, name), dtype=torch.float64, device=device
+                getattr(self, name), dtype=target_dtype, device=device
             ).reshape(-1)
             self._tensors[key] = value
         return value

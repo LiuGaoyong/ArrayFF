@@ -497,10 +497,13 @@ def test_local_energy_matches_full_delta():
     alloy = copper.copy()
     alloy.numbers[:4] = 28
     cases = [
-        (LennardJones(sigma=2.5, epsilon=0.1, cutoff=6.0), copper),
-        (EMT(), copper),
-        (EAM(eam), alloy),
-        (UF3(uf3), niobium),
+        (
+            LennardJones(sigma=2.5, epsilon=0.1, cutoff=6.0, backend="numpy"),
+            copper,
+        ),
+        (EMT(backend="numpy"), copper),
+        (EAM(eam, backend="numpy"), alloy),
+        (UF3(uf3, backend="numpy"), niobium),
     ]
     library = resolve_potential("library.meam", "meam").as_posix()
     if Path(library).exists():
@@ -508,7 +511,7 @@ def test_local_energy_matches_full_delta():
         meam = resolve_potential("Cu.meam", "meam").as_posix()
         large = bulk("Cu", "fcc", a=3.62, cubic=True).repeat((3, 3, 3))
         large.rattle(0.05, seed=4)
-        cases.append((MEAM(library, meam, ("Cu",)), large))
+        cases.append((MEAM(library, meam, ("Cu",), backend="numpy"), large))
     for potential, atoms in cases:
         _assert_local_matches(potential, atoms, DisplacementMove(0.15))
         if len(set(atoms.numbers)) > 1:

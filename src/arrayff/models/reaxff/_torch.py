@@ -150,11 +150,17 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
     """
 
     _override: torch.Tensor
+    _general_frozen: torch.Tensor
+    _general_initial: torch.Tensor
+    _light: torch.Tensor
+    _general_frozen: torch.Tensor
+    _general_initial: torch.Tensor
+    _light: torch.Tensor
 
     def __init__(
         self,
         ffield: str | pathlib.Path | ReaxFFParameters | None = None,
-        species: list[int] | tuple[int, ...] = (),
+        species: list[int] | tuple[int, ...] | None = None,
         *,
         trainable: tuple[str, ...] | list[str] = SECTIONS,
         charges: str = "qeq",
@@ -183,7 +189,7 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
             ffield = template_ffield(
                 [
                     chemical_symbols[int(z)]
-                    for z in sorted(set(int(x) for x in species))
+                    for z in sorted({int(x) for x in species})
                 ]
             )
         nn.Module.__init__(self)
@@ -201,7 +207,15 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
             element_map=element_map,
         )
         ff = self.forcefield
-        self.elements = sorted(int(z) for z in species)
+        if not species:
+            from ase.data import atomic_numbers
+
+            species = [
+                atomic_numbers[sym]
+                for sym in ff.elements
+                if sym in atomic_numbers
+            ]
+        self.elements = sorted({int(z) for z in species})
         self.symbols = self._map_symbols(np.asarray(self.elements))
         size = len(self.symbols)
         tables, _ = self._numpy_tables(np.asarray(self.elements))
@@ -307,7 +321,7 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         """Bond radius ``(S, S)`` and ``swb`` of the current parameters."""
         with torch.no_grad():
             general = self._general().detach().cpu().numpy()
-            pair = self._full_tables()["pair"]
+            pair = self._pair_table(self._atom_table())
             names = (
                 "has_sigma",
                 "has_pi",
@@ -393,7 +407,7 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
 
     def _atom_table(self) -> dict[str, torch.Tensor]:
         columns = self.ffield_params["atom"].unbind(-1)
-        atom = dict(zip(_ATOM_TRAINED, columns))
+        atom = dict(zip(_ATOM_TRAINED, columns, strict=True))
         atom["valency_val"] = torch.where(
             self._light, atom["valency_boc"], atom["valency_val"]
         )
@@ -426,6 +440,8 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         bond_cols = self._scatter_all("bond")
         for column, name in enumerate(_BOND_NAMES):
             pair[name] = bond_cols[column]
+        for name, buffer in self._fixed.get("pair", {}).items():
+            pair.setdefault(name, getattr(self, buffer))
         return pair
 
     def _full_tables(self) -> dict[str, dict[str, Any]]:
@@ -441,7 +457,7 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
             ("hbond", "hbond"),
         ):
             cols = self._scatter_all(section)
-            tables[group] = dict(zip(_FIELDS[section], cols))
+            tables[group] = dict(zip(_FIELDS[section], cols, strict=True))
         for group, names in self._fixed.items():
             for name, buffer in names.items():
                 tables[group].setdefault(name, getattr(self, buffer))
@@ -520,3 +536,32 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
                 for column, name in enumerate(fields):
                     record[name] = float(values[section][row, column])
         return ff
+
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> ReaxFF:
+        """Plain :class:`ReaxFF` holding the current trained force field."""
+        options: dict[str, Any] = {
+            "charges": self.charge_mode,
+            "bond_cut": self.bond_cut,
+            "hbond_cut": self.hbond_cut,
+            "nonb_cut": None,
+            "thb_cut": self.thb_cut,
+            "thb_cutsq": self.thb_cutsq,
+            "charge_response": self.charge_response,
+            "solver_method": self.solver_method,
+            "cg_threshold": self.cg_threshold,
+            "backend": backend,
+            "dtype": dtype,
+            "device": device,
+            "builder": self.builder,
+            "skin": self.skin,
+            "element_map": self._element_map,
+        }
+        options.update(kwargs)
+        return ReaxFF(self.as_parameters(), **options)

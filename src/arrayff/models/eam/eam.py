@@ -105,9 +105,7 @@ class EAM(Potential[dict[str, Any]]):
             ),
             "density": self._to_backend(spline_coefficients(density, dr)),
             "rphi": self._to_backend(spline_coefficients(rphi, dr)),
-            "nr": self.table.nr,
             "dr": dr,
-            "nrho": self.table.nrho,
             "drho": drho,
         }
         self._param_cache[key] = result

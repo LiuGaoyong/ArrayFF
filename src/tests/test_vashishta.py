@@ -6,7 +6,6 @@ import pathlib
 
 import numpy as np
 import pytest
-import torch
 from _lammps_snapshot import (
     assert_frames_match,
     load_snapshot,
@@ -21,7 +20,6 @@ from arrayff import build_potential
 from arrayff.data import resolve_potential
 from arrayff.io.export import export
 from arrayff.models.vashishta import Vashishta
-from arrayff.models.vashishta._torch import VashishtaTorch
 
 
 def _rattled_sic() -> Atoms:
@@ -32,6 +30,7 @@ def _rattled_sic() -> Atoms:
 
 
 def test_vashishta_analytic_vs_autodiff() -> None:
+    pytest.importorskip("autograd")
     atoms = _rattled_sic()
     pot = Vashishta("SiC.vashishta", backend="numpy")
     res_a = pot.evaluate(
@@ -54,6 +53,9 @@ def test_vashishta_analytic_vs_autodiff() -> None:
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
 def test_vashishta_backends(backend: str) -> None:
+    if backend != "numpy":
+        pytest.importorskip(backend)
+        pytest.importorskip("autoray")
     atoms = _rattled_sic()
     ref = Vashishta("SiC.vashishta", backend="numpy")
     pot = build_potential(
@@ -89,6 +91,9 @@ def test_vashishta_matches_lammps() -> None:
 
 
 def test_vashishta_torch_gradients_and_export(tmp_path: pathlib.Path) -> None:
+    torch = pytest.importorskip("torch")
+    from arrayff.models.vashishta._torch import VashishtaTorch
+
     atoms = _rattled_sic()
     mod = VashishtaTorch("SiC.vashishta")
     e = mod.energy_tensor(atoms)

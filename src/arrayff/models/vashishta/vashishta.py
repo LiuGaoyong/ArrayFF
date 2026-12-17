@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import pathlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar
 
 import numpy as np
-from ase.data import chemical_symbols
 
-from arrayff.core.dispatch import do, segment_sum
+from arrayff.core.dispatch import active_indices, do, segment_sum
 from arrayff.core.system import System, graph_sum, graph_volume
 from arrayff.data import resolve_potential
 from arrayff.io.vashishta import VashishtaParameters, read_vashishta
@@ -31,37 +30,31 @@ def _raw_pair(
     D: Any,
     inv_l4: Any,
     W: Any,
+    *,
+    with_derivative: bool = True,
 ) -> tuple[Any, Any]:
-    """Unshifted two-body Vashishta energy ``U(r)`` and derivative ``U'(r)``."""
+    """Unshifted two-body Vashishta energy ``U(r)`` and optional ``U'(r)``."""
     inv_r = 1.0 / r
     inv_r2 = inv_r * inv_r
     inv_r4 = inv_r2 * inv_r2
     inv_r6 = inv_r4 * inv_r2
 
     steric = H * (inv_r**eta)
-    d_steric = -eta * steric * inv_r
-
     exp1 = do("exp", -r * inv_l1)
     coul = qq * inv_r * exp1
-    d_coul = -coul * (inv_r + inv_l1)
-
     exp4 = do("exp", -r * inv_l4)
     dip = -D * inv_r4 * exp4
-    d_dip = -dip * (4.0 * inv_r + inv_l4)
-
     vdw = -W * inv_r6
-    d_vdw = -6.0 * vdw * inv_r
-
     u = steric + coul + dip + vdw
+    if not with_derivative:
+        return u, None
+
+    d_steric = -eta * steric * inv_r
+    d_coul = -coul * (inv_r + inv_l1)
+    d_dip = -dip * (4.0 * inv_r + inv_l4)
+    d_vdw = -6.0 * vdw * inv_r
     du = d_steric + d_coul + d_dip + d_vdw
     return u, du
-
-
-def _active_indices(mask: Any) -> np.ndarray | None:
-    """Return flat indices of active entries on eager NumPy, else ``None``."""
-    if type(mask) is np.ndarray:
-        return np.flatnonzero(mask)
-    return None
 
 
 class Vashishta(Potential[dict[str, Any]]):
@@ -96,18 +89,16 @@ class Vashishta(Potential[dict[str, Any]]):
         element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         if isinstance(potential, VashishtaParameters):
-            self.parameters = potential
+            self._potential_params = potential
         else:
-            self.parameters = read_vashishta(
+            self._potential_params = read_vashishta(
                 resolve_potential(potential, self.data_subdir)
             )
         self.ke = float(ke)
-        cutoff = self.parameters.max_cutoff()
+        cutoff = self._potential_params.max_cutoff()
         if cutoff <= 0.0:
             raise ValueError("Vashishta potential has zero cutoff")
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
-        self._triplets_for: Any = None
-        self._extended: Neighbors | None = None
         super().__init__(
             cutoff,
             backend=backend,
@@ -122,6 +113,14 @@ class Vashishta(Potential[dict[str, Any]]):
             element_map=element_map,
         )
 
+    @property
+    def potential_params(self) -> VashishtaParameters:
+        return self._potential_params
+
+    @property
+    def parameters(self) -> VashishtaParameters:
+        return self._potential_params
+
     def _extend_neighbors(self, system: System, nbrs: Neighbors) -> Neighbors:
         if nbrs.triplets is not None:
             return nbrs
@@ -130,7 +129,7 @@ class Vashishta(Potential[dict[str, Any]]):
         r0_max = max(
             (
                 float(e.r0)
-                for e in self.parameters.entries.values()
+                for e in self._potential_params.entries.values()
                 if e.B != 0.0
             ),
             default=0.0,
@@ -146,15 +145,9 @@ class Vashishta(Potential[dict[str, Any]]):
         return Neighbors(pairs=nbrs.pairs, triplets=triplets)
 
     def _symbols(self, elements: np.ndarray) -> list[str]:
-        mapped = self._map_elements(elements)
-        return [chemical_symbols[int(z)] for z in mapped]
+        return self._map_symbols(elements)
 
-    def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        key = tuple(int(z) for z in elements)
-        cached = self._param_cache.get(key)
-        if cached is not None:
-            return cached
-        syms = self._symbols(elements)
+    def _tables_for_symbols(self, syms: Sequence[str]) -> dict[str, Any]:
         s = len(syms)
         H = np.zeros((s, s))
         eta = np.ones((s, s))
@@ -167,7 +160,7 @@ class Vashishta(Potential[dict[str, Any]]):
 
         for i, ei in enumerate(syms):
             for j, ej in enumerate(syms):
-                e = self.parameters.entry(ei, ej, ej)
+                e = self._potential_params.entry(ei, ej, ej)
                 H[i, j] = e.H
                 eta[i, j] = e.eta
                 qq[i, j] = self.ke * e.Zi * e.Zj
@@ -185,14 +178,14 @@ class Vashishta(Potential[dict[str, Any]]):
         for i, ei in enumerate(syms):
             for j, ej in enumerate(syms):
                 for k, ek in enumerate(syms):
-                    e = self.parameters.entry(ei, ej, ek)
+                    e = self._potential_params.entry(ei, ej, ek)
                     B3[i, j, k] = e.B
                     gamma3[i, j, k] = e.gamma
                     r0_3[i, j, k] = e.r0
                     C3[i, j, k] = e.C
                     cos0_3[i, j, k] = e.cos0
 
-        out = {
+        return {
             "H": self._to_backend(H),
             "eta": self._to_backend(eta),
             "qq": self._to_backend(qq),
@@ -207,6 +200,13 @@ class Vashishta(Potential[dict[str, Any]]):
             "C3": self._to_backend(C3),
             "cos0_3": self._to_backend(cos0_3),
         }
+
+    def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
+        key = tuple(int(z) for z in elements)
+        cached = self._param_cache.get(key)
+        if cached is not None:
+            return cached
+        out = self._tables_for_symbols(self._symbols(elements))
         self._param_cache[key] = out
         return out
 
@@ -238,7 +238,17 @@ class Vashishta(Potential[dict[str, Any]]):
         inv_l4 = params["inv_l4"][si, sj]
         W = params["W"][si, sj]
 
-        u_r, du_r = _raw_pair(r_safe, H, eta, qq, inv_l1, D, inv_l4, W)
+        u_r, du_r = _raw_pair(
+            r_safe,
+            H,
+            eta,
+            qq,
+            inv_l1,
+            D,
+            inv_l4,
+            W,
+            with_derivative=with_derivatives,
+        )
         rc_grid = params["rc"]
         rc_grid_safe = do("where", rc_grid > 0.0, rc_grid, 1.0)
         u_rc_grid, du_rc_grid = _raw_pair(
@@ -289,7 +299,7 @@ class Vashishta(Potential[dict[str, Any]]):
         if triplets.mask is not None:
             inside3 = do("logical_and", inside3, triplets.mask)
 
-        active = _active_indices(inside3)
+        active = active_indices(inside3)
         if active is not None:
             if len(active) == 0:
                 return energies, view, pair_coeff, None, None

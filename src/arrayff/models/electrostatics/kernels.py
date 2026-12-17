@@ -62,14 +62,26 @@ class CoulombKernel(abc.ABC):
 
     @abc.abstractmethod
     def full(
-        self, r: Any, si: Any, sj: Any, params: dict[str, Any]
+        self,
+        r: Any,
+        si: Any,
+        sj: Any,
+        params: dict[str, Any],
+        *,
+        with_derivative: bool = True,
     ) -> tuple[Any, Any]:
-        """Return ``K(r)`` and ``dK/dr``."""
+        """Return ``K(r)`` and ``dK/dr`` (or ``None`` if omitted)."""
 
     def remainder(
-        self, r: Any, si: Any, sj: Any, params: dict[str, Any]
+        self,
+        r: Any,
+        si: Any,
+        sj: Any,
+        params: dict[str, Any],
+        *,
+        with_derivative: bool = True,
     ) -> tuple[Any, Any]:
-        """Return ``K(r) - 1/r`` and its derivative."""
+        """Return ``K(r) - 1/r`` and its derivative (or ``None``)."""
         raise ScopeError(
             f"{type(self).__name__} cannot be combined with an Ewald sum"
         )
@@ -84,12 +96,16 @@ class PointKernel(CoulombKernel):
 
     name = "point"
 
-    def full(self, r, si, sj, params):
+    def full(self, r, si, sj, params, *, with_derivative: bool = True):
         inverse = 1.0 / r
+        if not with_derivative:
+            return inverse, None
         return inverse, -inverse * inverse
 
-    def remainder(self, r, si, sj, params):
+    def remainder(self, r, si, sj, params, *, with_derivative: bool = True):
         zero = r * 0.0
+        if not with_derivative:
+            return zero, None
         return zero, zero
 
 
@@ -103,15 +119,19 @@ class GaussianKernel(CoulombKernel):
             raise ValueError("width must be positive")
         self.width = float(width)
 
-    def full(self, r, si, sj, params):
+    def full(self, r, si, sj, params, *, with_derivative: bool = True):
         lam = self.width
         erf = do("scipy.special.erf", r / lam)
+        if not with_derivative:
+            return erf / r, None
         gauss = 2.0 / (lam * _SQRT_PI) * do("exp", -((r / lam) ** 2))
         return erf / r, gauss / r - erf / (r * r)
 
-    def remainder(self, r, si, sj, params):
+    def remainder(self, r, si, sj, params, *, with_derivative: bool = True):
         lam = self.width
         erfc = do("scipy.special.erfc", r / lam)
+        if not with_derivative:
+            return -erfc / r, None
         gauss = 2.0 / (lam * _SQRT_PI) * do("exp", -((r / lam) ** 2))
         return -erfc / r, gauss / r + erfc / (r * r)
 
@@ -150,9 +170,11 @@ class PairGaussianKernel(CoulombKernel):
         right = alpha[sj]
         return do("sqrt", left * right / (left + right))
 
-    def full(self, r, si, sj, params):
+    def full(self, r, si, sj, params, *, with_derivative: bool = True):
         beta = self._beta(si, sj, params)
         erf = do("scipy.special.erf", beta * r)
+        if not with_derivative:
+            return erf / r, None
         gauss = (
             2.0
             * beta
@@ -161,9 +183,11 @@ class PairGaussianKernel(CoulombKernel):
         )
         return erf / r, gauss / r - erf / (r * r)
 
-    def remainder(self, r, si, sj, params):
+    def remainder(self, r, si, sj, params, *, with_derivative: bool = True):
         beta = self._beta(si, sj, params)
         erfc = do("scipy.special.erfc", beta * r)
+        if not with_derivative:
+            return -erfc / r, None
         gauss = (
             2.0
             * beta
@@ -199,17 +223,21 @@ class ShieldedKernel(CoulombKernel):
         self.width = float(width)
         self.taper_cutoff = float(taper_cutoff)
 
-    def full(self, r, si, sj, params):
+    def full(self, r, si, sj, params, *, with_derivative: bool = True):
         inverse = 1.0 / do("sqrt", r * r + self.width * self.width)
+        if not with_derivative:
+            return inverse, None
         return inverse, -r * inverse**3
 
-    def remainder(self, r, si, sj, params):
+    def remainder(self, r, si, sj, params, *, with_derivative: bool = True):
         inverse = 1.0 / do("sqrt", r * r + self.width * self.width)
         value = inverse - 1.0 / r
-        derivative = -r * inverse**3 + 1.0 / (r * r)
         switch, d_switch = quintic_switch(
             r, _TAPER_START * self.taper_cutoff, self.taper_cutoff
         )
+        if not with_derivative:
+            return value * switch, None
+        derivative = -r * inverse**3 + 1.0 / (r * r)
         return value * switch, derivative * switch + value * d_switch
 
     def remainder_cutoff(self, accuracy: float) -> float:
@@ -244,13 +272,15 @@ class ReaxFFShieldedKernel(CoulombKernel):
             raise ValueError("gamma must be positive")
         return {"gamma": gamma}
 
-    def full(self, r, si, sj, params):
+    def full(self, r, si, sj, params, *, with_derivative: bool = True):
         gamma = params["gamma"]
         screening = (gamma[si] * gamma[sj]) ** -1.5
         cubed = r * r * r + screening
         denominator = cubed ** (1.0 / 3.0)
         taper, d_taper = reaxff_taper(r, self.range, self.inner)
         value = taper / denominator
+        if not with_derivative:
+            return value, None
         derivative = d_taper / denominator - value * r * r / cubed
         return value, derivative
 

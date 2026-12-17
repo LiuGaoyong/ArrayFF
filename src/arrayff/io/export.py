@@ -98,14 +98,142 @@ def _is_directory(path: pathlib.Path, text: str) -> bool:
     return path.is_dir() or not path.suffix or text.endswith(("/", "\\"))
 
 
+def _check_target(model: Any, path: pathlib.Path) -> None:
+    """Validate that ``model`` can be exported to ``path``'s suffix."""
+    suffix = path.suffix.lower()
+    name = type(model).__name__
+    if suffix in _FFIELD:
+        if not name.startswith("ReaxFF"):
+            raise ValueError(
+                f"{suffix!r} export requires a ReaxFF model, got {name}"
+            )
+        return
+    if suffix in _MEAM:
+        if not name.startswith("MEAM"):
+            raise ValueError(
+                f"{suffix!r} export requires a MEAM model, got {name}"
+            )
+        return
+    if suffix == ".uf3":
+        if not name.startswith(("UF3", "UF2")):
+            raise ValueError(
+                f"{suffix!r} export requires a UF2/UF3 model, got {name}"
+            )
+        return
+    if suffix in _EAM:
+        if not name.startswith("EAM"):
+            raise ValueError(
+                f"{suffix!r} export requires an EAM model, got {name}"
+            )
+        table = getattr(model, "table", None)
+        if (
+            table is not None
+            and getattr(table, "is_fs", False)
+            and suffix in (".alloy", ".setfl")
+        ):
+            raise ValueError(
+                "Finnis-Sinclair EAM tables cannot be written as "
+                f"{suffix!r}; use a .fs / .eam.fs suffix"
+            )
+        return
+    if suffix == ".adp":
+        if not name.startswith("ADP"):
+            raise ValueError(
+                f"{suffix!r} export requires an ADP model, got {name}"
+            )
+        return
+    if suffix == ".sw":
+        if not name.startswith(("SW", "StillingerWeber")):
+            raise ValueError(
+                f"{suffix!r} export requires a Stillinger-Weber model, "
+                f"got {name}"
+            )
+        return
+    if (
+        suffix in (".tersoff", ".mod", ".zbl")
+        or ".tersoff" in path.name.lower()
+    ):
+        if not name.startswith("Tersoff"):
+            if name.startswith("ZBL"):
+                raise ValueError(
+                    "ZBL potentials export to '.json'; '.zbl' is reserved "
+                    "for Tersoff/ZBL potentials"
+                )
+            raise ValueError(
+                f"{suffix!r} export requires a Tersoff model, got {name}"
+            )
+        return
+    if suffix == ".vashishta":
+        if not name.startswith("Vashishta"):
+            raise ValueError(
+                f"{suffix!r} export requires a Vashishta model, got {name}"
+            )
+        return
+    if suffix in (".kc", ".kc-full"):
+        if not name.startswith(("KC", "KolmogorovCrespi")):
+            raise ValueError(
+                f"{suffix!r} export requires a Kolmogorov-Crespi model, "
+                f"got {name}"
+            )
+        return
+    if suffix == ".ilp":
+        if not name.startswith("ILP"):
+            raise ValueError(
+                f"{suffix!r} export requires an ILP model, got {name}"
+            )
+        return
+    if suffix in (".snapcoeff", ".snap"):
+        if not name.startswith("SNAP"):
+            raise ValueError(
+                f"{suffix!r} export requires a SNAP model, got {name}"
+            )
+        return
+    if suffix == ".json":
+        json_models = {
+            "UF3Torch",
+            "UF2Torch",
+            "UF3",
+            "UF2",
+            "LJTorch",
+            "LennardJones",
+            "MorseTorch",
+            "Morse",
+            "LJ93Torch",
+            "LennardJones93",
+            "BuckinghamTorch",
+            "Buckingham",
+            "ZBLTorch",
+            "ZBL",
+            "CoulombTorch",
+            "Coulomb",
+            "QEqTorch",
+            "QEq",
+            "EEMTorch",
+            "EEM",
+            "PQEqTorch",
+            "PQEq",
+            "EMTTorch",
+            "EMT",
+        }
+        if name not in json_models:
+            raise ValueError(f"{name} has no JSON parameter export")
+        return
+    raise ValueError(
+        f"unknown export format {suffix!r}; use .ffield/.reax, "
+        ".meam/.library, .eam.alloy/.eam.fs/.setfl, .adp, .sw, "
+        ".tersoff/.tersoff.mod/.tersoff.zbl, .vashishta, .KC/.KC-full, "
+        ".ILP, .snapcoeff, .uf3 or .json"
+    )
+
+
 def export_targets(
     model: Any, path: str | pathlib.Path | Mapping[str, Any]
 ) -> list[tuple[Any, pathlib.Path]]:
     """``(component, file)`` pairs :func:`export` writes; nothing written.
 
-    Raises ``ValueError`` for unknown component names or a single file
-    with several trainable components (``arrayff train`` calls this before
-    the first epoch).
+    Raises ``ValueError`` for unknown component names, incompatible suffixes
+    or a single file with several trainable components (``arrayff train``
+    calls this before the first epoch).
     """
     composite = hasattr(model, "trainable") and hasattr(model, "component")
     if isinstance(path, Mapping):
@@ -122,49 +250,63 @@ def export_targets(
                 f"export names {unknown} are not components of "
                 f"{model.spec!r} ({list(model.names)})"
             )
-        return [
+        targets = [
             (model.component(name), pathlib.Path(target))
             for name, target in path.items()
         ]
-    text = str(path)
-    path = pathlib.Path(path)
-    if not _is_directory(path, text):
-        return [(exportable_component(model), path)]
-    if composite:
-        names = list(model.trainable.keys())
-        if not names:
-            raise ValueError(f"{model.spec!r} has no trainable component")
-        components = [(name, model.component(name)) for name in names]
     else:
-        components = [(getattr(model, "name", "model"), model)]
-    return [
-        (component, path / f"{name}{default_suffix(component)}")
-        for name, component in components
-    ]
+        text = str(path)
+        p = pathlib.Path(path)
+        if not _is_directory(p, text):
+            targets = [(exportable_component(model), p)]
+        elif composite:
+            names = list(model.trainable.keys())
+            if not names:
+                raise ValueError(f"{model.spec!r} has no trainable component")
+            targets = [
+                (
+                    model.component(name),
+                    p / f"{name}{default_suffix(model.component(name))}",
+                )
+                for name in names
+            ]
+        else:
+            targets = [
+                (
+                    model,
+                    p
+                    / f"{getattr(model, 'name', 'model')}"
+                    f"{default_suffix(model)}",
+                )
+            ]
+    for component, target in targets:
+        _check_target(component, target)
+    return targets
 
 
 def _values(tensor: Any) -> list[float]:
-    import torch
-
-    if isinstance(tensor, torch.Tensor):
+    if hasattr(tensor, "detach"):
         tensor = tensor.detach().cpu()
     return [float(v) for v in np.asarray(tensor).reshape(-1)]
 
 
 def _per_element(elements: list[int], values: Any) -> dict[str, float]:
-    return {str(z): v for z, v in zip(elements, _values(values))}
+    return {str(z): v for z, v in zip(elements, _values(values), strict=True)}
+
+
+def _plain_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(int(k)): float(v) for k, v in value.items()}
+    return float(value)
 
 
 def _json_parameters(model: Any) -> dict[str, Any]:
     """Per element parameters of the pairwise and charge modules."""
-    import torch
-
     name = type(model).__name__
     elements = [int(z) for z in getattr(model, "elements", [])]
     if name == "LJTorch":
-        # The KIM universal form: per element cutoff (fixed during
-        # training), energy shifted to zero there, Lorentz-Berthelot mixing
-        # with arithmetic cutoff mixing.
+        import torch
+
         return {
             "model": "lj",
             "form": "kim",
@@ -174,7 +316,40 @@ def _json_parameters(model: Any) -> dict[str, Any]:
             "shift": True,
             "mixing": {"sigma": "arithmetic", "epsilon": "geometric"},
         }
+    if name == "LennardJones":
+        if model.kim:
+            from arrayff.models.pairwise.lj_kim import KIM_LJ_PARAMETERS
+
+            return {
+                "model": "lj",
+                "form": "kim",
+                "epsilon": {
+                    str(z): float(row[1])
+                    for z, row in KIM_LJ_PARAMETERS.items()
+                },
+                "sigma": {
+                    str(z): float(row[2])
+                    for z, row in KIM_LJ_PARAMETERS.items()
+                },
+                "cutoff": {
+                    str(z): float(row[0])
+                    for z, row in KIM_LJ_PARAMETERS.items()
+                },
+                "shift": bool(model.shift),
+                "mixing": {"sigma": "arithmetic", "epsilon": "geometric"},
+            }
+        return {
+            "model": "lj",
+            "form": "explicit",
+            "sigma": _plain_value(model.sigma),
+            "epsilon": _plain_value(model.epsilon),
+            "cutoff": float(model.cutoff),
+            "shift": bool(model.shift),
+            "smooth": bool(model.smooth),
+        }
     if name in ("MorseTorch", "LJ93Torch", "BuckinghamTorch"):
+        import torch
+
         kind = {
             "MorseTorch": "morse",
             "LJ93Torch": "lj93",
@@ -187,12 +362,58 @@ def _json_parameters(model: Any) -> dict[str, Any]:
         for key, raw in model.raw.items():
             data[key] = _per_element(elements, torch.exp(raw))
         return data
+    if name == "Morse":
+        return {
+            "model": "morse",
+            "r0": _plain_value(model.r0),
+            "depth": _plain_value(model.depth),
+            "a": _plain_value(model.a),
+            "cutoff": float(model.cutoff),
+            "shift": bool(model.shift),
+            "smooth": bool(model.smooth),
+        }
+    if name == "LennardJones93":
+        return {
+            "model": "lj93",
+            "r0": _plain_value(model.r0),
+            "depth": _plain_value(model.depth),
+            "cutoff": float(model.cutoff),
+            "shift": bool(model.shift),
+            "smooth": bool(model.smooth),
+        }
+    if name == "Buckingham":
+        data = {
+            "model": "buck",
+            "cutoff": float(model.cutoff),
+            "shift": bool(model.shift),
+            "smooth": bool(model.smooth),
+        }
+        if model.pairs is not None:
+            data["pairs"] = {
+                f"{zi}-{zj}": [float(a_), float(rho_), float(c_)]
+                for (zi, zj), (a_, rho_, c_) in model.pairs.items()
+            }
+        else:
+            data["A"] = _plain_value(model.A)
+            data["rho"] = _plain_value(model.rho)
+            data["C"] = _plain_value(model.C)
+        return data
     if name == "ZBLTorch":
+        import torch
+
         return {
             "model": "zbl",
             "inner": float(model.inner),
             "cutoff": float(model.cutoff),
             "z": _per_element(elements, torch.exp(model.raw_z)),
+            "ke": float(model.ke),
+        }
+    if name == "ZBL":
+        return {
+            "model": "zbl",
+            "inner": float(model.inner),
+            "cutoff": float(model.cutoff),
+            "z": None if model.z is None else _plain_value(model.z),
             "ke": float(model.ke),
         }
     if name == "CoulombTorch":
@@ -206,7 +427,24 @@ def _json_parameters(model: Any) -> dict[str, Any]:
             "alpha": float(model.alpha),
             "ke": float(model.ke),
         }
+    if name == "Coulomb":
+        return {
+            "model": "coul",
+            "charges": (
+                None
+                if model.element_charges is None
+                else _plain_value(model.element_charges)
+            ),
+            "solver": (
+                model.solver if isinstance(model.solver, str) else "custom"
+            ),
+            "cutoff": float(model.cutoff),
+            "alpha": float(model.alpha),
+            "ke": float(model.ke),
+        }
     if name in ("QEqTorch", "EEMTorch"):
+        import torch
+
         hardness = torch.exp(model.raw_hardness)
         key = "J" if name == "QEqTorch" else "eta"
         return {
@@ -216,7 +454,19 @@ def _json_parameters(model: Any) -> dict[str, Any]:
             "shielding": float(model.shielding),
             "q_total": float(model.q_total),
         }
+    if name in ("QEq", "EEM"):
+        key = "J" if name == "QEq" else "eta"
+        hardness_val = model.J if name == "QEq" else model.eta
+        return {
+            "model": "qeq" if name == "QEq" else "eem",
+            "chi": _plain_value(model.chi),
+            key: _plain_value(hardness_val),
+            "shielding": float(model.shielding),
+            "q_total": float(model.q_total),
+        }
     if name == "PQEqTorch":
+        import torch
+
         data = model._element_data(np.asarray(elements))
         radius = torch.exp(model.raw_radius)
         return {
@@ -226,6 +476,27 @@ def _json_parameters(model: Any) -> dict[str, Any]:
             "K_s": _per_element(elements, torch.exp(model.raw_spring)),
             "radius": _per_element(elements, radius),
             "Z": _per_element(elements, data["Z"]),
+            "lam": float(model.lam),
+            "q_total": float(model.q_total),
+        }
+    if name == "PQEq":
+        from arrayff.models.electrostatics.pqeq import PQEQ_PARAMETERS
+
+        def _pq_field(val: Any, col: int) -> Any:
+            if val is None:
+                return {
+                    str(z): float(row[col])
+                    for z, row in PQEQ_PARAMETERS.items()
+                }
+            return _plain_value(val)
+
+        return {
+            "model": "pqeq",
+            "chi": _pq_field(model._chi, 0),
+            "J": _pq_field(model._J, 1),
+            "radius": _pq_field(model._radius, 2),
+            "K_s": _pq_field(model._spring, 3),
+            "Z": _pq_field(model._core_charge, 4),
             "lam": float(model.lam),
             "q_total": float(model.q_total),
         }
@@ -256,7 +527,9 @@ def _emt_json(model: Any) -> dict[str, Any]:
 
 def read_emt_json(path: str | pathlib.Path) -> dict[str, Any]:
     """Keyword arguments of :class:`~arrayff.models.EMT` from EMT JSON."""
-    data = json.loads(pathlib.Path(path).read_text())
+    data = json.loads(
+        pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+    )
     if data.get("model") != "emt":
         raise ValueError(f"{path}: not an EMT parameter file")
     return {
@@ -269,7 +542,9 @@ def read_emt_json(path: str | pathlib.Path) -> dict[str, Any]:
 
 def read_parameters_json(path: str | pathlib.Path) -> dict[str, Any]:
     """Read :func:`export` JSON; per element tables get ``int`` keys."""
-    data = json.loads(pathlib.Path(path).read_text())
+    data = json.loads(
+        pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+    )
 
     def per_element(value: Any) -> bool:
         return isinstance(value, dict) and all(k.isdigit() for k in value)
@@ -306,6 +581,7 @@ def export(
 
 def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
     """Write one component to ``path`` in the format of its suffix."""
+    _check_target(model, path)
     suffix = path.suffix.lower()
     if suffix in _FFIELD:
         from arrayff.io.reaxff_ffield import write_ffield
@@ -334,7 +610,7 @@ def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
         parameters = (
             model.as_parameters()
             if hasattr(model, "as_parameters")
-            else model.parameters
+            else model.potential_params
         )
         if suffix == ".uf3":
             write_uf3_lammps(parameters, path)
@@ -370,7 +646,7 @@ def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
         params = (
             model.as_parameters()
             if hasattr(model, "as_parameters")
-            else model.parameters
+            else model.potential_params
         )
         write_sw(params, path)
         return [path]
@@ -383,7 +659,7 @@ def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
         params = (
             model.as_parameters()
             if hasattr(model, "as_parameters")
-            else model.parameters
+            else model.potential_params
         )
         write_tersoff(params, path)
         return [path]
@@ -393,7 +669,7 @@ def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
         params = (
             model.as_parameters()
             if hasattr(model, "as_parameters")
-            else model.parameters
+            else model.potential_params
         )
         write_vashishta(params, path)
         return [path]
@@ -403,7 +679,7 @@ def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
         params = (
             model.as_parameters()
             if hasattr(model, "as_parameters")
-            else model.parameters
+            else model.potential_params
         )
         write_kc(params, path)
         return [path]
@@ -413,7 +689,7 @@ def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
         params = (
             model.as_parameters()
             if hasattr(model, "as_parameters")
-            else model.parameters
+            else model.potential_params
         )
         write_ilp(params, path)
         return [path]
@@ -423,14 +699,13 @@ def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
         params = (
             model.as_parameters()
             if hasattr(model, "as_parameters")
-            else model.parameters
+            else model.potential_params
         )
         c_path, p_path = write_snap(params, path)
         return [c_path, p_path]
     if suffix == ".json":
-        path.write_text(json.dumps(_json_parameters(model), indent=1))
+        path.write_text(
+            json.dumps(_json_parameters(model), indent=1), encoding="utf-8"
+        )
         return [path]
-    raise ValueError(
-        f"unknown export format {suffix!r}; use .ffield, .meam/.library, "
-        ".eam.alloy/.setfl, .uf3 or .json"
-    )
+    raise ValueError(f"unknown export format {suffix!r}")

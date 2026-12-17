@@ -26,6 +26,7 @@ conditions are not supported.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from arrayff.models.electrostatics.charges.qeq import QEqCharges
@@ -87,6 +88,7 @@ class QEq(Electrostatics):
         method: str = "auto",
         skin: float = 0.0,
         builder: str = "auto",
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         if shielding <= 0.0:
             raise ValueError("shielding must be positive")
@@ -107,6 +109,7 @@ class QEq(Electrostatics):
             method=method,
             skin=skin,
             builder=builder,
+            element_map=element_map,
             **options,
         )
         self.chi = chi

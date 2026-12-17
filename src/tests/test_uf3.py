@@ -178,9 +178,9 @@ def test_lammps_file_round_trip(tmp_path):
     assert again.elements == parameters.elements
     for key, (knots, coeff) in parameters.threebody.items():
         np.testing.assert_array_equal(again.threebody[key][1], coeff)
-        for a, b in zip(again.threebody[key][0], knots):
+        for a, b in zip(again.threebody[key][0], knots, strict=True):
             np.testing.assert_array_equal(a, b)
-    for key, (knots, coeff) in parameters.twobody.items():
+    for key, (_knots, coeff) in parameters.twobody.items():
         np.testing.assert_array_equal(again.twobody[key][1], coeff)
 
 
@@ -259,7 +259,7 @@ def test_ridge_fit_three_body_interpolates_training_data():
         [r["stress"] for r in labels],
         alpha=1e-10,
     )
-    for atoms, label in zip(train, labels):
+    for atoms, label in zip(train, labels, strict=True):
         got = fitted.evaluate(atoms, properties=PROPS)
         np.testing.assert_allclose(got["forces"], label["forces"], atol=1e-5)
         assert got["energy"] == pytest.approx(label["energy"], abs=1e-4)

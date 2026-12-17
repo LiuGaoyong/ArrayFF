@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from ase.data import chemical_symbols
 from torch import nn
 
 from arrayff.io.tersoff import TersoffEntry, TersoffParameters
@@ -22,9 +21,11 @@ class TersoffTorch(Tersoff, TorchPotential):
     """Trainable Tersoff potential.
 
     Trains the pair prefactors/exponents (``A``, ``B``, ``lambda1``,
-    ``lambda2``) and bond-order parameters (``beta``, ``n``, ``h``), keeping
-    cutoffs (``R``, ``D``) fixed so the neighbour table stays valid.
+    ``lambda2``) and angular parameter (``h``), keeping cutoffs (``R``,
+    ``D``) fixed so the neighbour table stays valid.
     """
+
+    parameters = nn.Module.parameters  # type: ignore[assignment]
 
     def __init__(
         self,
@@ -50,14 +51,9 @@ class TersoffTorch(Tersoff, TorchPotential):
             skin=skin,
             element_map=element_map,
         )
-        syms = list(self.parameters.elements)
+        syms = list(self._potential_params.elements)
         self._param_symbols = syms
-        base = Tersoff.element_parameters(
-            self,
-            np.array(
-                [chemical_symbols.index(s) for s in syms], dtype=np.int64
-            ),
-        )
+        base = self._tables_for_symbols(syms)
         self.A_param = nn.Parameter(base["A"].detach().clone())
         self.B_param = nn.Parameter(base["B"].detach().clone())
         self.lam1_param = nn.Parameter(base["lam1"].detach().clone())
@@ -72,8 +68,7 @@ class TersoffTorch(Tersoff, TorchPotential):
         self._init_placement(dtype, device)
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        mapped = self._map_elements(elements)
-        syms = [chemical_symbols[int(z)] for z in mapped]
+        syms = self._map_symbols(elements)
         idx = torch.as_tensor(
             [self._param_symbols.index(s) for s in syms],
             dtype=torch.long,
@@ -116,7 +111,7 @@ class TersoffTorch(Tersoff, TorchPotential):
         for i, ei in enumerate(syms):
             for j, ej in enumerate(syms):
                 for k, ek in enumerate(syms):
-                    orig = self.parameters.entry(ei, ej, ek)
+                    orig = self._potential_params.entry(ei, ej, ek)
                     if j == k:
                         entries[(ei, ej, ek)] = TersoffEntry(
                             **{
@@ -139,5 +134,24 @@ class TersoffTorch(Tersoff, TorchPotential):
             entries=entries, elements=tuple(syms), variant=self.variant
         )
 
-    def forward(self, atoms: Any) -> torch.Tensor:
-        return self.energy_tensor(atoms)
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> Tersoff:
+        """Plain :class:`Tersoff` holding the current trained parameters."""
+        options: dict[str, Any] = {
+            "variant": self.variant,
+            "backend": backend,
+            "dtype": dtype,
+            "device": device,
+            "max_neighbors": self.max_neighbors,
+            "builder": self.builder,
+            "skin": self.skin,
+            "element_map": self._element_map,
+        }
+        options.update(kwargs)
+        return Tersoff(self.as_parameters(), **options)

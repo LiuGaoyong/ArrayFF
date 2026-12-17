@@ -105,7 +105,10 @@ def _numpy_sym_gram(
     cos: np.ndarray, sin: np.ndarray, weight: np.ndarray, volume: float
 ) -> np.ndarray:
     """``(cos * weight @ cos.T + sin * weight @ sin.T) / volume`` via DSYRK."""
-    from scipy.linalg.blas import dsyrk
+    from scipy.linalg import blas
+
+    blas_any: Any = blas
+    dsyrk = blas_any.dsyrk
 
     sw = np.sqrt(weight)
     out = dsyrk(1.0 / volume, cos * sw, lower=1)
@@ -165,14 +168,20 @@ class EwaldSolver(CoulombSolver):
         )
 
     # -- kernels ---------------------------------------------------------------
-    def pair_terms(self, r, si, sj, kernel, params, nbrs):
+    def pair_terms(
+        self, r, si, sj, kernel, params, nbrs, *, with_derivative: bool = True
+    ):
         alpha = nbrs.reciprocal.alpha
         erfc = do("scipy.special.erfc", alpha * r)
         phi = erfc / r
+        rest, d_rest = kernel.remainder(
+            r, si, sj, params, with_derivative=with_derivative
+        )
+        if not with_derivative:
+            return phi + rest, None
         dphi = -2.0 * alpha / _SQRT_PI * do(
             "exp", -((alpha * r) ** 2)
         ) / r - erfc / (r * r)
-        rest, d_rest = kernel.remainder(r, si, sj, params)
         return phi + rest, dphi + d_rest
 
     @staticmethod

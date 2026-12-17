@@ -87,7 +87,7 @@ class _Columns:
     """Map ``(table, row, index...)`` to a column number."""
 
     def __init__(self, model: UF3, fit_onebody: bool) -> None:
-        p = model.parameters
+        p = model.potential_params
         trim = p.trailing_trim
         labels: list[tuple] = []
         self.onebody = {}
@@ -96,7 +96,7 @@ class _Columns:
                 self.onebody[symbol] = len(labels)
                 labels.append(("onebody", symbol))
         self.pair = []
-        for row, key in enumerate(model.pair_keys):
+        for key in model.pair_keys:
             n_free = len(p.twobody[key][1]) - trim
             table = np.full(model.pair_coeff.shape[1], -1, dtype=np.int64)
             for n in range(max(n_free, 0)):
@@ -106,7 +106,7 @@ class _Columns:
         self.pair.append(np.full(model.pair_coeff.shape[1], -1, np.int64))
         self.triple = []
         if model.triple_coeff is not None:
-            for row, key in enumerate(model.triple_keys):
+            for key in model.triple_keys:
                 coeff = p.threebody[key][1]
                 free = [n - trim for n in coeff.shape]
                 table = np.full(
@@ -155,7 +155,7 @@ def _structure(
     virial = np.zeros((9, size)) if want_stress else None
 
     species = np.asarray(system.species)
-    for symbol in atoms.get_chemical_symbols():
+    for symbol in model._map_symbols(np.asarray(atoms.numbers)):
         if symbol in columns.onebody:
             energy[0, columns.onebody[symbol]] += 1.0
 
@@ -300,10 +300,11 @@ def design_matrix(
     """Feature blocks of ``structures`` for the knots of ``model``."""
     if model.backend != "numpy":
         model = type(model)(
-            model.parameters,
+            model.potential_params,
             backend="numpy",
             builder=model.builder,
             skin=model.skin,
+            element_map=model._element_map,
         )
     columns = _Columns(model, fit_onebody)
     energies, force_blocks, stress_blocks = [], [], []
@@ -325,8 +326,8 @@ def design_matrix(
 
 
 def _apply(model: UF3, labels: list[tuple], solution: np.ndarray) -> UF3:
-    parameters = model.parameters.copy()
-    for label, value in zip(labels, solution):
+    parameters = model.potential_params.copy()
+    for label, value in zip(labels, solution, strict=True):
         kind = label[0]
         if kind == "onebody":
             parameters.onebody[label[1]] = float(value)
@@ -410,7 +411,7 @@ def ridge_fit(
         assert stresses is not None and matrix.stress is not None
         rows = [
             np.asarray(s, float)[tuple(np.array(_VOIGT).T)]
-            for s, atoms in zip(stresses, structures)
+            for s, atoms in zip(stresses, structures, strict=True)
             if atoms.cell.rank == 3 and bool(np.all(atoms.pbc))
         ]
         blocks.append(stress_weight * matrix.stress)

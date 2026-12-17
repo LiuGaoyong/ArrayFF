@@ -69,9 +69,17 @@ class CoulombSolver(abc.ABC):
     # -- kernels ---------------------------------------------------------------
     @abc.abstractmethod
     def pair_terms(
-        self, r: Any, si: Any, sj: Any, kernel: Any, params: Any, nbrs: Any
+        self,
+        r: Any,
+        si: Any,
+        sj: Any,
+        kernel: Any,
+        params: Any,
+        nbrs: Any,
+        *,
+        with_derivative: bool = True,
     ) -> tuple[Any, Any]:
-        """Real-space pair interaction and its radial derivative."""
+        """Real-space pair interaction and optional radial derivative."""
 
     def lattice_matrix(self, system: System, nbrs: Any) -> Any | None:
         """Reciprocal/self/background contribution to ``J`` (or ``None``)."""
@@ -104,13 +112,27 @@ class CoulombSolver(abc.ABC):
         return None, None
 
     def real_space(
-        self, system: System, nbrs: Any, kernel: Any, params: Any
+        self,
+        system: System,
+        nbrs: Any,
+        kernel: Any,
+        params: Any,
+        *,
+        with_derivative: bool = True,
     ) -> tuple[PairView, Any, Any]:
         """Return the pair view and the per pair ``(phi, dphi/dr)``."""
         view = pair_view(system, nbrs.pairs)
         si = view.gather_i(system.species)
         sj = view.gather_j(system.species)
-        phi, dphi = self.pair_terms(view.r, si, sj, kernel, params, nbrs)
+        phi, dphi = self.pair_terms(
+            view.r,
+            si,
+            sj,
+            kernel,
+            params,
+            nbrs,
+            with_derivative=with_derivative,
+        )
         return view, phi, dphi
 
     def assemble(
@@ -162,7 +184,9 @@ class CoulombSolver(abc.ABC):
         self, system: System, nbrs: Any, kernel: Any, params: Any
     ) -> Any:
         """Dense Coulomb matrix ``J`` in units of the Coulomb constant."""
-        view, phi, _ = self.real_space(system, nbrs, kernel, params)
+        view, phi, _ = self.real_space(
+            system, nbrs, kernel, params, with_derivative=False
+        )
         return self.assemble(view, phi, system, nbrs)
 
     def potential(

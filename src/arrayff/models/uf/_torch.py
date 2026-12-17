@@ -16,6 +16,7 @@ import torch
 from ase.data import chemical_symbols
 from torch import nn
 
+from arrayff.core.dispatch import do
 from arrayff.io.uf3 import UF3Parameters
 from arrayff.models._torch import TorchPotential
 from arrayff.models.uf.fit import template as uf3_template
@@ -26,6 +27,11 @@ __all__ = ["UF2Torch", "UF3Torch"]
 
 class UF3Torch(UF3, TorchPotential):
     """UF3 with trainable spline coefficients."""
+
+    parameters = nn.Module.parameters  # type: ignore[assignment]
+    pair_mask: torch.Tensor
+    triple_mask: torch.Tensor
+    _triple_sym_buf: torch.Tensor
 
     def __init__(
         self,
@@ -91,10 +97,11 @@ class UF3Torch(UF3, TorchPotential):
             layout=layout,
             element_map=element_map,
         )
-        trim = self.parameters.trailing_trim
+        p = self._potential_params
+        trim = p.trailing_trim
         pair_mask = np.zeros_like(self.pair_coeff)
         for row, key in enumerate(self.pair_keys):
-            pair_mask[row, : len(self.parameters.twobody[key][1]) - trim] = 1
+            pair_mask[row, : len(p.twobody[key][1]) - trim] = 1
         self.pair_param = nn.Parameter(
             torch.tensor(np.array(self.pair_coeff, copy=True), dtype=dtype)
         )
@@ -104,7 +111,7 @@ class UF3Torch(UF3, TorchPotential):
         if self.triple_coeff is not None:
             triple_mask = np.zeros_like(self.triple_coeff)
             for row, key in enumerate(self.triple_keys):
-                shape = self.parameters.threebody[key][1].shape
+                shape = p.threebody[key][1].shape
                 triple_mask[
                     (row,) + tuple(slice(0, n - trim) for n in shape)
                 ] = 1
@@ -116,9 +123,19 @@ class UF3Torch(UF3, TorchPotential):
             self.register_buffer(
                 "triple_mask", torch.tensor(triple_mask, dtype=dtype)
             )
+            self.register_buffer(
+                "_triple_sym_buf",
+                torch.as_tensor(self.triple_symmetric, dtype=torch.bool),
+                persistent=False,
+            )
         self._init_placement(dtype, device)
 
     _cache_coefficients: bool = False
+
+    def _symmetrize(self, coeff: Any) -> Any:
+        flags = self._triple_sym_buf[:, None, None, None]
+        swapped = do("transpose", coeff, (0, 2, 1, 3))
+        return do("where", flags, 0.5 * (coeff + swapped), coeff)
 
     def _coefficients(self) -> tuple[Any, Any]:
         pair = self.pair_param * self.pair_mask
@@ -129,7 +146,7 @@ class UF3Torch(UF3, TorchPotential):
 
     def as_parameters(self) -> UF3Parameters:
         """The current coefficients as :class:`UF3Parameters`."""
-        parameters = self.parameters.copy()
+        parameters = self._potential_params.copy()
         pair, triple = (
             None if t is None else t.detach().cpu().numpy()
             for t in self._coefficients()
@@ -144,6 +161,30 @@ class UF3Torch(UF3, TorchPotential):
                 index = (row,) + tuple(slice(0, n) for n in coeff.shape)
                 parameters.threebody[key] = (knots, triple[index].copy())
         return parameters
+
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> UF3:
+        """Plain :class:`UF3` / :class:`UF2` holding the trained splines."""
+        cls = UF2 if self.bodies < 3 else UF3
+        return cls(
+            self.as_parameters(),
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            max_neighbors=self.max_neighbors,
+            max_triplets=self.max_triplets,
+            builder=self.builder,
+            skin=self.skin,
+            layout=self.layout,
+            element_map=self._element_map,
+            **kwargs,
+        )
 
 
 class UF2Torch(UF3Torch):

@@ -48,11 +48,13 @@ def flat_pairs(table: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         )
     if isinstance(table, NeighborEdgeList):
         source = np.asarray(to_numpy(table.source))
-        return (
-            source,
-            np.asarray(to_numpy(table.target)),
-            np.ones(len(source), dtype=bool),
+        mask = getattr(table, "mask", None)
+        valid = (
+            np.ones(len(source), dtype=bool)
+            if mask is None
+            else np.asarray(to_numpy(mask), dtype=bool)
         )
+        return source, np.asarray(to_numpy(table.target)), valid
     raise TypeError(f"Unsupported neighbour table {type(table).__name__}")
 
 
@@ -122,23 +124,59 @@ def build_triplets(
     return triplets_from_edges(source, target, valid & (distances < cutoff))
 
 
+def _is_sorted(arr: np.ndarray) -> bool:
+    n = len(arr)
+    if n < 2:
+        return True
+    probe = min(n, 32)
+    return bool(
+        arr[0] <= arr[-1]
+        and np.all(arr[: probe - 1] <= arr[1:probe])
+        and np.all(arr[:-1] <= arr[1:])
+    )
+
+
 def _pairs_within_groups(
     source: np.ndarray, keep: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """Every unordered pair of kept edges sharing a source (positions)."""
-    keep = np.flatnonzero(keep)
-    order = keep[np.argsort(source[keep], kind="stable")]
-    if len(order) == 0:
+    if len(keep) == 0:
         empty = np.zeros(0, dtype=np.int64)
         return empty, empty
-    centres = source[order]
+    all_kept = bool(np.all(keep))
+    if all_kept:
+        if _is_sorted(source):
+            order = None
+            centres = source
+        else:
+            order = np.argsort(source, kind="stable")
+            centres = source[order]
+    else:
+        kept = np.flatnonzero(keep)
+        if len(kept) == 0:
+            empty = np.zeros(0, dtype=np.int64)
+            return empty, empty
+        sub = source[kept]
+        if _is_sorted(sub):
+            order = kept
+            centres = sub
+        else:
+            perm = np.argsort(sub, kind="stable")
+            order = kept[perm]
+            centres = sub[perm]
+    n_ord = len(centres)
     counts = np.bincount(centres)
     group_start = np.cumsum(counts) - counts
-    local = np.arange(len(order)) - group_start[centres]
+    local = np.arange(n_ord, dtype=np.int64) - group_start[centres]
     later = counts[centres] - local - 1
-    first_pos = np.repeat(np.arange(len(order)), later)
+    first_pos = np.repeat(np.arange(n_ord, dtype=np.int64), later)
     block_start = np.repeat(np.cumsum(later) - later, later)
-    second_pos = first_pos + 1 + (np.arange(len(first_pos)) - block_start)
+    second_pos = np.arange(len(first_pos), dtype=np.int64)
+    second_pos -= block_start
+    second_pos += first_pos
+    second_pos += 1
+    if order is None:
+        return first_pos, second_pos
     return order[first_pos], order[second_pos]
 
 
@@ -157,8 +195,8 @@ def triplets_from_edges(
         center=source[first],
         first=target[first],
         second=target[second],
-        edge_first=first.astype(np.int64),
-        edge_second=second.astype(np.int64),
+        edge_first=first.astype(np.int64, copy=False),
+        edge_second=second.astype(np.int64, copy=False),
     )
 
 

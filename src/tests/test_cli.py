@@ -174,7 +174,7 @@ def test_resumed_run_matches_uninterrupted_run(tmp_path, capsys):
     once = _log(tmp_path / "a" / "log.csv")
     twice = _log(tmp_path / "b" / "log.csv")
     assert len(once) == len(twice) == 4
-    for left, right in zip(once, twice):
+    for left, right in zip(once, twice, strict=True):
         assert float(left["train_loss"]) == pytest.approx(
             float(right["train_loss"]), rel=1e-10
         )

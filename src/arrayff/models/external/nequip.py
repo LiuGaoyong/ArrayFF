@@ -282,7 +282,8 @@ def _build_nequip_from_config(
 
     if type_names is not None and "chemical_symbols" not in params:
         params["chemical_symbols"] = list(type_names)
-    net = nq_model.model_from_config(params)
+    nq_mod: Any = nq_model
+    net = nq_mod.model_from_config(params)
     return net, cutoff, type_map
 
 
@@ -346,7 +347,8 @@ def _load_nequip_artifact(
             )
             return None, calc, cutoff, _normalize_type_map(species=species)
         if hasattr(NequIPCalculator, "from_deployed_model"):
-            calc = NequIPCalculator.from_deployed_model(
+            calc_cls: Any = NequIPCalculator
+            calc = calc_cls.from_deployed_model(
                 model_path=str(resolved), device=dev_str
             )
             cutoff = float(
@@ -354,7 +356,7 @@ def _load_nequip_artifact(
                 or (r_max if r_max is not None else 5.0)
             )
             return None, calc, cutoff, _normalize_type_map(species=species)
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
 
     # Fallback: TorchScript / PyTorch checkpoint holding a module

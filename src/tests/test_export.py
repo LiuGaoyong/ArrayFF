@@ -24,8 +24,7 @@ def _nudge(module) -> None:
     """Move every trainable parameter so the export is not the input."""
     generator = torch.Generator().manual_seed(1)
     with torch.no_grad():
-        # nn.Module.parameters explicitly: UF3 shadows it with an attribute.
-        for parameter in torch.nn.Module.parameters(module):
+        for parameter in module.parameters():
             if parameter.requires_grad:
                 noise = torch.randn(
                     parameter.shape, generator=generator, dtype=parameter.dtype

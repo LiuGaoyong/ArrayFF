@@ -94,7 +94,8 @@ def call_dimer(
         mask = np.asarray(mask, dtype=bool).tolist()
     if calc is not None:
         atoms.calc = make_calculator(calc)
-    assert atoms.calc is not None, "Please set calculator."
+    if atoms.calc is None:
+        raise ValueError("Please set calculator.")
 
     param: dict[str, Any] = kwargs.copy()
     param.setdefault("logfile", None)
@@ -128,4 +129,7 @@ def call_dimer(
                 if converged:
                     _trajectory_record(container=data, object=dim_rlx)
                     break
-    return DimerResult(lst=data, converged=converged)
+            else:
+                if max_steps > 0:
+                    _trajectory_record(container=data, object=dim_rlx)
+    return DimerResult(lst=data, converged=bool(converged))

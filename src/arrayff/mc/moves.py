@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atom, Atoms
+from ase.data import chemical_symbols
 
 __all__ = [
     "DisplacementMove",
@@ -75,10 +76,16 @@ class DisplacementMove(Move):
         previous = atoms.positions[index].copy()
         pos = previous + rng.uniform(-self.max_step, self.max_step, size=3)
         if atoms.pbc.any() and atoms.cell.rank > 0:
-            scaled = atoms.cell.scaled_positions(pos[None])[0]
             pbc = np.asarray(atoms.pbc, dtype=bool)
-            scaled[pbc] -= np.floor(scaled[pbc])
-            pos = scaled @ atoms.cell.array
+            cell = np.asarray(atoms.cell.array, dtype=float)
+            if atoms.cell.rank == 3:
+                scaled = np.linalg.solve(cell.T, pos)
+                pos = pos - np.floor(scaled[pbc]) @ cell[pbc]
+            else:
+                cell_p = cell[pbc]
+                if np.linalg.matrix_rank(cell_p) == int(pbc.sum()):
+                    scaled_p = np.linalg.lstsq(cell_p.T, pos, rcond=None)[0]
+                    pos = pos - np.floor(scaled_p) @ cell_p
         atoms.positions[index] = pos
         return index, previous
 
@@ -141,17 +148,24 @@ class VolumeMove(Move):
         volume_new = volume_old + rng.uniform(-self.max_dv, self.max_dv)
         if volume_new <= 0.0:
             return None
+        cell_old = atoms.cell.array.copy()
+        pos_old = atoms.positions.copy()
         scale = (volume_new / volume_old) ** (1.0 / 3.0)
         atoms.set_cell(atoms.cell * scale, scale_atoms=True)
-        return volume_old, volume_new
+        return volume_old, volume_new, cell_old, pos_old
 
     def revert(self, atoms: Atoms, trial: Any) -> None:
+        if len(trial) >= 4:
+            _, _, cell_old, pos_old = trial
+            atoms.set_cell(cell_old, scale_atoms=False)
+            atoms.set_positions(pos_old)
+            return
         volume_old, volume_new = trial
         scale = (volume_old / volume_new) ** (1.0 / 3.0)
         atoms.set_cell(atoms.cell * scale, scale_atoms=True)
 
     def log_bias(self, trial: Any, ensemble: Any) -> float:
-        volume_old, volume_new = trial
+        volume_old, volume_new = trial[0], trial[1]
         n = len(ensemble.atoms)
         return -ensemble.beta * ensemble.pressure * (
             volume_new - volume_old
@@ -176,7 +190,7 @@ class InsertDeleteMove(Move):
         weight: float = 1.0,
     ) -> None:
         super().__init__(weight=weight)
-        self.elements = tuple(int(z) for z in elements)
+        self.elements = tuple(dict.fromkeys(int(z) for z in elements))
         if not self.elements:
             raise ValueError("elements must not be empty")
         self.min_n = int(min_n)
@@ -196,24 +210,28 @@ class InsertDeleteMove(Move):
 
     def _insert(self, atoms: Atoms, rng: np.random.Generator) -> Any:
         z = int(rng.choice(self.elements))
+        n_species = int(np.sum(atoms.numbers == z))
         position = rng.random(3) @ atoms.cell.array
-        atoms.append(Atom(symbol=z, position=position))
+        atoms.append(Atom(symbol=chemical_symbols[z], position=position))
         return (
             "insert",
             z,
             position,
             float(atoms.get_volume()),
-            len(atoms) - 1,
+            n_species,
         )
 
     def _delete(self, atoms: Atoms, rng: np.random.Generator) -> Any:
-        index = int(rng.integers(0, len(atoms)))
-        z = int(atoms.numbers[index])
+        z = int(rng.choice(self.elements))
+        candidates = np.flatnonzero(atoms.numbers == z)
+        if len(candidates) == 0:
+            return None
+        index = int(rng.choice(candidates))
         position = atoms.positions[index].copy()
         volume = float(atoms.get_volume())
-        n_old = len(atoms)
+        n_species = int(len(candidates))
         atoms.pop(index)
-        return ("delete", z, position, volume, n_old)
+        return ("delete", z, position, volume, n_species)
 
     def revert(self, atoms: Atoms, trial: Any) -> None:
         kind = trial[0]
@@ -221,7 +239,7 @@ class InsertDeleteMove(Move):
             atoms.pop()
         else:
             z, position = trial[1], trial[2]
-            atoms.append(Atom(symbol=z, position=position))
+            atoms.append(Atom(symbol=chemical_symbols[z], position=position))
 
     def log_bias(self, trial: Any, ensemble: Any) -> float:
         kind, _, _, volume, n_old = trial

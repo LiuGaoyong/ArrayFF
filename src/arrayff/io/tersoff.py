@@ -10,6 +10,8 @@ import dataclasses as dc
 import pathlib
 from collections.abc import Iterable
 
+from arrayff.io._text import strip_comment_tokens
+
 __all__ = ["TersoffEntry", "TersoffParameters", "read_tersoff", "write_tersoff"]
 
 
@@ -82,22 +84,13 @@ class TersoffParameters:
         return cut
 
 
-def _strip_comments(text: str) -> list[str]:
-    tokens: list[str] = []
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if line:
-            tokens.extend(line.split())
-    return tokens
-
-
 def _infer_variant(path: pathlib.Path, variant: str | None) -> str:
     if variant is not None:
         return variant
     name = path.name.lower()
     if name.endswith(".tersoff.zbl") or ".zbl" in name:
         return "zbl"
-    if name.endswith(".tersoff.mod") or name.endswith(".tersoff.modc"):
+    if name.endswith((".tersoff.mod", ".tersoff.modc")):
         return "mod"
     return "standard"
 
@@ -108,7 +101,9 @@ def read_tersoff(
     """Read a LAMMPS Tersoff file (standard, ``mod`` or ``zbl``)."""
     p = pathlib.Path(path)
     kind = _infer_variant(p, variant)
-    tokens = _strip_comments(p.read_text(encoding="utf-8", errors="replace"))
+    tokens = strip_comment_tokens(
+        p.read_text(encoding="utf-8", errors="replace")
+    )
     stride = {"standard": 17, "mod": 20, "zbl": 21}[kind]
     if not tokens or len(tokens) % stride != 0:
         raise ValueError(

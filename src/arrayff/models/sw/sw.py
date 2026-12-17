@@ -7,9 +7,8 @@ from collections.abc import Mapping
 from typing import Any, ClassVar
 
 import numpy as np
-from ase.data import chemical_symbols
 
-from arrayff.core.dispatch import do, segment_sum
+from arrayff.core.dispatch import active_indices, do, segment_sum
 from arrayff.core.system import System, graph_sum, graph_volume
 from arrayff.data import resolve_potential
 from arrayff.io.sw import SWParameters, read_sw
@@ -19,13 +18,6 @@ from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import pair_view
 
 __all__ = ["StillingerWeber"]
-
-
-def _active_indices(mask: Any) -> np.ndarray | None:
-    """Return flat indices of active entries on eager NumPy, else ``None``."""
-    if type(mask) is np.ndarray:
-        return np.flatnonzero(mask)
-    return None
 
 
 class StillingerWeber(Potential[dict[str, Any]]):
@@ -59,17 +51,15 @@ class StillingerWeber(Potential[dict[str, Any]]):
         element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         if isinstance(potential, SWParameters):
-            self.parameters = potential
+            self._potential_params = potential
         else:
-            self.parameters = read_sw(
+            self._potential_params = read_sw(
                 resolve_potential(potential, self.data_subdir)
             )
-        cutoff = self.parameters.max_cutoff()
+        cutoff = self._potential_params.max_cutoff()
         if cutoff <= 0.0:
             raise ValueError("Stillinger-Weber potential has zero cutoff")
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
-        self._triplets_for: Any = None
-        self._extended: Neighbors | None = None
         super().__init__(
             cutoff,
             backend=backend,
@@ -84,6 +74,14 @@ class StillingerWeber(Potential[dict[str, Any]]):
             element_map=element_map,
         )
 
+    @property
+    def potential_params(self) -> SWParameters:
+        return self._potential_params
+
+    @property
+    def parameters(self) -> SWParameters:
+        return self._potential_params
+
     def _with_triplets(self, base: Neighbors) -> Neighbors:
         if base.triplets is not None:
             return base
@@ -97,8 +95,7 @@ class StillingerWeber(Potential[dict[str, Any]]):
         return self._with_triplets(nbrs)
 
     def _symbols(self, elements: np.ndarray) -> list[str]:
-        mapped = self._map_elements(elements)
-        return [chemical_symbols[int(z)] for z in mapped]
+        return self._map_symbols(elements)
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
         key = tuple(int(z) for z in elements)
@@ -117,7 +114,7 @@ class StillingerWeber(Potential[dict[str, Any]]):
         q_exp = np.zeros((s, s))
         for i, ei in enumerate(syms):
             for j, ej in enumerate(syms):
-                entry = self.parameters.entry(ei, ej, ej)
+                entry = self._potential_params.entry(ei, ej, ej)
                 eps2[i, j] = entry.epsilon
                 sigma[i, j] = entry.sigma
                 a_cut[i, j] = entry.a * entry.sigma
@@ -132,7 +129,7 @@ class StillingerWeber(Potential[dict[str, Any]]):
         for i, ei in enumerate(syms):
             for j, ej in enumerate(syms):
                 for k, ek in enumerate(syms):
-                    entry = self.parameters.entry(ei, ej, ek)
+                    entry = self._potential_params.entry(ei, ej, ek)
                     lam_eps3[i, j, k] = entry.lam * entry.epsilon
                     cos0[i, j, k] = entry.costheta0
 
@@ -145,6 +142,7 @@ class StillingerWeber(Potential[dict[str, Any]]):
             "B": self._to_backend(B),
             "p": self._to_backend(p_exp),
             "q": self._to_backend(q_exp),
+            "std_pq": bool(np.all(p_exp == 4.0) and np.all(q_exp == 0.0)),
             "lam_eps3": self._to_backend(lam_eps3),
             "cos0": self._to_backend(cos0),
         }
@@ -159,7 +157,7 @@ class StillingerWeber(Potential[dict[str, Any]]):
         *,
         with_derivatives: bool,
         with_stress: bool = True,
-    ) -> tuple[Any, Any, Any, Any, Any, Any]:
+    ) -> tuple[Any, Any, Any, Any, Any]:
         """Compute per-atom energies and optional force/virial terms."""
         species = system.species
         view = pair_view(system, nbrs.pairs)
@@ -171,8 +169,7 @@ class StillingerWeber(Potential[dict[str, Any]]):
         eps2 = params["eps2"][si, sj]
         A = params["A"][si, sj]
         B = params["B"][si, sj]
-        p = params["p"][si, sj]
-        q = params["q"][si, sj]
+        std_pq = bool(params.get("std_pq", False))
 
         inside2 = view.valid(do("logical_and", view.r < cut2, view.r > 0.0))
         r_safe = do("where", inside2, view.r, cut2 + 1.0)
@@ -180,23 +177,34 @@ class StillingerWeber(Potential[dict[str, Any]]):
         inv_denom = 1.0 / denom
         exp2 = do("where", inside2, do("exp", sigma * inv_denom), 0.0)
         u = sigma / r_safe
-        up = u**p
-        uq = u**q
-        poly = B * up - uq
+        dpoly: Any = None
+        if std_pq:
+            u2 = u * u
+            up = u2 * u2
+            poly = B * up - 1.0
+            if with_derivatives:
+                dpoly = (-4.0 * B * up) / r_safe
+        else:
+            p = params["p"][si, sj]
+            q = params["q"][si, sj]
+            up = u**p
+            uq = u**q
+            poly = B * up - uq
+            if with_derivatives:
+                dpoly = (-p * B * up + q * uq) / r_safe
         ae = A * eps2
         phi2 = do("where", inside2, ae * poly * exp2, 0.0)
         energies = 0.5 * view.to_atoms(phi2)
 
         pair_coeff = None
         if with_derivatives:
-            dpoly = (-p * B * up + q * uq) / r_safe
             dphi2 = ae * exp2 * (dpoly - poly * sigma * inv_denom * inv_denom)
             pair_coeff = do("where", inside2, dphi2 / r_safe, 0.0)
 
         triplets = nbrs.triplets
         n_atoms = int(system.positions.shape[0])
         if triplets is None or len(triplets) == 0:
-            return energies, view, pair_coeff, None, None, None
+            return energies, view, pair_coeff, None, None
 
         e_ij = triplets.edge_first
         e_ik = triplets.edge_second
@@ -219,10 +227,10 @@ class StillingerWeber(Potential[dict[str, Any]]):
         if triplets.mask is not None:
             inside3 = do("logical_and", inside3, triplets.mask)
 
-        active = _active_indices(inside3)
+        active = active_indices(inside3)
         if active is not None:
             if len(active) == 0:
-                return energies, view, pair_coeff, None, None, None
+                return energies, view, pair_coeff, None, None
             e_ij = e_ij[active]
             e_ik = e_ik[active]
             center = center[active]
@@ -264,7 +272,7 @@ class StillingerWeber(Potential[dict[str, Any]]):
         energies = energies + segment_sum(h3, center, n_atoms)
 
         if not with_derivatives:
-            return energies, view, pair_coeff, None, None, None
+            return energies, view, pair_coeff, None, None
 
         dh_drij = -h3 * gs_ij * (inv_dij * inv_dij)
         dh_drik = -h3 * gs_ik * (inv_dik * inv_dik)
@@ -293,12 +301,12 @@ class StillingerWeber(Potential[dict[str, Any]]):
                 + vec_ik[:, :, None] * g_ik[:, None, :]
             )
             v3_atom = segment_sum(v3_tri, center, n_atoms)
-        return energies, view, pair_coeff, f3, v3_atom, None
+        return energies, view, pair_coeff, f3, v3_atom
 
     def per_atom_energy(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
     ) -> Any:
-        energies, _, _, _, _, _ = self._sw_terms(
+        energies, _, _, _, _ = self._sw_terms(
             system, nbrs, params, with_derivatives=False
         )
         return energies
@@ -311,7 +319,7 @@ class StillingerWeber(Potential[dict[str, Any]]):
         want: tuple[str, ...],
     ) -> dict[str, Any]:
         with_deriv = "forces" in want or "stress" in want
-        energies, view, pair_coeff, f3, v3_atom, _ = self._sw_terms(
+        energies, view, pair_coeff, f3, v3_atom = self._sw_terms(
             system,
             nbrs,
             params,

@@ -51,7 +51,7 @@ def test_custom_parameters_match_ase_with_patched_table(
 
 def test_parameter_rows_by_number_or_name():
     names = ("E0", "s0", "V0", "eta2", "kappa", "lambda", "n0")
-    by_name = {29: dict(zip(names, EMT_PARAMETERS["Cu"]))}
+    by_name = {29: dict(zip(names, EMT_PARAMETERS["Cu"], strict=True))}
     atoms = bulk("Cu", "fcc", a=3.6, cubic=True)
     # One element table: the cutoff follows its s0 (as in ASE with a
     # one-element module table), so compare with that table.
@@ -108,7 +108,7 @@ def test_emt_torch_parameter_gradients_match_finite_differences():
     value = loss()
     grads = torch.autograd.grad(value, list(module.raw.values()))
     step = 1e-6
-    for (name, raw), grad in zip(module.raw.items(), grads):
+    for (name, raw), grad in zip(module.raw.items(), grads, strict=True):
         for index in range(raw.numel()):
             with torch.no_grad():
                 raw[index] += step

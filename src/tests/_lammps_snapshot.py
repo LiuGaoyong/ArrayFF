@@ -279,6 +279,7 @@ def run_lammps_single_point(
             cwd=tmp,
             capture_output=True,
             text=True,
+            check=False,
         )
         if proc.returncode != 0:
             raise RuntimeError(

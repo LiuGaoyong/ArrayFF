@@ -61,7 +61,7 @@ def test_stages_cover_every_term():
 @pytest.mark.parametrize("name", CASES)
 def test_terms_match_lammps(calc, name, stage):
     components = calc.components(_atoms(name))
-    reference = dict(zip(LAMMPS_TERMS, REFERENCE[f"{name}_terms"]))
+    reference = dict(zip(LAMMPS_TERMS, REFERENCE[f"{name}_terms"], strict=True))
     for term in STAGES[stage]:
         assert components[term] == pytest.approx(reference[term], abs=1e-9), (
             term
@@ -72,7 +72,7 @@ def test_reference_exercises_every_term():
     """The fixtures are only useful if every term is non-zero somewhere."""
     for term in TERMS:
         values = [
-            dict(zip(LAMMPS_TERMS, REFERENCE[f"{n}_terms"]))[term]
+            dict(zip(LAMMPS_TERMS, REFERENCE[f"{n}_terms"], strict=True))[term]
             for n in CASES
         ]
         assert max(abs(v) for v in values) > 1e-6, term
@@ -266,7 +266,9 @@ def test_external_charge_model():
     bare = ReaxFF(FFIELD, charges="none")
     components = bare.components(atoms)
     assert components["coulomb"] == components["polarization"] == 0.0
-    reference = dict(zip(LAMMPS_TERMS, REFERENCE["water_dimer_terms"]))
+    reference = dict(
+        zip(LAMMPS_TERMS, REFERENCE["water_dimer_terms"], strict=True)
+    )
     expected = sum(
         v for k, v in reference.items() if k not in ("coulomb", "polarization")
     )
@@ -433,7 +435,7 @@ def test_reaxff_torch_parameter_gradients_match_finite_differences():
         energy(), [module.ffield_params[n] for n in names]
     )
     checked = 0
-    for name, gradient in zip(names, grads):
+    for name, gradient in zip(names, grads, strict=True):
         flat = module.ffield_params[name].view(-1)
         order = torch.argsort(gradient.view(-1).abs(), descending=True)
         for index in order[:3].tolist():

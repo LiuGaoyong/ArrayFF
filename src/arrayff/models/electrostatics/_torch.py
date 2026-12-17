@@ -8,6 +8,7 @@ positive).  They are only needed to *train* those parameters: a frozen
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -30,6 +31,7 @@ class _ChargeTorch(TorchPotential):
 
     #: ``hardness = factor * exp(raw_hardness)`` (EEM uses 2 eta).
     hardness_factor: float = 1.0
+    kernel: Any
 
     def _init_parameters(
         self,
@@ -38,7 +40,7 @@ class _ChargeTorch(TorchPotential):
         hardness: float | dict[int, float],
         dtype: torch.dtype,
     ) -> None:
-        self.elements = sorted(int(z) for z in species)
+        self.elements = sorted({int(z) for z in species})
         elements = np.asarray(self.elements)
         self.chi_param = nn.Parameter(
             torch.as_tensor(per_element(chi, elements, "chi"), dtype=dtype)
@@ -51,22 +53,40 @@ class _ChargeTorch(TorchPotential):
         )
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        found = [int(z) for z in elements]
+        mapped = self._map_elements(elements)  # type: ignore[attr-defined]
+        found = [int(z) for z in mapped]
         if not set(found) <= set(self.elements):
             raise ValueError(
                 f"{type(self).__name__} was built for elements "
                 f"{self.elements}, got {found}"
             )
         index = [self.elements.index(z) for z in found]
+        to_backend: Any = self._to_backend
         params = {
-            name: self._to_backend(value)
-            for name, value in self.kernel.element_parameters(elements).items()
+            name: to_backend(value)
+            for name, value in self.kernel.element_parameters(mapped).items()
         }
         params["chi"] = self.chi_param[index]
         params["hardness"] = self.hardness_factor * torch.exp(
             self.raw_hardness[index]
         )
         return params
+
+    def _current_chi_hardness(
+        self,
+    ) -> tuple[dict[int, float], dict[int, float]]:
+        chi_vals = self.chi_param.detach().cpu().tolist()
+        hard_vals = torch.exp(self.raw_hardness).detach().cpu().tolist()
+        return (
+            {
+                z: float(v)
+                for z, v in zip(self.elements, chi_vals, strict=True)
+            },
+            {
+                z: float(v)
+                for z, v in zip(self.elements, hard_vals, strict=True)
+            },
+        )
 
 
 class QEqTorch(_ChargeTorch, QEq):
@@ -98,6 +118,7 @@ class QEqTorch(_ChargeTorch, QEq):
         solver_method: str = "dense",
         skin: float = 0.0,
         builder: str = "auto",
+        element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -116,11 +137,45 @@ class QEqTorch(_ChargeTorch, QEq):
             solver_method=solver_method,
             skin=skin,
             builder=builder,
+            element_map=element_map,
             backend="torch",
             dtype=dtype,
         )
         self._init_parameters(species, chi, J, dtype)
         self._init_placement(dtype, device)
+
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> QEq:
+        """Plain :class:`QEq` holding the current trained parameters."""
+        chi_map, j_map = self._current_chi_hardness()
+        return QEq(
+            chi=chi_map,
+            J=j_map,
+            shielding=self.shielding,
+            q_total=self.q_total,
+            kernel=self.kernel,
+            solver=self.solver,
+            ewald_accuracy=self._ewald.accuracy,
+            ewald_cutoff=self._ewald.real_cutoff,
+            pme_threshold=self.pme_threshold,
+            pme_grid_spacing=self._pme.grid_spacing,
+            charge_response=self.charge_response,
+            ke=self.ke,
+            solver_method=self.solver_method,
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            skin=self.skin,
+            builder=self.builder,
+            element_map=self._element_map,
+            **kwargs,
+        )
 
 
 class EEMTorch(_ChargeTorch, EEM):
@@ -146,6 +201,7 @@ class EEMTorch(_ChargeTorch, EEM):
         solver_method: str = "dense",
         skin: float = 0.0,
         builder: str = "auto",
+        element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -166,11 +222,45 @@ class EEMTorch(_ChargeTorch, EEM):
             solver_method=solver_method,
             skin=skin,
             builder=builder,
+            element_map=element_map,
             backend="torch",
             dtype=dtype,
         )
         self._init_parameters(species, chi, eta, dtype)
         self._init_placement(dtype, device)
+
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> EEM:
+        """Plain :class:`EEM` holding the current trained parameters."""
+        chi_map, eta_map = self._current_chi_hardness()
+        return EEM(
+            chi=chi_map,
+            eta=eta_map,
+            shielding=self.shielding,
+            q_total=self.q_total,
+            kernel=self.kernel,
+            solver=self.solver,
+            ewald_accuracy=self._ewald.accuracy,
+            ewald_cutoff=self._ewald.real_cutoff,
+            pme_threshold=self.pme_threshold,
+            pme_grid_spacing=self._pme.grid_spacing,
+            charge_response=self.charge_response,
+            ke=self.ke,
+            solver_method=self.solver_method,
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            skin=self.skin,
+            builder=self.builder,
+            element_map=self._element_map,
+            **kwargs,
+        )
 
 
 class PQEqTorch(PQEq, TorchPotential):
@@ -234,6 +324,7 @@ class PQEqTorch(PQEq, TorchPotential):
         implicit: bool = True,
         implicit_solver: str = "auto",
         implicit_dense_max_size: int = 128,
+        element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -264,10 +355,11 @@ class PQEqTorch(PQEq, TorchPotential):
             ewald_accuracy=ewald_accuracy,
             ewald_cutoff=ewald_cutoff,
             site_skin=site_skin,
+            element_map=element_map,
             backend="torch",
             dtype=dtype,
         )
-        self.elements = sorted(int(z) for z in species)
+        self.elements = sorted({int(z) for z in species})
         elements = np.asarray(self.elements)
         self.chi_param = nn.Parameter(
             torch.as_tensor(per_element(chi, elements, "chi"), dtype=dtype)
@@ -342,8 +434,61 @@ class PQEqTorch(PQEq, TorchPotential):
         super().clear_cache()
         self._installed = None
 
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> PQEq:
+        """Plain :class:`PQEq` holding the current trained parameters."""
+        self._install()
+        field = (
+            None
+            if self.field is None
+            else (
+                float(self.field[0]),
+                float(self.field[1]),
+                float(self.field[2]),
+            )
+        )
+        return PQEq(
+            chi=dict(self._chi) if isinstance(self._chi, dict) else self._chi,
+            J=dict(self._J) if isinstance(self._J, dict) else self._J,
+            radius=(
+                dict(self._radius)
+                if isinstance(self._radius, dict)
+                else self._radius
+            ),
+            spring=(
+                dict(self._spring)
+                if isinstance(self._spring, dict)
+                else self._spring
+            ),
+            charge=(
+                dict(self._core_charge)
+                if isinstance(self._core_charge, dict)
+                else self._core_charge
+            ),
+            lam=self.lam,
+            q_total=self.q_total,
+            field=field,
+            solver_method=self.solver_method,
+            tol=self.tol,
+            max_iter=self.max_iter,
+            ewald_accuracy=self._ewald.accuracy,
+            ewald_cutoff=self._ewald.real_cutoff,
+            site_skin=self.site_skin,
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            element_map=self._element_map,
+            **kwargs,
+        )
+
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        found = [int(z) for z in elements]
+        found = [int(z) for z in self._map_elements(elements)]
         if not set(found) <= set(self.elements):
             raise ValueError(
                 f"PQEqTorch was built for elements {self.elements}, got "
@@ -501,7 +646,7 @@ class PQEqTorch(PQEq, TorchPotential):
 def _dense_sensitivity(
     energy: torch.Tensor,
     state: torch.Tensor,
-    thetas: list[torch.Tensor],
+    thetas: Sequence[torch.Tensor],
     n: int,
 ) -> torch.Tensor:
     """``S^T (P, 4N)`` from the explicit bordered (KKT) matrix.
@@ -629,10 +774,11 @@ class CoulombTorch(Coulomb, TorchPotential):
         pme_grid_spacing: float | None = None,
         skin: float = 0.0,
         builder: str = "auto",
+        element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
-        self.elements = sorted(int(z) for z in species)
+        self.elements = sorted({int(z) for z in species})
         if isinstance(charges, dict):
             init_map = {z: float(charges[z]) for z in self.elements}
         else:
@@ -649,6 +795,7 @@ class CoulombTorch(Coulomb, TorchPotential):
             pme_grid_spacing=pme_grid_spacing,
             skin=skin,
             builder=builder,
+            element_map=element_map,
             backend="torch",
             dtype=dtype,
         )
@@ -659,7 +806,7 @@ class CoulombTorch(Coulomb, TorchPotential):
         self._init_placement(dtype, device)
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        found = [int(z) for z in elements]
+        found = [int(z) for z in self._map_elements(elements)]
         if not set(found) <= set(self.elements):
             raise ValueError(
                 f"CoulombTorch was built for elements {self.elements}, "
@@ -672,17 +819,18 @@ class CoulombTorch(Coulomb, TorchPotential):
         q_map = {
             z: float(v)
             for z, v in zip(
-                self.elements, self.charges_param.detach().cpu().tolist()
+                self.elements,
+                self.charges_param.detach().cpu().tolist(),
+                strict=True,
             )
         }
+        options: dict[str, Any] = {"element_map": self._element_map}
+        options.update(kwargs)
         return Coulomb(
             charges=q_map,
             solver=self.solver,
             cutoff=self.cutoff,
             alpha=self.alpha,
             ke=self.ke,
-            **kwargs,
+            **options,
         )
-
-    def forward(self, atoms: Any) -> torch.Tensor:
-        return self.energy_tensor(atoms)

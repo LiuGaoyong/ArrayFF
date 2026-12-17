@@ -111,8 +111,9 @@ class PairwisePotential(Potential[PairParameters]):
         shift_grid = (
             form.cutoff_energy(cutoff_grid, mixed_grid) if self.shift else None
         )
-        if hasattr(form, "_switch_coeffs"):
-            a_c, b_c, c_c = form._switch_coeffs(
+        switch_fn = getattr(form, "_switch_coeffs", None)
+        if switch_fn is not None:
+            a_c, b_c, c_c = switch_fn(
                 mixed_grid["pref"], mixed_grid["inv_a"]
             )
             mixed_grid = dict(mixed_grid)

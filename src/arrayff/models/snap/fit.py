@@ -6,7 +6,6 @@ from collections.abc import Sequence
 
 import numpy as np
 from ase import Atoms
-from ase.data import chemical_symbols
 
 from arrayff.io.snap import SNAPElement, SNAPParameters
 from arrayff.models.snap.snap import SNAP
@@ -77,23 +76,22 @@ def ridge_fit(
     Minimises ``sum_s (w_e (E_s - E_ref_s))^2 + alpha ||beta||^2`` (``beta0``
     is unregularised) and returns a new :class:`SNAP` model.
     """
-    p = start.parameters
+    p = start.potential_params
     if p.quadraticflag:
         raise ValueError("ridge_fit supports linear SNAP (quadraticflag=0)")
     n_el = len(p.elements)
     n_feat = p.n_features
     stride = 1 + n_feat
     n_cols = n_el * stride
-    sym_to_idx = {el.symbol: i for i, el in enumerate(p.elements)}
 
-    probe = SNAP(p, backend="numpy")
+    probe = SNAP(p, backend="numpy", element_map=start._element_map)
     rows: list[np.ndarray] = []
     rhs: list[float] = []
-    for atoms, e_ref in zip(structures, energies):
+    for atoms, e_ref in zip(structures, energies, strict=True):
         b_mat = probe.bispectrum(atoms)
         row = np.zeros(n_cols, dtype=float)
         for atom_idx, z in enumerate(atoms.numbers):
-            slot = sym_to_idx[chemical_symbols[int(z)]]
+            slot = probe._slot_of(int(z))
             off = slot * stride
             row[off] += 1.0
             row[off + 1 : off + stride] += b_mat[atom_idx]
@@ -104,7 +102,8 @@ def ridge_fit(
     target = np.asarray(rhs, dtype=float)
     reg = np.full(n_cols, float(alpha), dtype=float)
     for slot in range(n_el):
-        reg[slot * stride] = 0.0
+        if np.any(design[:, slot * stride] != 0.0):
+            reg[slot * stride] = 0.0
     gram = design.T @ design + np.diag(reg)
     coeff = np.linalg.solve(gram, design.T @ target)
 
@@ -135,4 +134,6 @@ def ridge_fit(
         wself=p.wself,
         diagonalstyle=p.diagonalstyle,
     )
-    return SNAP(new_params, backend=start.backend)
+    return SNAP(
+        new_params, backend=start.backend, element_map=start._element_map
+    )

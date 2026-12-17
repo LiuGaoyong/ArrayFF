@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from ase.data import chemical_symbols
 from torch import nn
 
 from arrayff.io.vashishta import VashishtaEntry, VashishtaParameters
@@ -25,6 +24,8 @@ class VashishtaTorch(Vashishta, TorchPotential):
     Trains pair prefactors ``H``, ``D``, ``W`` and three-body ``B``, ``C``,
     ``cos0``, keeping cutoffs (``rc``, ``r0``) and screening lengths fixed.
     """
+
+    parameters = nn.Module.parameters  # type: ignore[assignment]
 
     def __init__(
         self,
@@ -50,14 +51,9 @@ class VashishtaTorch(Vashishta, TorchPotential):
             skin=skin,
             element_map=element_map,
         )
-        syms = list(self.parameters.elements)
+        syms = list(self._potential_params.elements)
         self._param_symbols = syms
-        base = Vashishta.element_parameters(
-            self,
-            np.array(
-                [chemical_symbols.index(s) for s in syms], dtype=np.int64
-            ),
-        )
+        base = self._tables_for_symbols(syms)
         self.H_param = nn.Parameter(base["H"].detach().clone())
         self.D_param = nn.Parameter(base["D"].detach().clone())
         self.W_param = nn.Parameter(base["W"].detach().clone())
@@ -73,8 +69,7 @@ class VashishtaTorch(Vashishta, TorchPotential):
         self._init_placement(dtype, device)
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        mapped = self._map_elements(elements)
-        syms = [chemical_symbols[int(z)] for z in mapped]
+        syms = self._map_symbols(elements)
         idx = torch.as_tensor(
             [self._param_symbols.index(s) for s in syms],
             dtype=torch.long,
@@ -132,7 +127,7 @@ class VashishtaTorch(Vashishta, TorchPotential):
         for i, ei in enumerate(syms):
             for j, ej in enumerate(syms):
                 for k, ek in enumerate(syms):
-                    orig = self.parameters.entry(ei, ej, ek)
+                    orig = self._potential_params.entry(ei, ej, ek)
                     updates: dict[str, Any] = {
                         "B": float(B3[i, j, k]),
                         "C": float(C3[i, j, k]),
@@ -151,5 +146,24 @@ class VashishtaTorch(Vashishta, TorchPotential):
                     )
         return VashishtaParameters(entries=entries, elements=tuple(syms))
 
-    def forward(self, atoms: Any) -> torch.Tensor:
-        return self.energy_tensor(atoms)
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> Vashishta:
+        """Plain :class:`Vashishta` holding the current trained parameters."""
+        return Vashishta(
+            self.as_parameters(),
+            ke=self.ke,
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            max_neighbors=self.max_neighbors,
+            builder=self.builder,
+            skin=self.skin,
+            element_map=self._element_map,
+            **kwargs,
+        )

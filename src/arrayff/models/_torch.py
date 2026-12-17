@@ -32,6 +32,8 @@ class TorchPotential(nn.Module):
     an empty non-persistent buffer tracks the module placement.
     """
 
+    _placement: torch.Tensor
+
     def _init_placement(self, dtype: torch.dtype, device: Any) -> None:
         """Register the placement anchor; call after ``nn.Module.__init__``."""
         self.register_buffer(

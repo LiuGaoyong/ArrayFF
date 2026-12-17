@@ -25,6 +25,8 @@ class SNAPTorch(SNAP, TorchPotential):
     fixed.
     """
 
+    parameters = nn.Module.parameters  # type: ignore[assignment]
+
     def __init__(
         self,
         coeff: str | pathlib.Path | SNAPParameters = "Cu_Zuo_JPCA2020",
@@ -49,7 +51,7 @@ class SNAPTorch(SNAP, TorchPotential):
             skin=skin,
             element_map=element_map,
         )
-        p = self.parameters
+        p = self._potential_params
         self.beta0_param = nn.Parameter(
             torch.as_tensor(
                 np.array([e.beta0 for e in p.elements], dtype=float),
@@ -94,7 +96,7 @@ class SNAPTorch(SNAP, TorchPotential):
         return base
 
     def as_parameters(self) -> SNAPParameters:
-        p = self.parameters
+        p = self._potential_params
         b0 = self.beta0_param.detach().cpu().numpy()
         b = self.beta_param.detach().cpu().numpy()
         a_arr = (
@@ -133,5 +135,23 @@ class SNAPTorch(SNAP, TorchPotential):
             diagonalstyle=p.diagonalstyle,
         )
 
-    def forward(self, atoms: Any) -> torch.Tensor:
-        return self.energy_tensor(atoms)
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> SNAP:
+        """Plain :class:`SNAP` holding the current trained coefficients."""
+        return SNAP(
+            self.as_parameters(),
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            max_neighbors=self.max_neighbors,
+            builder=self.builder,
+            skin=self.skin,
+            element_map=self._element_map,
+            **kwargs,
+        )

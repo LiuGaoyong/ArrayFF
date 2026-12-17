@@ -203,14 +203,20 @@ class PMESolver(CoulombSolver):
         )
 
     # -- kernels ---------------------------------------------------------------
-    def pair_terms(self, r, si, sj, kernel, params, nbrs):
+    def pair_terms(
+        self, r, si, sj, kernel, params, nbrs, *, with_derivative: bool = True
+    ):
         alpha = nbrs.reciprocal.alpha
         erfc = do("scipy.special.erfc", alpha * r)
         phi = erfc / r
+        rest, d_rest = kernel.remainder(
+            r, si, sj, params, with_derivative=with_derivative
+        )
+        if not with_derivative:
+            return phi + rest, None
         dphi = -2.0 * alpha / _SQRT_PI * do(
             "exp", -((alpha * r) ** 2)
         ) / r - erfc / (r * r)
-        rest, d_rest = kernel.remainder(r, si, sj, params)
         return phi + rest, dphi + d_rest
 
     def _structure(self, system: System, nbrs: Any) -> tuple[Any, ...]:
@@ -290,19 +296,64 @@ class PMESolver(CoulombSolver):
         )
 
     @staticmethod
+    def _build_numpy_csr(
+        w3: np.ndarray,
+        flat_idx: np.ndarray,
+        n_atoms: int,
+        n_grid: int,
+    ) -> tuple[Any, Any]:
+        """Build ``(W, W^T)`` CSR matrices for fast C++ spreading/gathering."""
+        from scipy.sparse import csr_matrix
+
+        indptr = np.arange(0, (n_atoms + 1) * 64, 64, dtype=np.int32)
+        weights = np.ascontiguousarray(w3, dtype=np.float64).reshape(-1)
+        indices = np.ascontiguousarray(flat_idx, dtype=np.int32)
+        w_mat = csr_matrix((weights, indices, indptr), shape=(n_atoms, n_grid))
+        return w_mat, w_mat.T.tocsr()
+
+    @staticmethod
     def _spread_and_convolve(
         v: Any,
         flat_idx: Any,
         w3: Any,
         influence: Any,
         mesh: tuple[int, int, int],
+        csr_pair: tuple[Any, Any] | None = None,
     ) -> tuple[Any, Any]:
         nx, ny, nz = mesh
         n_grid = nx * ny * nz
+        if (
+            type(v) is np.ndarray
+            and type(influence) is np.ndarray
+            and type(w3) is np.ndarray
+        ):
+            from scipy import fft as sp_fft
+
+            if csr_pair is not None:
+                q_grid = csr_pair[1].dot(v).reshape(mesh)
+            else:
+                q_weighted = (v[:, None] * w3).reshape(-1)
+                q_grid = np.bincount(
+                    flat_idx, weights=q_weighted, minlength=n_grid
+                ).reshape(mesh)
+            q_k = sp_fft.rfftn(q_grid)
+            phi_grid = sp_fft.irfftn(
+                q_k * influence,
+                s=mesh,
+                axes=(0, 1, 2),
+                norm="forward",
+                overwrite_x=True,
+            )
+            return q_k, phi_grid
         q_weighted = do("reshape", v[:, None] * w3, (-1,))
         q_grid = do("reshape", segment_sum(q_weighted, flat_idx, n_grid), mesh)
         q_k = do("fft.rfftn", q_grid)
-        phi_grid = do("fft.irfftn", q_k * influence, s=mesh) * float(n_grid)
+        if nz % 2 == 0:
+            phi_grid = do("fft.irfftn", q_k * influence) * float(n_grid)
+        else:
+            phi_grid = (
+                do("fft.irfftn", q_k * influence, s=mesh) * float(n_grid)
+            )
         return q_k, phi_grid
 
     def lattice_operator(
@@ -334,6 +385,34 @@ class PMESolver(CoulombSolver):
         sum_g = do("sum", influence * rfft_mult[None, None, :])
         w2_atom = do("sum", w3 * w3, axis=-1)
         diag = sum_g * w2_atom - bg_coeff - self_coeff
+        if (
+            type(w3) is np.ndarray
+            and type(flat_idx) is np.ndarray
+            and type(influence) is np.ndarray
+        ):
+            from scipy import fft as sp_fft
+
+            n_grid = mesh[0] * mesh[1] * mesh[2]
+            w_mat, wt_mat = self._build_numpy_csr(
+                w3, flat_idx, system.n_atoms, n_grid
+            )
+            bg_f = float(bg_coeff)
+            self_f = float(self_coeff)
+
+            def matvec_np(v: Any) -> Any:
+                q_grid = wt_mat.dot(v).reshape(mesh)
+                q_k = sp_fft.rfftn(q_grid)
+                phi_grid: Any = sp_fft.irfftn(
+                    q_k * influence,
+                    s=mesh,
+                    axes=(0, 1, 2),
+                    norm="forward",
+                    overwrite_x=True,
+                )
+                recip = w_mat.dot(np.asarray(phi_grid).reshape(-1))
+                return recip - bg_f * float(np.sum(v)) - self_f * v
+
+            return matvec_np, diag, structure + ((w_mat, wt_mat),)
 
         def matvec(v: Any) -> Any:
             _, phi_grid = self._spread_and_convolve(
@@ -366,6 +445,7 @@ class PMESolver(CoulombSolver):
     ) -> tuple[Any, Any]:
         if structure is None:
             structure = self._structure(system, nbrs)
+        csr_pair = structure[16] if len(structure) > 16 else None
         (
             alpha,
             inv_cell,
@@ -383,10 +463,10 @@ class PMESolver(CoulombSolver):
             dwx,
             dwy,
             dwz,
-        ) = structure
+        ) = structure[:16]
         nx, ny, nz = mesh
         q_k, phi_grid = self._spread_and_convolve(
-            q, flat_idx, w3, influence, mesh
+            q, flat_idx, w3, influence, mesh, csr_pair=csr_pair
         )
         forces = None
         if want_forces:

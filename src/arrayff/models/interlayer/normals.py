@@ -48,7 +48,7 @@ def infer_layers(
         return x
 
     intra = distances < rcut_pair
-    for i, j in zip(source[intra], target[intra]):
+    for i, j in zip(source[intra], target[intra], strict=True):
         ri, rj = find(int(i)), find(int(j))
         if ri != rj:
             parent[rj] = ri
@@ -82,7 +82,7 @@ def build_intralayer_triples(
     src_c = source[cand]
     tgt_c = target[cand]
 
-    for edge, i, j in zip(cand, src_c, tgt_c):
+    for edge, i, j in zip(cand, src_c, tgt_c, strict=True):
         c = int(count[i])
         if c < 3:
             edge_idx[i, c] = int(edge)

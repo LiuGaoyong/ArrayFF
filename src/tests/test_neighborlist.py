@@ -43,12 +43,12 @@ def test_sklearn_matches_scipy() -> None:
         ref = _kdtree_query_ball_point(arr0, p2, 0.6, True)
         new = _sklearn_query_ball_point(arr0, p2, 0.6, True)
         key = lambda r: np.lexsort((r[1], r[0]))  # noqa: E731
-        for a, b in zip(ref, new):
+        for a, b in zip(ref, new, strict=True):
             np.testing.assert_allclose(a[key(ref)], b[key(new)])
     atoms = fcc111("Cu", [2, 2, 1], vacuum=10, orthogonal=True, periodic=True)
     for a, b in zip(
         neighbor_list("ijSd", atoms, 3.0, backend="scipy"),
-        neighbor_list("ijSd", atoms, 3.0, backend="sklearn"),
+        neighbor_list("ijSd", atoms, 3.0, backend="sklearn"), strict=True,
     ):
         np.testing.assert_allclose(a, b)
 

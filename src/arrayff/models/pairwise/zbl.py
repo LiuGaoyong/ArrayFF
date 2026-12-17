@@ -55,6 +55,7 @@ class ZBL(PairwisePotential):
         skin: float = 0.5,
         jit: bool | None = None,
         method: str = "auto",
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         self.form = ZBLForm(inner=inner, outer=cutoff)
         self.inner = float(inner)
@@ -75,6 +76,7 @@ class ZBL(PairwisePotential):
             skin=skin,
             jit=jit,
             method=method,
+            element_map=element_map,
         )
 
     def element_parameters(self, elements: np.ndarray) -> PairParameters:
@@ -82,11 +84,12 @@ class ZBL(PairwisePotential):
         cached = self._param_cache.get(key)
         if cached is not None:
             return cached
+        mapped = self._map_elements(elements)
         if self.z is None:
-            charges = np.asarray(elements, dtype=float)
+            charges = np.asarray(mapped, dtype=float)
         else:
             charges = np.array(
-                [self.z.get(int(el), float(el)) for el in elements],
+                [self.z.get(int(el), float(el)) for el in mapped],
                 dtype=float,
             )
         if np.any(charges <= 0.0):

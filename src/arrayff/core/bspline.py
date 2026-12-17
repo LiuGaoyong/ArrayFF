@@ -205,7 +205,7 @@ def _bspline_basis_numpy(
 
     derivatives: np.ndarray | None = None
     if with_derivative:
-        inv_sp = 1.0 / spacing if single else (1.0 / spacing)
+        inv_sp = 1.0 / spacing
         derivatives = np.empty(x.shape + (4,), dtype=x.dtype)
         derivatives[..., 0] = (-0.5 * s2) * inv_sp
         derivatives[..., 1] = (t * (1.5 * t - 2.0)) * inv_sp

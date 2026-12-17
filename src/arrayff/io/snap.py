@@ -139,14 +139,13 @@ def read_snapparam(path: str | pathlib.Path) -> dict[str, float | int]:
     return opts
 
 
-def read_snapcoeff(
+def _parse_snapcoeff_lines(
+    lines: list[str],
     path: str | pathlib.Path,
     *,
     n_linear: int,
     quadratic: bool = False,
 ) -> tuple[SNAPElement, ...]:
-    """Read a LAMMPS ``.snapcoeff`` file."""
-    lines = _clean_lines(path)
     if not lines:
         raise ValueError(f"{path}: empty snapcoeff file")
     header = lines[0].split()
@@ -199,6 +198,18 @@ def read_snapcoeff(
     return tuple(elements)
 
 
+def read_snapcoeff(
+    path: str | pathlib.Path,
+    *,
+    n_linear: int,
+    quadratic: bool = False,
+) -> tuple[SNAPElement, ...]:
+    """Read a LAMMPS ``.snapcoeff`` file."""
+    return _parse_snapcoeff_lines(
+        _clean_lines(path), path, n_linear=n_linear, quadratic=quadratic
+    )
+
+
 def read_snap(
     coeff_path: str | pathlib.Path, param_path: str | pathlib.Path
 ) -> SNAPParameters:
@@ -208,12 +219,15 @@ def read_snap(
     diag = int(opts["diagonalstyle"])
     chem = int(opts["chemflag"])
     quad = bool(int(opts["quadraticflag"]))
-    # Peek element count from coeff_path to compute n_linear when chemflag=1.
-    first_line = _clean_lines(coeff_path)[0].split()
-    nelem = int(first_line[0])
+    lines = _clean_lines(coeff_path)
+    if not lines:
+        raise ValueError(f"{coeff_path}: empty snapcoeff file")
+    nelem = int(lines[0].split()[0])
     n_b = len(bispectrum_indices(twojmax, diag))
     n_linear = n_b * (nelem**3) if chem else n_b
-    elements = read_snapcoeff(coeff_path, n_linear=n_linear, quadratic=quad)
+    elements = _parse_snapcoeff_lines(
+        lines, coeff_path, n_linear=n_linear, quadratic=quad
+    )
     return SNAPParameters(
         rcutfac=float(opts["rcutfac"]),
         twojmax=twojmax,
@@ -277,6 +291,7 @@ def write_snap(
         f"bnormflag {params.bnormflag}",
         f"wselfallflag {params.wselfallflag}",
         f"wself {params.wself:.12g}",
+        f"diagonalstyle {params.diagonalstyle}",
     ]
     p_path.write_text("\n".join(plines) + "\n", encoding="utf-8")
     return c_path, p_path

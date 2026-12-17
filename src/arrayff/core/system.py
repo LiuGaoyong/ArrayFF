@@ -10,6 +10,8 @@ single-structure kernels free of gathers.
 from __future__ import annotations
 
 import dataclasses as dc
+import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Any
 
@@ -18,6 +20,15 @@ from ase import Atoms
 
 from arrayff.core.dispatch import do, dtype_of, segment_sum, to_backend
 from arrayff.core.tree import static_field
+
+#: Bounded cache ``(numbers_bytes, backend, device) -> (elements, species)``.
+#: During MD, optimisation and MC atomic numbers rarely change across steps,
+#: so caching skips ``np.unique`` sorting and repeated host-to-backend uploads.
+_SPECIES_CACHE: OrderedDict[
+    tuple[bytes, str, Any], tuple[np.ndarray, Any]
+] = OrderedDict()
+_SPECIES_LOCK = threading.Lock()
+_SPECIES_CACHE_MAX = 16
 
 __all__ = [
     "System",
@@ -54,17 +65,24 @@ class System:
     positions: Any
     species: Any
     cell: Any
-    elements: np.ndarray = static_field()
-    pbc: np.ndarray = static_field()
+    elements: np.ndarray = dc.field(metadata={"static": True})
+    pbc: np.ndarray = dc.field(metadata={"static": True})
     batch: Any = None
     n_graphs: int = static_field(default=1)
     charges: Any = None
+    has_pbc: bool | None = static_field(default=None)
+
+    def __post_init__(self) -> None:
+        if self.has_pbc is None:
+            object.__setattr__(self, "has_pbc", bool(np.any(self.pbc)))
 
     @property
     def n_atoms(self) -> int:
         return int(self.positions.shape[0])
 
     def replace(self, **changes: Any) -> System:
+        if "pbc" in changes and "has_pbc" not in changes:
+            changes["has_pbc"] = bool(np.any(changes["pbc"]))
         return dc.replace(self, **changes)
 
     @classmethod
@@ -76,9 +94,26 @@ class System:
         dtype: Any = None,
         device: Any = None,
     ) -> System:
-        elements, species = np.unique(
-            np.asarray(atoms.numbers, dtype=np.int64), return_inverse=True
-        )
+        numbers = np.asarray(atoms.numbers, dtype=np.int64)
+        key = (numbers.tobytes(), backend, device)
+        with _SPECIES_LOCK:
+            cached = _SPECIES_CACHE.get(key)
+            if cached is not None:
+                _SPECIES_CACHE.move_to_end(key)
+        if cached is not None:
+            elements, species_b = cached
+        else:
+            elements, species = np.unique(numbers, return_inverse=True)
+            elements.flags.writeable = False
+            species_b = to_backend(
+                species.astype(np.int64), backend, device=device
+            )
+            if type(species_b) is np.ndarray:
+                species_b.flags.writeable = False
+            with _SPECIES_LOCK:
+                _SPECIES_CACHE[key] = (elements, species_b)
+                if len(_SPECIES_CACHE) > _SPECIES_CACHE_MAX:
+                    _SPECIES_CACHE.popitem(last=False)
         options = dict(dtype=dtype, device=device)
         positions = to_backend(
             np.asarray(atoms.positions, dtype=np.float64), backend, **options
@@ -88,12 +123,14 @@ class System:
             backend,
             **options,
         )
+        pbc = np.asarray(atoms.pbc, dtype=bool).reshape(1, 3)
         return cls(
             positions=positions,
-            species=to_backend(species.astype(np.int64), backend, **options),
+            species=species_b,
             cell=cell,
             elements=elements,
-            pbc=np.asarray(atoms.pbc, dtype=bool).reshape(1, 3),
+            pbc=pbc,
+            has_pbc=bool(pbc.any()),
         )
 
     @classmethod
@@ -126,14 +163,16 @@ class System:
             [np.asarray(a.cell.array, dtype=np.float64) for a in atoms_list]
         )
         batch = np.repeat(np.arange(len(atoms_list)), counts)
+        pbc = np.stack([np.asarray(a.pbc, dtype=bool) for a in atoms_list])
         return cls(
             positions=to_backend(positions, backend, **options),
             species=to_backend(species.astype(np.int64), backend, **options),
             cell=to_backend(cell, backend, **options),
             elements=elements,
-            pbc=np.stack([np.asarray(a.pbc, dtype=bool) for a in atoms_list]),
+            pbc=pbc,
             batch=to_backend(batch.astype(np.int64), backend, **options),
             n_graphs=len(atoms_list),
+            has_pbc=bool(pbc.any()),
         )
 
     def atom_offsets(self) -> np.ndarray:

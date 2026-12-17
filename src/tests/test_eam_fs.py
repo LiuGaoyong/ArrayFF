@@ -6,7 +6,6 @@ import pathlib
 
 import numpy as np
 import pytest
-import torch
 from _lammps_snapshot import (
     assert_frames_match,
     load_snapshot,
@@ -22,7 +21,6 @@ from arrayff.data import resolve_potential
 from arrayff.io.eam_setfl import read_fs, write_fs
 from arrayff.io.export import export
 from arrayff.models.eam import EAM
-from arrayff.models.eam._torch import EAMTorch
 
 
 def _rattled_alfe() -> Atoms:
@@ -63,6 +61,7 @@ def test_eam_fs_read_write_roundtrip(tmp_path: pathlib.Path) -> None:
 
 
 def test_eam_fs_forces_and_stress() -> None:
+    pytest.importorskip("autograd")
     atoms = _rattled_alfe()
     pot = EAM("AlFe_mm.eam.fs", backend="numpy")
     res_a = pot.evaluate(
@@ -87,6 +86,9 @@ def test_eam_fs_forces_and_stress() -> None:
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
 def test_eam_fs_backends(backend: str) -> None:
+    if backend != "numpy":
+        pytest.importorskip(backend)
+        pytest.importorskip("autoray")
     atoms = _rattled_alfe()
     ref = EAM("AlFe_mm.eam.fs", backend="numpy")
     pot = build_potential(
@@ -122,6 +124,9 @@ def test_eam_fs_matches_lammps() -> None:
 
 
 def test_eam_fs_torch_and_export(tmp_path: pathlib.Path) -> None:
+    torch = pytest.importorskip("torch")
+    from arrayff.models.eam._torch import EAMTorch
+
     atoms = bulk("Al", "bcc", a=2.9, cubic=True)
     atoms.set_chemical_symbols(["Al", "Fe"])
     atoms.positions[1] += [0.1, -0.05, 0.08]

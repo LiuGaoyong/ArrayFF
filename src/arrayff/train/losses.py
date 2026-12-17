@@ -85,7 +85,7 @@ def compute_residuals(
     if "forces" in out:
         if all(ref.forces is not None for ref in batch):
             ref_f = torch.cat(
-                [ref.tensor("forces", device).to(dtype=dtype) for ref in batch]
+                [ref.tensor("forces", device, dtype=dtype) for ref in batch]
             )
             result["forces"] = out["forces"].reshape(-1) - ref_f
         else:
@@ -96,24 +96,38 @@ def compute_residuals(
                 if ref.forces is not None:
                     pred = out["forces"][start : start + count].reshape(-1)
                     f_parts.append(
-                        pred - ref.tensor("forces", device).to(dtype=dtype)
+                        pred - ref.tensor("forces", device, dtype=dtype)
                     )
                 start += count
             if f_parts:
                 result["forces"] = torch.cat(f_parts)
 
     if "stress" in out:
-        if all(ref.stress is not None for ref in batch):
-            ref_s = torch.cat(
-                [ref.tensor("stress", device).to(dtype=dtype) for ref in batch]
-            )
-            result["stress"] = out["stress"].reshape(-1) - ref_s
+        indices = out.get("stress_indices")
+        if indices is None:
+            if all(ref.stress is not None for ref in batch):
+                ref_s = torch.cat(
+                    [
+                        ref.tensor("stress", device, dtype=dtype)
+                        for ref in batch
+                    ]
+                )
+                result["stress"] = out["stress"].reshape(-1) - ref_s
+            else:
+                s_parts = [
+                    out["stress"][i].reshape(-1)
+                    - ref.tensor("stress", device, dtype=dtype)
+                    for i, ref in enumerate(batch)
+                    if ref.stress is not None
+                ]
+                if s_parts:
+                    result["stress"] = torch.cat(s_parts)
         else:
             s_parts = [
-                out["stress"][i].reshape(-1)
-                - ref.tensor("stress", device).to(dtype=dtype)
-                for i, ref in enumerate(batch)
-                if ref.stress is not None
+                out["stress"][k].reshape(-1)
+                - batch[i].tensor("stress", device, dtype=dtype)
+                for k, i in enumerate(indices)
+                if batch[i].stress is not None
             ]
             if s_parts:
                 result["stress"] = torch.cat(s_parts)

@@ -115,8 +115,26 @@ line-length = 80
 indent-width = 4
 unsafe-fixes = true
 [tool.ruff.lint]
-select = ["F", "E", "W", "UP", "TID"]
-ignore = ["F722", "D100"]
+select = [
+    "F",
+    "E",
+    "W",
+    "UP",
+    "TID",
+    "B",
+    "PERF102",
+    "RUF009",
+    "RUF012",
+    "RUF034",
+    "RUF100",
+    "PLW1510",
+    "PIE810",
+    "C401",
+    "SIM103",
+]
+ignore = ["F722", "D100", "B027"]
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["arrayff.core.tree.static_field", "static_field"]
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 

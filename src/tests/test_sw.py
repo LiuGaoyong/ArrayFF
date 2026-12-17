@@ -6,7 +6,6 @@ import pathlib
 
 import numpy as np
 import pytest
-import torch
 from _lammps_snapshot import (
     assert_frames_match,
     load_snapshot,
@@ -21,7 +20,6 @@ from arrayff import build_potential
 from arrayff.data import resolve_potential
 from arrayff.io.export import export
 from arrayff.models.sw import StillingerWeber
-from arrayff.models.sw._torch import SWTorch
 
 
 def _rattled_si() -> Atoms:
@@ -66,6 +64,7 @@ def _fd_stress(pot, atoms: Atoms, h: float = 1e-5) -> np.ndarray:
     ("GaN.sw", _rattled_gan),
 ])
 def test_sw_analytic_vs_autodiff_and_fd(pot_file: str, factory) -> None:
+    pytest.importorskip("autograd")
     atoms = factory()
     pot = StillingerWeber(pot_file, backend="numpy")
     res_a = pot.evaluate(
@@ -89,6 +88,9 @@ def test_sw_analytic_vs_autodiff_and_fd(pot_file: str, factory) -> None:
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
 def test_sw_backends(backend: str) -> None:
+    if backend != "numpy":
+        pytest.importorskip(backend)
+        pytest.importorskip("autoray")
     atoms = _rattled_gan()
     ref = StillingerWeber("GaN.sw", backend="numpy")
     pot = build_potential("sw", potential="GaN.sw", backend=backend)
@@ -132,6 +134,9 @@ def test_sw_matches_lammps(
 
 
 def test_sw_torch_gradients_and_export(tmp_path: pathlib.Path) -> None:
+    torch = pytest.importorskip("torch")
+    from arrayff.models.sw._torch import SWTorch
+
     atoms = _rattled_si()
     mod = SWTorch("Si.sw")
     e = mod.energy_tensor(atoms)

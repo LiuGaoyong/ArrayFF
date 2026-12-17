@@ -14,7 +14,7 @@ per-atom energies expose ``results["energies"]``.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 import numpy as np
@@ -61,7 +61,7 @@ class ArrayFFCalculator(Calculator):
         spec string, the potential options.
     """
 
-    implemented_properties = ["energy", "forces", "stress"]
+    implemented_properties: Sequence[str] = ("energy", "forces", "stress")
 
     def __init__(
         self,
@@ -114,11 +114,12 @@ class ArrayFFCalculator(Calculator):
     ) -> None:
         super().calculate(atoms, properties, system_changes)
         requested = set(properties)
-        if (
+        nonperiodic_stress = (
             "stress" in requested
             and self.atoms is not None
             and self.atoms.cell.rank != 3
-        ):
+        )
+        if nonperiodic_stress:
             requested.discard("stress")
         wanted = ["energy"]
         for prop in ("forces", "stress", "energies"):
@@ -140,6 +141,8 @@ class ArrayFFCalculator(Calculator):
             self.results["stress"] = full_3x3_to_voigt_6_stress(
                 result["stress"]
             )
+        elif nonperiodic_stress:
+            self.results["stress"] = np.zeros(6)
         for prop in ("charges", "energies"):
             if prop in result:
                 self.results[prop] = result[prop]

@@ -16,7 +16,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from arrayff.core.dispatch import do
+from arrayff.core.dispatch import active_indices, do, segment_sum
 from arrayff.core.switching import reaxff_taper
 from arrayff.core.system import System
 from arrayff.models.reaxff.bond_order import Adjoint
@@ -125,18 +125,15 @@ def shielded_slope(kernel: Shielded) -> Any:
     )
 
 
-def _active_rows(mask: Any) -> np.ndarray | None:
-    """Active pair indices on eager NumPy; ``None`` under tracing."""
-    if type(mask) is np.ndarray:
-        return np.flatnonzero(mask)
-    return None
-
-
-def _scatter_unique(length: int, rows: np.ndarray, values: Any) -> np.ndarray:
+def _scatter_unique(length: int, rows: Any, values: Any) -> Any:
     """Place ``values`` at unique indices ``rows`` in a zero-filled vector."""
-    out = np.zeros(length, dtype=values.dtype)
-    out[rows] = values
-    return out
+    if type(values) is np.ndarray:
+        out = np.zeros(length, dtype=values.dtype)
+        out[rows] = values
+        return out
+    if hasattr(values, "new_zeros"):
+        return values.new_zeros(length).index_put((rows,), values)
+    return segment_sum(values, rows, length)
 
 
 def van_der_waals(
@@ -161,10 +158,10 @@ def van_der_waals(
         tapered = taper(view, swa, swb)
     r, value, dvalue = tapered
     full_len = int(r.shape[0])
-    rows = _active_rows(value > 0.0)
+    rows = active_indices(value > 0.0)
     if rows is not None:
         if len(rows) == 0:
-            return 0.0
+            return do("sum", r * 0.0)
         r = r[rows]
         value = value[rows]
         dvalue = dvalue[rows]
@@ -188,7 +185,10 @@ def van_der_waals(
     exp1 = exp2 * exp2
     depth = pair["D"][si, sj]
     energy = depth * (exp1 - 2.0 * exp2)
-    slope = -depth * alpha / r_vdw * (exp1 - exp2) * dfn13
+    want = adjoint is not None
+    slope = (
+        -depth * alpha / r_vdw * (exp1 - exp2) * dfn13 if want else None
+    )
     if vdw_type in (2, 3):
         rcore = pair["rcore"][si, sj]
         safe_rcore = do("where", rcore > 0.0, rcore, 1.0)
@@ -197,8 +197,11 @@ def van_der_waals(
             "exp", acore * (1.0 - r / safe_rcore)
         )
         energy = energy + core
-        slope = slope - acore / safe_rcore * core
-    if adjoint is not None:
+        if want:
+            assert slope is not None
+            slope = slope - acore / safe_rcore * core
+    if want:
+        assert adjoint is not None and slope is not None
         grad_r = 0.5 * (dvalue * energy + value * slope)
         if rows is not None:
             grad_r = _scatter_unique(full_len, rows, grad_r)

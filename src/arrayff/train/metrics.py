@@ -19,14 +19,29 @@ __all__ = ["evaluate_model", "predict_batch"]
 def predict_batch(
     model: Any, batch: Sequence[Reference], weights: Mapping[str, float]
 ) -> dict[str, Any]:
-    stress = float(weights.get("stress", 0.0)) > 0.0 and all(
-        ref.atoms.cell.rank == 3 for ref in batch
-    )
-    return model(
-        [ref.atoms for ref in batch],
-        forces=float(weights.get("forces", 0.0)) > 0.0,
-        stress=stress,
-    )
+    want_forces = float(weights.get("forces", 0.0)) > 0.0
+    want_stress = float(weights.get("stress", 0.0)) > 0.0
+    if not want_stress:
+        return model(
+            [ref.atoms for ref in batch], forces=want_forces, stress=False
+        )
+    periodic_idx = [
+        i for i, ref in enumerate(batch) if ref.atoms.cell.rank == 3
+    ]
+    if len(periodic_idx) == len(batch):
+        return model(
+            [ref.atoms for ref in batch], forces=want_forces, stress=True
+        )
+    out = model([ref.atoms for ref in batch], forces=want_forces, stress=False)
+    stress_idx = [i for i in periodic_idx if batch[i].stress is not None]
+    if stress_idx:
+        s_out = model(
+            [batch[i].atoms for i in stress_idx], forces=False, stress=True
+        )
+        out = dict(out)
+        out["stress"] = s_out["stress"]
+        out["stress_indices"] = stress_idx
+    return out
 
 
 def evaluate_model(

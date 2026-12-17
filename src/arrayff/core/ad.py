@@ -11,8 +11,15 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
+import numpy as np
+
 from arrayff.core.backend import backend_name, is_available, resolve_ad_backend
-from arrayff.core.dispatch import do, get_function, register_function
+from arrayff.core.dispatch import (
+    _torch_tensor,
+    do,
+    get_function,
+    register_function,
+)
 from arrayff.core.exceptions import MissingBackendError
 
 __all__ = [
@@ -36,6 +43,11 @@ def stop_gradient(x: Any) -> Any:
     Works for numpy (identity), torch (``.detach()``), JAX
     (``lax.stop_gradient``) and autograd.
     """
+    if type(x) is np.ndarray:
+        return x
+    tensor = _torch_tensor()
+    if tensor is not None and isinstance(x, tensor):
+        return x.detach()
     if backend_name(x) == "autograd":
         register_backend("autograd")
     return do("stop_gradient", x)

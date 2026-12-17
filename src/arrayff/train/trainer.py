@@ -85,16 +85,29 @@ def _model_options(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def build_model(config: dict[str, Any], species: list[int]) -> Any:
+def _resolve_dtype(name: Any) -> Any:
     import torch
 
+    if isinstance(name, torch.dtype):
+        return name
+    mapping = {"float64": torch.float64, "float32": torch.float32}
+    key = str(name).lower()
+    if key not in mapping:
+        raise ValueError(
+            f"train.dtype must be one of {tuple(mapping)}, got {name!r}"
+        )
+    return mapping[key]
+
+
+def build_model(config: dict[str, Any], species: list[int]) -> Any:
     from arrayff.interfaces.torch import TorchModel
 
+    dtype = _resolve_dtype(config["train"].get("dtype", "float64"))
     model = TorchModel(
         config["model"]["spec"],
         species=species,
         frozen=tuple(config["model"].get("frozen") or ()),
-        dtype=torch.float64,
+        dtype=dtype,
         **_model_options(config),
     )
     return model.to(config["train"]["device"])
@@ -193,10 +206,15 @@ def load_checkpoint(path: str | pathlib.Path) -> dict[str, Any]:
 
 def model_from_checkpoint(
     path: str | pathlib.Path,
+    *,
+    device: Any = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Return the model stored in ``path`` and its checkpoint dictionary."""
     checkpoint = load_checkpoint(path)
-    model = build_model(checkpoint["config"], checkpoint["species"])
+    config = checkpoint["config"]
+    if device is not None:
+        config = {**config, "train": {**config["train"], "device": device}}
+    model = build_model(config, checkpoint["species"])
     model.load_state_dict(checkpoint["model"])
     shifts = checkpoint.get("energy_shift")
     if shifts and hasattr(model, "set_energy_shift"):

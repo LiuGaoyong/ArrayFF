@@ -292,7 +292,9 @@ def _write_lmp_full(path: pathlib.Path, atoms: Atoms) -> None:
         fh.write(f"0.0 {c[2, 2]:.15g} zlo zhi\n")
         fh.write(f"{c[1, 0]:.15g} {c[2, 0]:.15g} {c[2, 1]:.15g} xy xz yz\n\n")
         fh.write("Masses\n\n1 12.011\n\nAtoms\n\n")
-        for idx, (mol, pos) in enumerate(zip(mols, atoms.positions)):
+        for idx, (mol, pos) in enumerate(
+            zip(mols, atoms.positions, strict=True)
+        ):
             fh.write(
                 f"{idx + 1} {int(mol)} 1 0.0 "
                 f"{pos[0]:.15g} {pos[1]:.15g} {pos[2]:.15g}\n"
@@ -311,7 +313,9 @@ def _write_lmp_kcz(path: pathlib.Path, atoms: Atoms) -> None:
         fh.write(f"0.0 {c[2, 2]:.15g} zlo zhi\n")
         fh.write(f"{c[1, 0]:.15g} {c[2, 0]:.15g} {c[2, 1]:.15g} xy xz yz\n\n")
         fh.write("Masses\n\n1 12.011\n2 12.011\n\nAtoms\n\n")
-        for idx, (mol, pos) in enumerate(zip(mols, atoms.positions)):
+        for idx, (mol, pos) in enumerate(
+            zip(mols, atoms.positions, strict=True)
+        ):
             fh.write(
                 f"{idx + 1} {int(mol)} "
                 f"{pos[0]:.15g} {pos[1]:.15g} {pos[2]:.15g}\n"
@@ -1238,7 +1242,7 @@ def _eval_lammps_case(spec: LammpsCase, cmd: str | None) -> Row:
 
     e_errs: list[float] = []
     f_sq: list[np.ndarray] = []
-    for atoms, e_ref, f_ref in zip(frames, e_refs, f_refs):
+    for atoms, e_ref, f_ref in zip(frames, e_refs, f_refs, strict=True):
         e_val, f_val = pot.energy_and_forces(atoms)
         e_errs.append(abs(float(e_val) - e_ref) / len(atoms))
         if spec.check_forces:
@@ -1287,7 +1291,7 @@ def _eval_uf_rows(cmd: str | None) -> list[Row]:
             e_refs = [u["energy"] for u in unpacked]
             f_refs = [u["forces"] for u in unpacked]
         e_errs, f_sq = [], []
-        for atoms, e_ref, f_ref in zip(frames, e_refs, f_refs):
+        for atoms, e_ref, f_ref in zip(frames, e_refs, f_refs, strict=True):
             e_val, f_val = pot.energy_and_forces(atoms)
             e_errs.append(abs(float(e_val) - e_ref) / len(atoms))
             f_sq.append((np.asarray(f_val) - f_ref).ravel() ** 2)
@@ -1540,7 +1544,7 @@ def _eval_qeq_eem_rows(cmd: str | None) -> list[Row]:
     ):
         q_errs = [
             float(np.mean(np.abs(pot_q.charges(a) - q_ref)))
-            for a, q_ref in zip(q_frames, q_refs)
+            for a, q_ref in zip(q_frames, q_refs, strict=True)
         ]
         q_mae = float(np.mean(q_errs))
         e_errs, f_sq, s_sq = [], [], []

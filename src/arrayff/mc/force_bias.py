@@ -50,6 +50,8 @@ def sample_xi(gamma: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     where the draw collapses onto ``sign(gamma)``.
     """
     gamma = np.asarray(gamma, dtype=float)
+    if not np.all(np.isfinite(gamma)):
+        raise ValueError("gamma must be finite")
     uniform = rng.random(gamma.shape)
     xi = np.empty(gamma.shape, dtype=float)
     small = np.abs(gamma) < 1e-8
@@ -78,6 +80,8 @@ def log_proposal(xi: np.ndarray, gamma: np.ndarray) -> np.ndarray:
     """Log density of :func:`sample_xi` (same shape as ``xi``)."""
     xi = np.asarray(xi, dtype=float)
     gamma = np.asarray(gamma, dtype=float)
+    if not np.all(np.isfinite(gamma)):
+        raise ValueError("gamma must be finite")
     out = np.empty(gamma.shape, dtype=float)
     small = np.abs(gamma) < 1e-8
     out[small] = np.log(0.5) + gamma[small] * xi[small]
@@ -121,6 +125,8 @@ def sample_mees_xi(gamma: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     and ``integral_{-1}^1 P(xi) dxi = 1``).
     """
     gamma = np.asarray(gamma, dtype=float)
+    if not np.all(np.isfinite(gamma)):
+        raise ValueError("gamma must be finite")
     out = np.empty(gamma.shape, dtype=float)
     pending = np.ones(gamma.shape, dtype=bool)
     while np.any(pending):
@@ -140,6 +146,8 @@ def log_mees_proposal(xi: np.ndarray, gamma: np.ndarray) -> np.ndarray:
     """Log density of :func:`sample_mees_xi` (Mees et al., 2012, eq. 11)."""
     xi = np.asarray(xi, dtype=float)
     gamma = np.asarray(gamma, dtype=float)
+    if not np.all(np.isfinite(gamma)):
+        raise ValueError("gamma must be finite")
     out = np.empty(gamma.shape, dtype=float)
     small = np.abs(gamma) < 1e-8
     if np.any(small):
@@ -352,6 +360,8 @@ class TimeStampedMove(ForceBiasMove):
         self, atoms: Atoms, fixed: np.ndarray | None
     ) -> tuple[np.ndarray, float]:
         masses = np.asarray(atoms.get_masses(), dtype=float)
+        if np.any(masses <= 0.0):
+            raise ValueError("atomic masses must be positive")
         lightest = self._lightest_mass(atoms, masses=masses, fixed=fixed)
         scaled = self.delta * (lightest / masses) ** self.mass_exponent
         return scaled[:, None], lightest

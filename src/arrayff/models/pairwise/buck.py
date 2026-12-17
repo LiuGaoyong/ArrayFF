@@ -32,23 +32,26 @@ def _pair_matrices(
     elements: np.ndarray,
 ) -> dict[str, np.ndarray]:
     size = len(elements)
-    index = {int(z): i for i, z in enumerate(elements)}
     a_mat = np.zeros((size, size), dtype=float)
     rho_mat = np.ones((size, size), dtype=float)
     c_mat = np.zeros((size, size), dtype=float)
-    for (zi, zj), (a_val, rho_val, c_val) in pairs.items():
-        if int(zi) not in index or int(zj) not in index:
-            continue
-        i, j = index[int(zi)], index[int(zj)]
-        if a_val < 0.0:
-            raise ValueError("Buckingham A must be non-negative")
-        if rho_val <= 0.0:
-            raise ValueError("Buckingham rho must be positive")
-        if c_val < 0.0:
-            raise ValueError("Buckingham C must be non-negative")
-        a_mat[i, j] = a_mat[j, i] = float(a_val)
-        rho_mat[i, j] = rho_mat[j, i] = float(rho_val)
-        c_mat[i, j] = c_mat[j, i] = float(c_val)
+    for i, zi in enumerate(elements):
+        for j, zj in enumerate(elements):
+            entry = pairs.get((int(zi), int(zj))) or pairs.get(
+                (int(zj), int(zi))
+            )
+            if entry is None:
+                continue
+            a_val, rho_val, c_val = entry
+            if a_val < 0.0:
+                raise ValueError("Buckingham A must be non-negative")
+            if rho_val <= 0.0:
+                raise ValueError("Buckingham rho must be positive")
+            if c_val < 0.0:
+                raise ValueError("Buckingham C must be non-negative")
+            a_mat[i, j] = float(a_val)
+            rho_mat[i, j] = float(rho_val)
+            c_mat[i, j] = float(c_val)
     return {"A": a_mat, "rho": rho_mat, "C": c_mat}
 
 
@@ -84,6 +87,7 @@ class Buckingham(PairwisePotential):
         skin: float = 0.5,
         jit: bool | None = None,
         method: str = "auto",
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         if pairs is None and (A is None or rho is None or C is None):
             raise ValueError(
@@ -103,6 +107,7 @@ class Buckingham(PairwisePotential):
             skin=skin,
             jit=jit,
             method=method,
+            element_map=element_map,
         )
         self.A = A
         self.rho = rho
@@ -126,8 +131,9 @@ class Buckingham(PairwisePotential):
         cached = self._param_cache.get(key)
         if cached is not None:
             return cached
+        mapped = self._map_elements(elements)
         if self.pairs is not None:
-            raw = _pair_matrices(self.pairs, elements)
+            raw = _pair_matrices(self.pairs, mapped)
         else:
             assert (
                 self.A is not None
@@ -135,9 +141,9 @@ class Buckingham(PairwisePotential):
                 and self.C is not None
             )
             raw = {
-                "A": _per_element(self.A, elements, "A"),
-                "rho": _per_element(self.rho, elements, "rho"),
-                "C": _per_element(self.C, elements, "C"),
+                "A": _per_element(self.A, mapped, "A"),
+                "rho": _per_element(self.rho, mapped, "rho"),
+                "C": _per_element(self.C, mapped, "C"),
             }
             if np.any(raw["A"] < 0.0):
                 raise ValueError("Buckingham A must be non-negative")

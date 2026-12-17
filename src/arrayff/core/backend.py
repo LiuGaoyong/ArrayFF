@@ -104,6 +104,10 @@ def resolve_backend(
     When ``backend`` is specified explicitly, ``jit`` defaults to ``False``.
     """
     if backend != "auto":
+        if backend not in ARRAY_BACKENDS:
+            raise ValueError(
+                f"Unknown backend: {backend!r}; choose from {AUTO_BACKENDS}"
+            )
         return backend, (False if jit is None else bool(jit))
 
     if ar is None:

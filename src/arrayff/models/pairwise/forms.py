@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar
 
 from arrayff.core.dispatch import do
 
@@ -45,7 +45,7 @@ class PairForm(abc.ABC):
 
     name: str = "pair"
     param_names: tuple[str, ...] = ()
-    default_mixing: dict[str, str] = {}
+    default_mixing: ClassVar[dict[str, str]] = {}
 
     def mix(
         self,
@@ -101,7 +101,10 @@ class GeneralizedLJ(PairForm):
     """
 
     param_names = ("r0", "depth")
-    default_mixing = {"r0": "arithmetic", "depth": "geometric"}
+    default_mixing: ClassVar[dict[str, str]] = {
+        "r0": "arithmetic",
+        "depth": "geometric",
+    }
 
     def __init__(self, m: int = 12, n: int = 6) -> None:
         if not 0 < n < m:
@@ -149,7 +152,7 @@ class Morse(PairForm):
 
     name = "morse"
     param_names = ("r0", "depth", "a")
-    default_mixing = {
+    default_mixing: ClassVar[dict[str, str]] = {
         "r0": "arithmetic",
         "depth": "geometric",
         "a": "arithmetic",
@@ -184,7 +187,7 @@ class Buckingham(PairForm):
 
     name = "buck"
     param_names = ("A", "rho", "C")
-    default_mixing = {
+    default_mixing: ClassVar[dict[str, str]] = {
         "A": "geometric",
         "rho": "arithmetic",
         "C": "geometric",
@@ -234,7 +237,7 @@ class ZBL(PairForm):
 
     name = "zbl"
     param_names = ("pref", "inv_a")
-    default_mixing: dict[str, str] = {}
+    default_mixing: ClassVar[dict[str, str]] = {}
 
     def __init__(self, inner: float, outer: float) -> None:
         if not 0.0 < inner < outer:
@@ -246,21 +249,24 @@ class ZBL(PairForm):
 
     @staticmethod
     def _raw_terms(
-        r: Any, pref: Any, inv_a: Any
+        r: Any, pref: Any, inv_a: Any, *, with_second: bool = True
     ) -> tuple[Any, Any, Any]:
         inv_r = 1.0 / r
         inv_r2 = inv_r * inv_r
         phi: Any = 0.0
         dphi: Any = 0.0
         d2phi: Any = 0.0
-        for ci, di in zip(_ZBL_C, _ZBL_D):
+        for ci, di in zip(_ZBL_C, _ZBL_D, strict=True):
             k = di * inv_a
             term = ci * do("exp", -k * r)
             phi = phi + term
             dphi = dphi - k * term
-            d2phi = d2phi + (k * k) * term
+            if with_second:
+                d2phi = d2phi + (k * k) * term
         e = pref * phi * inv_r
         de = pref * (dphi * inv_r - phi * inv_r2)
+        if not with_second:
+            return e, de, None
         d2e = pref * (
             d2phi * inv_r - 2.0 * dphi * inv_r2 + 2.0 * phi * inv_r2 * inv_r
         )
@@ -283,7 +289,7 @@ class ZBL(PairForm):
     ) -> tuple[Any, Any]:
         pref = params["pref"]
         inv_a = params["inv_a"]
-        e, de, _ = self._raw_terms(r, pref, inv_a)
+        e, de, _ = self._raw_terms(r, pref, inv_a, with_second=False)
         if "a_coef" in params:
             a_coef = params["a_coef"]
             b_coef = params["b_coef"]
@@ -301,7 +307,7 @@ class ZBL(PairForm):
         pref = params["pref"]
         inv_a = params["inv_a"]
         phi: Any = 0.0
-        for ci, di in zip(_ZBL_C, _ZBL_D):
+        for ci, di in zip(_ZBL_C, _ZBL_D, strict=True):
             phi = phi + ci * do("exp", -(di * inv_a) * r)
         e = pref * phi / r
         if "a_coef" in params:

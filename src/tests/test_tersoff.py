@@ -6,7 +6,6 @@ import pathlib
 
 import numpy as np
 import pytest
-import torch
 from _lammps_snapshot import (
     assert_frames_match,
     load_snapshot,
@@ -21,7 +20,6 @@ from arrayff import build_potential
 from arrayff.data import resolve_potential
 from arrayff.io.export import export
 from arrayff.models.tersoff import Tersoff
-from arrayff.models.tersoff._torch import TersoffTorch
 
 
 def _rattled_sic() -> Atoms:
@@ -47,6 +45,7 @@ def _rattled_si() -> Atoms:
     ],
 )
 def test_tersoff_analytic_vs_autodiff(pot_file: str, factory) -> None:
+    pytest.importorskip("autograd")
     atoms = factory()
     pot = Tersoff(pot_file, backend="numpy")
     res_a = pot.evaluate(
@@ -69,6 +68,9 @@ def test_tersoff_analytic_vs_autodiff(pot_file: str, factory) -> None:
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
 def test_tersoff_backends(backend: str) -> None:
+    if backend != "numpy":
+        pytest.importorskip(backend)
+        pytest.importorskip("autoray")
     atoms = _rattled_sic()
     ref = Tersoff("SiC.tersoff", backend="numpy")
     pot = build_potential("tersoff", potential="SiC.tersoff", backend=backend)
@@ -122,6 +124,9 @@ def test_tersoff_matches_lammps(
 
 
 def test_tersoff_torch_gradients_and_export(tmp_path: pathlib.Path) -> None:
+    torch = pytest.importorskip("torch")
+    from arrayff.models.tersoff._torch import TersoffTorch
+
     atoms = _rattled_sic()
     mod = TersoffTorch("SiC.tersoff")
     e = mod.energy_tensor(atoms)

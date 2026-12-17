@@ -316,6 +316,12 @@ class ReaxFF(Potential[dict[str, Any]]):
     data_subdir: ClassVar[str] = "reaxff"
     default_layout = "edges"
     supports_charges = True
+    capabilities = Capabilities(
+        analytic_forces=True,
+        analytic_stress=True,
+        produces_charges=True,
+        batched=False,
+    )
 
     def __init__(
         self,
@@ -336,7 +342,7 @@ class ReaxFF(Potential[dict[str, Any]]):
         method: str = "auto",
         charge_response: str = "frozen",
         solver_method: str = "auto",
-        cg_threshold: int = 64,
+        cg_threshold: int = 1536,
         element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         if charges not in ("qeq", "eem", "none"):
@@ -399,7 +405,7 @@ class ReaxFF(Potential[dict[str, Any]]):
             solver="direct",
             ke=_QEQ_KE,
             backend=self.backend,
-            jit=False,
+            jit=self.jit,
         )
         self._tables: dict[tuple[int, ...], Any] = {}
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
@@ -530,14 +536,42 @@ class ReaxFF(Potential[dict[str, Any]]):
         """Solve the charge system; return ``(charges, context)``."""
         if self._use_cg(system):
             hardness = (2.0 * params["atom"]["eta"])[system.species]
+            if (
+                self.backend == "numpy"
+                and type(kernel.phi) is np.ndarray
+                and type(rhs) is np.ndarray
+                and type(view.centre) is np.ndarray
+            ):
+                from scipy.sparse import csr_matrix
+
+                n = system.n_atoms
+                nz = kernel.phi != 0.0
+                idx = np.arange(n, dtype=np.int64)
+                rows = np.concatenate([view.centre[nz], idx])
+                cols = np.concatenate([view.neighbour[nz], idx])
+                vals = np.concatenate([_QEQ_KE * kernel.phi[nz], hardness])
+                csr = csr_matrix((vals, (rows, cols)), shape=(n, n))
+                csr.sum_duplicates()
+                diag = csr.diagonal()
+                charges, _ = self._eem._solve_cg_operator_with_mu(
+                    csr.dot, diag, rhs
+                )
+                return charges, ("csr_cg", csr, diag)
+
+            same = view.centre == view.neighbour
+            diag = hardness + _QEQ_KE * segment_sum(
+                do("where", same, kernel.phi, 0.0),
+                view.centre,
+                system.n_atoms,
+            )
 
             def matvec(v: Any) -> Any:
                 return hardness * v + _QEQ_KE * view.to_atoms(
                     kernel.phi * view.gather_j(v)
                 )
 
-            ctx = ("cg", matvec, hardness)
-            return self._eem._solve_cg_operator(matvec, hardness, rhs), ctx
+            ctx = ("cg", matvec, diag)
+            return self._eem._solve_cg_operator(matvec, diag, rhs), ctx
 
         matrix = self._charge_matrix(system, view, kernel, params)
         if (
@@ -562,9 +596,16 @@ class ReaxFF(Potential[dict[str, Any]]):
 
     def _solve_with_context(self, ctx: Any, rhs: Any) -> Any:
         kind = ctx[0]
+        if kind == "csr_cg":
+            _, csr, diag = ctx
+            return self._eem._solve_cg_operator_with_mu(
+                csr.dot, diag, rhs, use_warm=False
+            )[0]
         if kind == "cg":
-            _, matvec, hardness = ctx
-            return self._eem._solve_cg_operator(matvec, hardness, rhs)
+            _, matvec, diag = ctx
+            return self._eem._solve_cg_operator_with_mu(
+                matvec, diag, rhs, use_warm=False
+            )[0]
         if kind == "cho":
             from scipy.linalg import cho_solve
 

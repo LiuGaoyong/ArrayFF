@@ -17,17 +17,18 @@ from arrayff.cli.config import ConfigError, build_config
 from arrayff.io.eam_setfl import read_setfl
 from arrayff.io.export import export
 from arrayff.models import EAM, LennardJones
-from arrayff.models.eam._torch import EAMTorch
-from arrayff.models.reaxff._torch import ReaxFFTorch
-from arrayff.models.uf._torch import UF2Torch, UF3Torch
-from arrayff.train import (
+
+torch = pytest.importorskip("torch")
+
+from arrayff.models.eam._torch import EAMTorch  # noqa: E402
+from arrayff.models.reaxff._torch import ReaxFFTorch  # noqa: E402
+from arrayff.models.uf._torch import UF2Torch, UF3Torch  # noqa: E402
+from arrayff.train import (  # noqa: E402
     ExponentialMovingAverage,
     LossCoeffScheduler,
     Trainer,
     train,
 )
-
-torch = pytest.importorskip("torch")
 
 
 def _si_dataset(

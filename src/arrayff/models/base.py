@@ -19,6 +19,7 @@ and derivatives, compilation and stress in
 from __future__ import annotations
 
 import abc
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar, TypeVar
 
@@ -303,8 +304,14 @@ class Potential[ParamsT](PotentialBase):
             raise ValueError("layout must be 'edges' or 'padded'")
         self.layout = layout
         self.skin = float(skin)
+        self._element_map: dict[int | str, int | str] | None = (
+            None if element_map is None else dict(element_map)
+        )
         self._z_lookup, self._symbol_lookup = _parse_element_map(element_map)
         self._neighbors = NeighborCache(self.skin)
+        self._batch_nbrs_cache: OrderedDict[
+            tuple[int, ...], tuple[tuple[Any, ...], Neighbors]
+        ] = OrderedDict()
         self._evaluator = Evaluator(
             self,
             backend=self.backend,
@@ -433,6 +440,7 @@ class Potential[ParamsT](PotentialBase):
     def clear_cache(self) -> None:
         """Drop the cached neighbour table and compiled kernels."""
         self._neighbors.clear()
+        self._batch_nbrs_cache.clear()
         self._evaluator.clear()
 
     # -- pipeline -----------------------------------------------------------
@@ -456,10 +464,31 @@ class Potential[ParamsT](PotentialBase):
         offsets = [0]
         for count in n_atoms[:-1]:
             offsets.append(offsets[-1] + count)
-        tables = [self._pair_table(atoms) for atoms in atoms_list]
+        tables = tuple(self._pair_table(atoms) for atoms in atoms_list)
+        needs_extend = (
+            type(self)._extend_neighbors is not Potential._extend_neighbors
+        )
+        if self._neighbors.memoizing and needs_extend:
+            key = tuple(id(t) for t in tables)
+            cached = self._batch_nbrs_cache.get(key)
+            if cached is not None and cached[0] == tables:
+                self._batch_nbrs_cache.move_to_end(key)
+                return (
+                    system,
+                    cached[1],
+                    self.element_parameters(system.elements),
+                )
+            pairs = concatenate_tables(tables, offsets, n_atoms=n_atoms)
+            nbrs = self._extend_neighbors(
+                System.collate(atoms_list), Neighbors(pairs=pairs)
+            )
+            self._batch_nbrs_cache[key] = (tables, nbrs)
+            if len(self._batch_nbrs_cache) > 64:
+                self._batch_nbrs_cache.popitem(last=False)
+            return system, nbrs, self.element_parameters(system.elements)
         pairs = concatenate_tables(tables, offsets, n_atoms=n_atoms)
         nbrs = Neighbors(pairs=pairs)
-        if type(self)._extend_neighbors is not Potential._extend_neighbors:
+        if needs_extend:
             nbrs = self._extend_neighbors(System.collate(atoms_list), nbrs)
         return system, nbrs, self.element_parameters(system.elements)
 
@@ -502,9 +531,11 @@ class Potential[ParamsT](PotentialBase):
             )
         if resolved == "finite-difference":
             return self._evaluate_finite_difference(atoms, props)
-        self._evaluator.split(props, resolved)
+        plan = self._evaluator.split(props, resolved)
         system, nbrs, params = self._context(atoms)
-        result = self._evaluator.compute(system, nbrs, params, props, resolved)
+        result = self._evaluator.compute(
+            system, nbrs, params, props, resolved, _split=plan
+        )
         return _to_numpy_result(result, single=True)
 
     def evaluate_batch(

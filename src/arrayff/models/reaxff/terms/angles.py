@@ -8,9 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
-
-from arrayff.core.dispatch import do, segment_sum
+from arrayff.core.dispatch import active_indices, do, segment_sum
 from arrayff.core.system import System
 from arrayff.models.reaxff.bond_order import Adjoint, BondState, safe_power
 from arrayff.models.reaxff.params import GP
@@ -41,18 +39,28 @@ def bond_angle(first: Any, second: Any) -> tuple[Any, Any]:
 
 
 def cos_gradient(
-    first: Any, second: Any, limit: float = _COS_LIMIT
+    first: Any,
+    second: Any,
+    limit: float = _COS_LIMIT,
+    *,
+    dot: Any = None,
+    n1: Any = None,
+    n2: Any = None,
 ) -> tuple[Any, Any, Any]:
     """``(cos, dcos/dfirst, dcos/dsecond)`` of the clipped cosine.
 
     The derivative is zero where the cosine is clipped, as for autodiff.
     """
-    dot = do("sum", first * second, axis=-1)
-    n1 = do("sqrt", do("sum", first * first, axis=-1))
-    n2 = do("sqrt", do("sum", second * second, axis=-1))
-    raw = dot / (n1 * n2)
+    if dot is None:
+        dot = do("sum", first * second, axis=-1)
+    if n1 is None:
+        n1 = do("sqrt", do("sum", first * first, axis=-1))
+    if n2 is None:
+        n2 = do("sqrt", do("sum", second * second, axis=-1))
+    inv_n1n2 = 1.0 / (n1 * n2)
+    raw = dot * inv_n1n2
     inside = do("logical_and", raw > -limit, raw < limit)
-    weight = do("where", inside, 1.0 / (n1 * n2), 0.0)
+    weight = do("where", inside, inv_n1n2, 0.0)
     d_first = weight[:, None] * (
         second - (dot / (n1 * n1))[:, None] * first
     )
@@ -72,13 +80,6 @@ def ratio_slope(e_low: Any, e_high: Any, p_low: Any, p_high: Any) -> Any:
         -p_low * e_low + p_high * e_high
     )
     return numerator / (denominator * denominator)
-
-
-def _active_rows(mask: Any) -> np.ndarray | None:
-    """Active angle indices on eager NumPy; ``None`` under tracing."""
-    if type(mask) is np.ndarray:
-        return np.flatnonzero(mask)
-    return None
 
 
 def valence_angles(
@@ -132,10 +133,11 @@ def valence_angles(
         do("logical_and", boa_ij > 0.0, boa_jk > 0.0),
         bo_ij * bo_jk > thb_cutsq,
     )
-    rows = _active_rows(active)
+    rows = active_indices(active)
     if rows is not None:
         if len(rows) == 0:
-            return {"angle": 0.0, "penalty": 0.0, "coalition": 0.0}
+            zero_s = do("sum", bo_ij * 0.0)
+            return {"angle": zero_s, "penalty": zero_s, "coalition": zero_s}
         j = j[rows]
         first = first[rows]
         second = second[rows]
@@ -144,7 +146,13 @@ def valence_angles(
         boa_ij = boa_ij[rows]
         boa_jk = boa_jk[rows]
         active = active[rows]
-    _, theta = bond_angle(state.vectors[a], state.vectors[b])
+    v_a = state.vectors[a]
+    v_b = state.vectors[b]
+    r_a = state.r[a]
+    r_b = state.r[b]
+    dot_ab = do("sum", v_a * v_b, axis=-1)
+    cos_ab = do("clip", dot_ab / (r_a * r_b), -_COS_LIMIT, _COS_LIMIT)
+    theta = do("arccos", cos_ab)
     si = species[first]
     sj = species[j]
     sk = species[second]
@@ -287,6 +295,7 @@ def valence_angles(
                 g_tot_i,
                 g_tot_k,
             ),
+            angle_geom=(v_a, v_b, dot_ab, r_a, r_b),
         )
     return total
 
@@ -303,6 +312,7 @@ def _angle_backward(
     vlpadj: Any,
     p_val8: Any,
     grads: tuple[Any, ...],
+    angle_geom: tuple[Any, Any, Any, Any, Any] | None = None,
 ) -> None:
     """Push the per-angle derivatives onto bonds, atoms and bond vectors."""
     j, first, second, a, b = indices
@@ -322,7 +332,15 @@ def _angle_backward(
     adjoint.scatter("bo", g_boa_jk, b)
 
     # theta = arccos(cos) of the two bond vectors.
-    cos, d_first, d_second = cos_gradient(state.vectors[a], state.vectors[b])
+    if angle_geom is not None:
+        v_a, v_b, dot_ab, r_a, r_b = angle_geom
+        cos, d_first, d_second = cos_gradient(
+            v_a, v_b, dot=dot_ab, n1=r_a, n2=r_b
+        )
+    else:
+        cos, d_first, d_second = cos_gradient(
+            state.vectors[a], state.vectors[b]
+        )
     g_cos = -g_theta / do("sqrt", 1.0 - cos * cos)
     adjoint.scatter("bond_vec", g_cos[:, None] * d_first, a)
     adjoint.scatter("bond_vec", g_cos[:, None] * d_second, b)

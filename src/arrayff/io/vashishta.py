@@ -6,6 +6,8 @@ import dataclasses as dc
 import pathlib
 from collections.abc import Iterable
 
+from arrayff.io._text import strip_comment_tokens
+
 __all__ = [
     "VashishtaEntry",
     "VashishtaParameters",
@@ -65,19 +67,10 @@ class VashishtaParameters:
         return cut
 
 
-def _strip_comments(text: str) -> list[str]:
-    tokens: list[str] = []
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if line:
-            tokens.extend(line.split())
-    return tokens
-
-
 def read_vashishta(path: str | pathlib.Path) -> VashishtaParameters:
     """Read a LAMMPS ``.vashishta`` parameter file (17 tokens/entry)."""
     text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-    tokens = _strip_comments(text)
+    tokens = strip_comment_tokens(text)
     if not tokens or len(tokens) % 17 != 0:
         raise ValueError(
             f"{path}: expected a multiple of 17 tokens per Vashishta entry, "

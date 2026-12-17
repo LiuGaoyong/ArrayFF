@@ -94,7 +94,11 @@ def _values(line: str, count: int) -> list[float]:
 
 def read_ffield(path: str | pathlib.Path) -> ReaxFFParameters:
     """Parse a ReaxFF ``ffield`` file."""
-    lines = pathlib.Path(path).read_text().splitlines()
+    lines = (
+        pathlib.Path(path)
+        .read_text(encoding="utf-8", errors="replace")
+        .splitlines()
+    )
     cursor = 1
 
     def take() -> str:
@@ -118,7 +122,7 @@ def read_ffield(path: str | pathlib.Path) -> ReaxFFParameters:
             values += _values(take(), 8)
         record = {
             name: value
-            for name, value in zip(ATOM_FIELDS, values)
+            for name, value in zip(ATOM_FIELDS, values, strict=True)
             if name is not None
         }
         if record["mass"] < 21.0:
@@ -143,7 +147,7 @@ def read_ffield(path: str | pathlib.Path) -> ReaxFFParameters:
             continue
         record = {
             name: value
-            for name, value in zip(BOND_FIELDS, values)
+            for name, value in zip(BOND_FIELDS, values, strict=True)
             if name is not None
         }
         a, b = symbol(first[0]), symbol(first[1])
@@ -156,7 +160,9 @@ def read_ffield(path: str | pathlib.Path) -> ReaxFFParameters:
         if not known(*words[:2]):
             continue
         a, b = symbol(words[0]), symbol(words[1])
-        record = dict(zip(OFFDIAG_FIELDS, (float(x) for x in words[2:8])))
+        record = dict(
+            zip(OFFDIAG_FIELDS, (float(x) for x in words[2:8]), strict=True)
+        )
         offdiagonal[(a, b)] = offdiagonal[(b, a)] = record
 
     n_angles = int(take().split()[0])
@@ -166,7 +172,9 @@ def read_ffield(path: str | pathlib.Path) -> ReaxFFParameters:
         if not known(*words[:3]):
             continue
         i, j, k = (symbol(w) for w in words[:3])
-        record = dict(zip(ANGLE_FIELDS, (float(x) for x in words[3:10])))
+        record = dict(
+            zip(ANGLE_FIELDS, (float(x) for x in words[3:10]), strict=True)
+        )
         angles.setdefault((i, j, k), []).append(record)
         if i != k:
             angles.setdefault((k, j, i), []).append(record)
@@ -181,7 +189,9 @@ def read_ffield(path: str | pathlib.Path) -> ReaxFFParameters:
             0 <= n <= len(elements) for n in index
         ):
             continue
-        record = dict(zip(TORSION_FIELDS, (float(x) for x in words[4:9])))
+        record = dict(
+            zip(TORSION_FIELDS, (float(x) for x in words[4:9]), strict=True)
+        )
         if index[0] > 0 and index[3] > 0:
             i, j, k, l_ = (elements[n - 1] for n in index)
             explicit[(i, j, k, l_)] = explicit[(l_, k, j, i)] = record
@@ -204,7 +214,7 @@ def read_ffield(path: str | pathlib.Path) -> ReaxFFParameters:
                 continue
             i, j, k = (symbol(w) for w in words[:3])
             hbonds[(i, j, k)] = dict(
-                zip(HBOND_FIELDS, (float(x) for x in words[3:7]))
+                zip(HBOND_FIELDS, (float(x) for x in words[3:7]), strict=True)
             )
 
     return ReaxFFParameters(

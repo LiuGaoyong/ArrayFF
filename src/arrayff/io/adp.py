@@ -8,6 +8,11 @@ from dataclasses import dataclass
 import numpy as np
 from ase.data import atomic_masses, chemical_symbols
 
+from arrayff.io.eam_setfl import (
+    _consume_element_header,
+    _resolve_atomic_number,
+)
+
 __all__ = ["ADPTable", "read_adp", "write_adp"]
 
 
@@ -51,30 +56,36 @@ def read_adp(path: str | pathlib.Path) -> ADPTable:
     if nelements <= 0:
         raise ValueError(f"{path}: nelements must be positive")
     cursor = 1 + nelements
+    if cursor + 5 > len(data):
+        raise ValueError(f"{path}: truncated ADP header")
+    names = data[1 : 1 + nelements]
     nrho = int(data[cursor])
     drho = float(data[cursor + 1])
     nr = int(data[cursor + 2])
     dr = float(data[cursor + 3])
     cutoff = float(data[cursor + 4])
     cursor += 5
-    npairs = nelements * (nelements + 1) // 2
-    expected = cursor + nelements * (4 + nrho + nr) + 3 * nr * npairs
-    if len(data) < expected:
-        raise ValueError(
-            f"{path}: truncated ADP file "
-            f"(expected at least {expected} values, got {len(data)})"
-        )
+    if nrho <= 0 or nr <= 0:
+        raise ValueError(f"{path}: nrho and nr must be positive")
+    if drho <= 0.0 or dr <= 0.0:
+        raise ValueError(f"{path}: drho and dr must be positive")
 
     embedded = np.zeros((nelements, nrho))
     density = np.zeros((nelements, nr))
     z = np.zeros(nelements, dtype=int)
     for elem in range(nelements):
-        z[elem] = int(data[cursor])
-        cursor += 4
+        raw_z, cursor = _consume_element_header(data, cursor, path)
+        z[elem] = _resolve_atomic_number(names[elem], raw_z)
+        if cursor + nrho + nr > len(data):
+            raise ValueError(f"{path}: truncated ADP element block")
         embedded[elem] = np.asarray(data[cursor : cursor + nrho], dtype=float)
         cursor += nrho
         density[elem] = np.asarray(data[cursor : cursor + nr], dtype=float)
         cursor += nr
+
+    npairs = nelements * (nelements + 1) // 2
+    if cursor + 3 * nr * npairs > len(data):
+        raise ValueError(f"{path}: truncated ADP pair/dipole/quadrupole block")
 
     def _read_sym_pairs() -> np.ndarray:
         nonlocal cursor

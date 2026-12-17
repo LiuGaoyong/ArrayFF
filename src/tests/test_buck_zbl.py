@@ -6,7 +6,6 @@ import pathlib
 
 import numpy as np
 import pytest
-import torch
 from _lammps_snapshot import (
     assert_frames_match,
     load_snapshot,
@@ -17,10 +16,9 @@ from _lammps_snapshot import (
 from ase import Atoms
 from ase.build import bulk
 
-from arrayff import TorchModel, build_potential
+from arrayff import build_potential
 from arrayff.io.export import export, read_parameters_json
 from arrayff.models import Buckingham, ZBL
-from arrayff.models.pairwise._torch import BuckinghamTorch, ZBLTorch
 
 
 def _fd_forces(pot, atoms: Atoms, h: float = 1e-5) -> np.ndarray:
@@ -108,6 +106,9 @@ def test_buckingham_forces_stress_fd() -> None:
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
 def test_buckingham_backends(backend: str) -> None:
+    if backend != "numpy":
+        pytest.importorskip(backend)
+        pytest.importorskip("autoray")
     atoms = _rattled_nacl()
     kwargs = dict(
         A={11: 424.0, 17: 3480.0},
@@ -162,6 +163,9 @@ def test_buckingham_matches_lammps() -> None:
 
 
 def test_buckingham_torch_gradients_and_export(tmp_path: pathlib.Path) -> None:
+    torch = pytest.importorskip("torch")
+    from arrayff.models.pairwise._torch import BuckinghamTorch
+
     atoms = _rattled_nacl()
     init = {
         11: {"A": 424.0, "rho": 0.318, "C": 1.05},
@@ -170,7 +174,7 @@ def test_buckingham_torch_gradients_and_export(tmp_path: pathlib.Path) -> None:
     mod = BuckinghamTorch([11, 17], initial=init, cutoff=6.0)
     out = mod.energy_tensor(atoms)
     out.backward()
-    for name, param in mod.raw.items():
+    for param in mod.raw.values():
         assert param.grad is not None
         grad = param.grad.detach().clone()
         eps = 1e-6
@@ -211,6 +215,9 @@ def test_zbl_forces_stress_fd() -> None:
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
 def test_zbl_backends(backend: str) -> None:
+    if backend != "numpy":
+        pytest.importorskip(backend)
+        pytest.importorskip("autoray")
     atoms = _dense_sic()
     ref = ZBL(inner=1.0, cutoff=2.2, backend="numpy")
     pot = build_potential("zbl", inner=1.0, cutoff=2.2, backend=backend)
@@ -248,6 +255,10 @@ def test_zbl_matches_lammps() -> None:
 
 
 def test_zbl_torch_gradients_and_composite(tmp_path: pathlib.Path) -> None:
+    torch = pytest.importorskip("torch")
+    from arrayff import TorchModel
+    from arrayff.models.pairwise._torch import ZBLTorch
+
     atoms = _dense_sic()
     mod = ZBLTorch([6, 14], inner=1.0, cutoff=2.2)
     e = mod.energy_tensor(atoms)

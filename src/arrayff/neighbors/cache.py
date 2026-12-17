@@ -35,7 +35,12 @@ class NeighborCache[T]:
         #: Exact-geometry LRU memo (see :meth:`memoize`); ``None`` = off.
         self._memo: OrderedDict[str, Any] | None = None
         self._memo_size = 0
+        self._last_memo_key: str | None = None
         self._key: tuple | None = None
+        self._cell: np.ndarray | None = None
+        self._pbc: np.ndarray | None = None
+        self._n_atoms: int = -1
+        self._meta: tuple[float, float, tuple[Any, ...]] | None = None
         self._positions: np.ndarray | None = None
         self._value: T | None = None
         # Physical motion already spent when a wrap moved the reference.
@@ -62,12 +67,20 @@ class NeighborCache[T]:
         """Return the cached table or ``build(cutoff + skin)``."""
         if self._memo is not None:
             return self._memo_get(atoms, cutoff, build, options)
-        key = (self.geometry_key(atoms), float(cutoff), self.skin, options)
+        cell = np.asarray(atoms.cell.array, dtype=np.float64)
+        periodic = np.asarray(atoms.pbc, dtype=bool)
+        n_atoms = len(atoms)
+        meta = (float(cutoff), self.skin, options)
         positions = np.asarray(atoms.positions, dtype=np.float64)
         if (
             self._value is not None
-            and self._key == key
             and self._positions is not None
+            and self._n_atoms == n_atoms
+            and self._meta == meta
+            and self._pbc is not None
+            and np.array_equal(periodic, self._pbc)
+            and self._cell is not None
+            and np.array_equal(cell, self._cell)
         ):
             tolerance = self.skin / 2.0 if self.skin > 0.0 else 0.0
             delta = positions - self._positions
@@ -78,8 +91,6 @@ class NeighborCache[T]:
             )
             if self._drift + raw_disp <= tolerance:
                 return self._value
-            cell = np.asarray(atoms.cell.array, dtype=np.float64)
-            periodic = np.asarray(atoms.pbc, dtype=bool)
             displacement, wrap = _displacement_and_wrap(
                 self._positions, positions, cell, periodic
             )
@@ -94,7 +105,10 @@ class NeighborCache[T]:
                     self.version += 1
                 return self._value
         value = build(float(cutoff) + self.skin)
-        self._key = key
+        self._cell = cell.copy()
+        self._pbc = periodic.copy()
+        self._n_atoms = n_atoms
+        self._meta = meta
         self._positions = positions.copy()
         self._value = value
         self._drift = 0.0
@@ -133,26 +147,45 @@ class NeighborCache[T]:
         digest.update(self.geometry_key(atoms).encode())
         digest.update(np.asarray(atoms.positions, np.float64).tobytes())
         digest.update(np.asarray(atoms.numbers, np.int64).tobytes())
+        for extra_key in ("mol-id", "layer"):
+            if extra_key in atoms.arrays:
+                digest.update(extra_key.encode())
+                digest.update(np.asarray(atoms.arrays[extra_key]).tobytes())
         digest.update(repr((float(cutoff), self.skin, options)).encode())
         key = digest.hexdigest()
         value = self._memo.get(key)
         if value is not None:
             self._memo.move_to_end(key)
+            if key != self._last_memo_key:
+                self._last_memo_key = key
+                self.version += 1
             return value
         value = build(float(cutoff) + self.skin)
         self._memo[key] = value
         while len(self._memo) > self._memo_size:
             self._memo.popitem(last=False)
+        self._last_memo_key = key
         self.version += 1
         return value
 
     def clear(self) -> None:
         self._key = None
+        self._cell = None
+        self._pbc = None
+        self._n_atoms = -1
+        self._meta = None
         self._positions = None
         self._value = None
         self._drift = 0.0
+        self._last_memo_key = None
         if self._memo is not None:
             self._memo.clear()
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> NeighborCache[T]:
+        copy: NeighborCache[T] = NeighborCache(self.skin)
+        if self._memo_size > 0:
+            copy.memoize(self._memo_size)
+        return copy
 
 
 def _displacement_and_wrap(
@@ -175,13 +208,64 @@ def _displacement_and_wrap(
     if bool(pbc.any()) and float(np.abs(cell).sum()) > 0.0:
         from ase.geometry import find_mic
 
-        mic, _ = find_mic(delta, cell, pbc)
+        try:
+            pbc_arg: Any = pbc
+            mic, _ = find_mic(delta, cell, pbc_arg)
+        except np.linalg.LinAlgError:
+            return float(np.linalg.norm(delta, axis=1).max()), wrap
         lattice = delta - mic
         if float(np.abs(lattice).max()) > 1e-8:
             solved = np.rint(lattice @ np.linalg.pinv(cell))
-            if np.allclose(solved @ cell, lattice, atol=1e-6):
+            if np.allclose(solved @ cell, lattice, atol=1e-6) and not np.any(
+                solved[:, ~pbc] != 0.0
+            ):
                 wrap = solved.astype(np.int64)
+            else:
+                return float(np.linalg.norm(delta, axis=1).max()), wrap
     return float(np.linalg.norm(mic, axis=1).max()), wrap
+
+
+def _can_absorb_wrap_table(table: Any) -> bool:
+    from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
+
+    if isinstance(table, NeighborEdgeList):
+        return (
+            all(
+                isinstance(array, np.ndarray)
+                for array in (
+                    table.source,
+                    table.target,
+                    table.shift_x,
+                    table.shift_y,
+                    table.shift_z,
+                )
+            )
+            and table.shift_x.dtype.kind in "iu"
+        )
+    if isinstance(table, NeighborPaddedTable):
+        return isinstance(table.shift, np.ndarray)
+    return False
+
+
+def _apply_wrap_table(table: Any, wrap: np.ndarray) -> None:
+    from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
+
+    if isinstance(table, NeighborEdgeList):
+        source = np.asarray(table.source)
+        target = np.asarray(table.target)
+        delta = wrap[source] - wrap[target]
+        np.add(table.shift_x, delta[:, 0], out=table.shift_x, casting="unsafe")
+        np.add(table.shift_y, delta[:, 1], out=table.shift_y, casting="unsafe")
+        np.add(table.shift_z, delta[:, 2], out=table.shift_z, casting="unsafe")
+        cached: Any = table.__dict__
+        cached.pop("shift", None)
+    elif isinstance(table, NeighborPaddedTable):
+        index = np.asarray(table.index)
+        mask = np.asarray(table.mask, dtype=bool)
+        safe = np.where(mask, index, 0)
+        delta = wrap[:, None, :] - wrap[safe]
+        delta = np.where(mask[..., None], delta, 0)
+        np.add(table.shift, delta, out=table.shift, casting="unsafe")
 
 
 def _absorb_wrap(value: Any, wrap: np.ndarray) -> bool:
@@ -192,34 +276,16 @@ def _absorb_wrap(value: Any, wrap: np.ndarray) -> bool:
     """
     if not np.any(wrap):
         return True
-    pairs = getattr(value, "pairs", value)
     from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
 
-    if isinstance(pairs, NeighborEdgeList):
-        if not all(
-            isinstance(array, np.ndarray)
-            for array in (pairs.source, pairs.shift_x)
-        ):
-            return False
-        if pairs.shift_x.dtype.kind not in "iu":
-            return False
-        source = np.asarray(pairs.source)
-        target = np.asarray(pairs.target)
-        delta = wrap[source] - wrap[target]
-        np.add(pairs.shift_x, delta[:, 0], out=pairs.shift_x, casting="unsafe")
-        np.add(pairs.shift_y, delta[:, 1], out=pairs.shift_y, casting="unsafe")
-        np.add(pairs.shift_z, delta[:, 2], out=pairs.shift_z, casting="unsafe")
-        cached: Any = pairs.__dict__
-        cached.pop("shift", None)
-        return True
-    if isinstance(pairs, NeighborPaddedTable):
-        if not isinstance(pairs.shift, np.ndarray):
-            return False
-        index = np.asarray(pairs.index)
-        mask = np.asarray(pairs.mask, dtype=bool)
-        safe = np.where(mask, index, 0)
-        delta = wrap[:, None, :] - wrap[safe]
-        delta = np.where(mask[..., None], delta, 0)
-        np.add(pairs.shift, delta, out=pairs.shift, casting="unsafe")
-        return True
-    return False
+    tables: list[Any] = [getattr(value, "pairs", value)]
+    extras = getattr(value, "extras", None)
+    if isinstance(extras, dict):
+        for item in extras.values():
+            if isinstance(item, (NeighborEdgeList, NeighborPaddedTable)):
+                tables.append(item)
+    if not all(_can_absorb_wrap_table(t) for t in tables):
+        return False
+    for table in tables:
+        _apply_wrap_table(table, wrap)
+    return True

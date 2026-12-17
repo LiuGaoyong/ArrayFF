@@ -146,6 +146,7 @@ def read_meam_file(path: str | pathlib.Path | None) -> MEAMFile:
         "emb_lin_neg": "emb_lin_neg",
         "bkgd_dyn": "bkgd_dyn",
         "mix_ref_t": "mix_ref_t",
+        "mixture_ref_t": "mix_ref_t",
         "gsmooth_factor": "gsmooth_factor",
     }
     int_scalars = {
@@ -155,6 +156,7 @@ def read_meam_file(path: str | pathlib.Path | None) -> MEAMFile:
         "emb_lin_neg",
         "bkgd_dyn",
         "mix_ref_t",
+        "mixture_ref_t",
     }
     tables = {
         "nn2": params.nn2,
@@ -245,6 +247,9 @@ def write_meam_file(params: MEAMFile, path: str | pathlib.Path) -> None:
         f"augt1 = {int(params.augt1)}",
         f"ialloy = {int(params.ialloy)}",
         f"erose_form = {int(params.erose_form)}",
+        f"emb_lin_neg = {int(params.emb_lin_neg)}",
+        f"bkgd_dyn = {int(params.bkgd_dyn)}",
+        f"mixture_ref_t = {int(params.mix_ref_t)}",
         f"gsmooth_factor = {_float(params.gsmooth_factor)}",
     ]
     tables = (

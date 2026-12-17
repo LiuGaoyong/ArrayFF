@@ -21,6 +21,8 @@ __all__ = ["ADPTorch"]
 class ADPTorch(ADP, TorchPotential):
     """Trainable PyTorch module for tabulated ADP potentials."""
 
+    _cutoff_mask: torch.Tensor
+
     def __init__(
         self,
         potential: str | pathlib.Path | ADPTable = "AlCu.adp",
@@ -122,9 +124,7 @@ class ADPTorch(ADP, TorchPotential):
             "rphi": _torch_spline_coefficients(sel_pair(rphi), dr),
             "u": _torch_spline_coefficients(sel_pair(u), dr),
             "w": _torch_spline_coefficients(sel_pair(w), dr),
-            "nr": self.table.nr,
             "dr": dr,
-            "nrho": self.table.nrho,
             "drho": drho,
         }
 
@@ -145,5 +145,23 @@ class ADPTorch(ADP, TorchPotential):
             w=w.detach().cpu().numpy().copy(),
         )
 
-    def forward(self, atoms: Any) -> torch.Tensor:
-        return self.energy_tensor(atoms)
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> ADP:
+        """Plain :class:`ADP` holding the current trained tables."""
+        options: dict[str, Any] = {
+            "backend": backend,
+            "dtype": dtype,
+            "device": device,
+            "max_neighbors": self.max_neighbors,
+            "builder": self.builder,
+            "skin": self.skin,
+            "element_map": self._element_map,
+        }
+        options.update(kwargs)
+        return ADP(self.as_parameters(), cutoff=self.cutoff, **options)

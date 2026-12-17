@@ -20,7 +20,7 @@ differentiates through the linear solve (``"relaxed"``); both agree.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -31,22 +31,381 @@ from arrayff.core.dispatch import do, to_numpy
 from arrayff.core.exceptions import AccuracyWarning, ScopeError
 from arrayff.core.system import System, graph_volume
 from arrayff.models.base import Capabilities, Potential
+from arrayff.models.electrostatics._routing import (
+    all_pairs_table,
+    build_electrostatics_table,
+    select_solver,
+    solver_from_neighbors,
+)
 from arrayff.models.electrostatics.charges.base import ChargeModel
 from arrayff.models.electrostatics.kernels import KE, CoulombKernel
 from arrayff.models.electrostatics.solvers import (
     CoulombSolver,
     DirectSolver,
     EwaldSolver,
-    PMELattice,
     PMESolver,
 )
-from arrayff.neighbors._table import NeighborEdgeList
 from arrayff.neighbors.container import Neighbors
 
 __all__ = ["Electrostatics"]
 
 _SOLVERS = ("auto", "direct", "ewald", "pme")
 _SOLVER_METHODS = ("dense", "cg", "minres")
+
+
+def _numpy_projected_pcg(
+    matvec: Any,
+    diag: np.ndarray,
+    chi: np.ndarray,
+    q_total: float,
+    q0: np.ndarray | None = None,
+    rtol: float = 1e-12,
+) -> tuple[np.ndarray, float]:
+    """Projected Jacobi-PCG on ``sum(q) = q_total`` (NumPy fast path)."""
+    n = int(chi.shape[0])
+    if n == 0:
+        return np.zeros(0, dtype=float), 0.0
+    if n == 1:
+        q = np.array([q_total], dtype=float)
+        mu = float(-chi[0] - matvec(q)[0])
+        return q, mu
+    inv_d = 1.0 / np.maximum(np.abs(np.asarray(diag, dtype=float)), 1.0)
+    inv_d_sum = float(inv_d.sum())
+    if q0 is None:
+        q = np.full(n, q_total / n, dtype=float)
+    else:
+        q = np.array(q0, dtype=float, copy=True)
+        q += (q_total - float(q.sum())) / n
+    g = -chi - matvec(q)
+    r = g - float(g.mean())
+    chi_p = chi - float(chi.mean())
+    tol2 = (rtol * max(1.0, float(np.linalg.norm(chi_p)))) ** 2
+    if float(np.dot(r, r)) <= tol2:
+        return q, float(g.mean())
+    z = inv_d * r
+    z -= (float(z.sum()) / inv_d_sum) * inv_d
+    p = z.copy()
+    rz = float(np.dot(r, z))
+    limit = max(2 * n, 1)
+    for _ in range(limit):
+        if float(np.dot(r, r)) <= tol2 or abs(rz) < 1e-30:
+            break
+        hp = matvec(p)
+        php = float(np.dot(p, hp))
+        if php <= 1e-30:
+            # Indefinite on the zero-sum subspace: fall back to PMINRES.
+            return _numpy_projected_pminres(
+                matvec, diag, chi, q_total, q0=q, rtol=rtol
+            )
+        alpha = rz / php
+        q += alpha * p
+        g -= alpha * hp
+        r = g - float(g.mean())
+        z = inv_d * r
+        z -= (float(z.sum()) / inv_d_sum) * inv_d
+        rz_next = float(np.dot(r, z))
+        p = z + (rz_next / rz) * p
+        rz = rz_next
+    return q, float(g.mean())
+
+
+def _numpy_projected_pminres(
+    matvec: Any,
+    diag: np.ndarray | None,
+    chi: np.ndarray,
+    q_total: float,
+    q0: np.ndarray | None = None,
+    rtol: float = 1e-12,
+) -> tuple[np.ndarray, float]:
+    """Projected Jacobi-preconditioned MINRES on ``sum(q) = q_total``."""
+    n = int(chi.shape[0])
+    if n == 0:
+        return np.zeros(0, dtype=float), 0.0
+    if n == 1:
+        q = np.array([q_total], dtype=float)
+        mu = float(-chi[0] - matvec(q)[0])
+        return q, mu
+    if diag is None:
+        inv_d = np.ones(n, dtype=float)
+    else:
+        inv_d = 1.0 / np.maximum(np.abs(np.asarray(diag, dtype=float)), 1.0)
+    inv_d_sum = float(inv_d.sum())
+
+    def prec(vec: np.ndarray) -> np.ndarray:
+        out = inv_d * vec
+        out -= (float(out.sum()) / inv_d_sum) * inv_d
+        return out
+
+    if q0 is None:
+        q = np.full(n, q_total / n, dtype=float)
+    else:
+        q = np.array(q0, dtype=float, copy=True)
+        q += (q_total - float(q.sum())) / n
+    hq = matvec(q)
+    g = -chi - hq
+    r = g - float(g.mean())
+    z = prec(r)
+    beta1 = float(np.sqrt(max(float(np.dot(r, z)), 0.0)))
+    chi_p = -chi + float(chi.mean())
+    rhs_norm = max(
+        1.0, float(np.sqrt(max(float(np.dot(chi_p, prec(chi_p))), 0.0)))
+    )
+    tol = rtol * rhs_norm
+    if beta1 <= tol:
+        return q, float(g.mean())
+    v_prev = np.zeros(n, dtype=float)
+    v = r / beta1
+    z_v = z / beta1
+    w_prev = np.zeros(n, dtype=float)
+    w = np.zeros(n, dtype=float)
+    hw_prev = np.zeros(n, dtype=float)
+    hw = np.zeros(n, dtype=float)
+    c_old, s_old = 1.0, 0.0
+    c, s = 1.0, 0.0
+    beta_prev = 0.0
+    eta = beta1
+    limit = max(2 * n, 1)
+    for _ in range(limit):
+        hz = matvec(z_v)
+        u = (hz - float(hz.mean())) - beta_prev * v_prev
+        alpha = float(np.dot(z_v, u))
+        u -= alpha * v
+        z_u = prec(u)
+        beta_next = float(np.sqrt(max(float(np.dot(u, z_u)), 0.0)))
+        eps = s_old * beta_prev
+        delta_bar = c_old * beta_prev
+        delta = c * delta_bar + s * alpha
+        gamma_bar = -s * delta_bar + c * alpha
+        rho = float(np.hypot(gamma_bar, beta_next))
+        if rho < 1e-30:
+            break
+        c_new = gamma_bar / rho
+        s_new = beta_next / rho
+        w_new = (z_v - delta * w - eps * w_prev) / rho
+        hw_new = (hz - delta * hw - eps * hw_prev) / rho
+        step = c_new * eta
+        q += step * w_new
+        hq += step * hw_new
+        eta = -s_new * eta
+        if abs(eta) < tol or beta_next < 1e-15:
+            break
+        v_prev, v = v, u / beta_next
+        z_v = z_u / beta_next
+        w_prev, w = w, w_new
+        hw_prev, hw = hw, hw_new
+        c_old, s_old = c, s
+        c, s = c_new, s_new
+        beta_prev = beta_next
+    return q, float((-chi - hq).mean())
+
+
+def _jax_solve_krylov_with_mu(
+    matvec: Any,
+    diag: Any,
+    chi: Any,
+    q_total: float,
+    *,
+    kind: str,
+) -> tuple[Any, Any]:
+    """Differentiable, JIT-safe JAX Krylov solve via ``custom_linear_solve``."""
+    import jax
+    import jax.numpy as jnp
+
+    n = int(chi.shape[0])
+    total = jnp.reshape(jnp.sum(chi * 0.0) + q_total, (1,))
+    rhs_aug = jnp.concatenate([-chi, total], axis=0)
+    inv_d = (
+        jnp.ones_like(chi)
+        if diag is None
+        else 1.0 / jnp.maximum(jnp.abs(diag), 1.0)
+    )
+    inv_d_sum = jnp.sum(inv_d)
+
+    def prec(vec: Any) -> Any:
+        out = inv_d * vec
+        return out - (jnp.sum(out) / inv_d_sum) * inv_d
+
+    def aug_mv(x: Any) -> Any:
+        q_part, mu_part = x[:n], x[n]
+        top = matvec(q_part) + mu_part
+        bot = jnp.reshape(jnp.sum(q_part), (1,))
+        return jnp.concatenate([top, bot], axis=0)
+
+    def solve_fn(mv: Any, b: Any) -> Any:
+        b_q = b[:n]
+        b_tot = b[n]
+        zero1 = jnp.zeros((1,), dtype=b.dtype)
+
+        def h_mv(v: Any) -> Any:
+            return mv(jnp.concatenate([v, zero1], axis=0))[:n]
+
+        if n == 0:
+            return jnp.zeros((1,), dtype=b.dtype)
+        q0 = jnp.full((n,), b_tot / float(n), dtype=b.dtype)
+        if n == 1:
+            mu0 = jnp.reshape(b_q[0] - h_mv(q0)[0], (1,))
+            return jnp.concatenate([q0, mu0], axis=0)
+
+        hq0 = h_mv(q0)
+        g0 = b_q - hq0
+        r0 = g0 - jnp.mean(g0)
+        b_p = b_q - jnp.mean(b_q)
+        limit = max(2 * n, 1)
+        rtol = 1e-5 if b.dtype == jnp.float32 else 1e-12
+
+        def _solve_minres() -> Any:
+            z0 = prec(r0)
+            beta1 = jnp.sqrt(jnp.maximum(jnp.sum(r0 * z0), 0.0))
+            rhs_norm = jnp.maximum(
+                1.0, jnp.sqrt(jnp.maximum(jnp.sum(b_p * prec(b_p)), 0.0))
+            )
+            tol = rtol * rhs_norm
+            beta1_safe = jnp.where(beta1 > tol, beta1, 1.0)
+            zeros = jnp.zeros((n,), dtype=b.dtype)
+            v0 = jnp.where(beta1 > tol, r0 / beta1_safe, zeros)
+            zv0 = jnp.where(beta1 > tol, z0 / beta1_safe, zeros)
+            init = (
+                q0,
+                hq0,
+                zeros,
+                v0,
+                zv0,
+                zeros,
+                zeros,
+                zeros,
+                zeros,
+                jnp.asarray(1.0, dtype=b.dtype),
+                jnp.asarray(0.0, dtype=b.dtype),
+                jnp.asarray(1.0, dtype=b.dtype),
+                jnp.asarray(0.0, dtype=b.dtype),
+                jnp.asarray(0.0, dtype=b.dtype),
+                beta1,
+                jnp.asarray(True),
+                0,
+            )
+
+            def cond_mr(state: Any) -> Any:
+                _, _, _, _, _, _, _, _, _, _, _, _, _, _, eta, active, k = state
+                return active & (jnp.abs(eta) > tol) & (k < limit)
+
+            def body_mr(state: Any) -> Any:
+                (
+                    q,
+                    hq,
+                    v_prev,
+                    v,
+                    z_v,
+                    w_prev,
+                    w,
+                    hw_prev,
+                    hw,
+                    c_old,
+                    s_old,
+                    c,
+                    s,
+                    beta_prev,
+                    eta,
+                    _active,
+                    k,
+                ) = state
+                hz = h_mv(z_v)
+                u = (hz - jnp.mean(hz)) - beta_prev * v_prev
+                alpha = jnp.sum(z_v * u)
+                u = u - alpha * v
+                z_u = prec(u)
+                beta_next = jnp.sqrt(jnp.maximum(jnp.sum(u * z_u), 0.0))
+                eps = s_old * beta_prev
+                delta_bar = c_old * beta_prev
+                delta = c * delta_bar + s * alpha
+                gamma_bar = -s * delta_bar + c * alpha
+                rho = jnp.hypot(gamma_bar, beta_next)
+                valid = rho > 1e-30
+                rho_safe = jnp.where(valid, rho, 1.0)
+                c_new = jnp.where(valid, gamma_bar / rho_safe, 1.0)
+                s_new = jnp.where(valid, beta_next / rho_safe, 0.0)
+                w_new = jnp.where(
+                    valid, (z_v - delta * w - eps * w_prev) / rho_safe, 0.0
+                )
+                hw_new = jnp.where(
+                    valid, (hz - delta * hw - eps * hw_prev) / rho_safe, 0.0
+                )
+                step = c_new * eta
+                q = q + step * w_new
+                hq = hq + step * hw_new
+                eta_next = -s_new * eta
+                cont = valid & (beta_next >= 1e-15)
+                bn_safe = jnp.where(cont, beta_next, 1.0)
+                v_next = jnp.where(cont, u / bn_safe, zeros)
+                zv_next = jnp.where(cont, z_u / bn_safe, zeros)
+                return (
+                    q,
+                    hq,
+                    v,
+                    v_next,
+                    zv_next,
+                    w,
+                    w_new,
+                    hw,
+                    hw_new,
+                    c,
+                    s,
+                    c_new,
+                    s_new,
+                    beta_next,
+                    eta_next,
+                    cont,
+                    k + 1,
+                )
+
+            q_sol, hq_sol, *_ = jax.lax.while_loop(cond_mr, body_mr, init)
+            mu_sol = jnp.reshape(jnp.mean(b_q - hq_sol), (1,))
+            return jnp.concatenate([q_sol, mu_sol], axis=0)
+
+        if kind == "cg":
+            z0 = prec(r0)
+            rz0 = jnp.sum(r0 * z0)
+            tol2 = (rtol * jnp.maximum(1.0, jnp.sqrt(jnp.sum(b_p * b_p)))) ** 2
+
+            def cond_cg(state: Any) -> Any:
+                _, _, r, _, rz, bad, k = state
+                return (
+                    (~bad)
+                    & (jnp.sum(r * r) > tol2)
+                    & (jnp.abs(rz) > 1e-30)
+                    & (k < limit)
+                )
+
+            def body_cg(state: Any) -> Any:
+                q, g, r, p, rz, _bad, k = state
+                hp = h_mv(p)
+                php = jnp.sum(p * hp)
+                bad = php <= 1e-30
+                safe_php = jnp.where(bad, 1.0, php)
+                alpha = jnp.where(bad, 0.0, rz / safe_php)
+                q = q + alpha * p
+                g = g - alpha * hp
+                r = g - jnp.mean(g)
+                z = prec(r)
+                rz_next = jnp.sum(r * z)
+                safe_rz = jnp.where(jnp.abs(rz) > 1e-30, rz, 1.0)
+                p = z + (rz_next / safe_rz) * p
+                return (q, g, r, p, rz_next, bad, k + 1)
+
+            q_sol, g_sol, _r, _p, _rz, bad_cg, _k = jax.lax.while_loop(
+                cond_cg, body_cg, (q0, g0, r0, z0, rz0, jnp.asarray(False), 0)
+            )
+            mu_sol = jnp.reshape(jnp.mean(g_sol), (1,))
+            cg_out = jnp.concatenate([q_sol, mu_sol], axis=0)
+            return jax.lax.cond(
+                bad_cg, lambda _: _solve_minres(), lambda _: cg_out, None
+            )
+
+        return _solve_minres()
+
+    sol = jax.lax.custom_linear_solve(
+        aug_mv, rhs_aug, solve_fn, symmetric=True
+    )
+    return sol[:n], sol[n]
 
 
 class Electrostatics(Potential[dict[str, Any]]):
@@ -105,6 +464,7 @@ class Electrostatics(Potential[dict[str, Any]]):
         method: str = "auto",
         skin: float = 0.0,
         builder: str = "auto",
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         if not isinstance(solver, CoulombSolver) and solver not in _SOLVERS:
             raise ValueError(
@@ -115,6 +475,16 @@ class Electrostatics(Potential[dict[str, Any]]):
             raise ValueError(
                 f"solver_method must be one of {_SOLVER_METHODS}, got "
                 f"{solver_method!r}"
+            )
+        if (
+            solver == "pme" or isinstance(solver, PMESolver)
+        ) and solver_method == "dense":
+            warnings.warn(
+                "solver='pme' with solver_method='dense' assembles the dense "
+                "lattice matrix in O(N^2 log N); pass solver_method='minres' "
+                "or 'cg' for O(N log N) scaling.",
+                UserWarning,
+                stacklevel=2,
             )
         effective_jit = (
             False
@@ -131,6 +501,7 @@ class Electrostatics(Potential[dict[str, Any]]):
             jit=effective_jit,
             method=method,
             layout="edges",
+            element_map=element_map,
         )
         self.charge_model = charges
         self.kernel = kernel
@@ -138,7 +509,7 @@ class Electrostatics(Potential[dict[str, Any]]):
         self.ke = float(ke)
         self.solver_method = solver_method
         self.pme_threshold = int(pme_threshold)
-        self._cg_warm: tuple[int, np.ndarray, np.ndarray] | None = None
+        self._cg_warm: tuple[int, np.ndarray] | None = None
         self._minres_warm: tuple[int, np.ndarray] | None = None
         self._ewald = EwaldSolver(ewald_accuracy, ewald_cutoff)
         self._pme = PMESolver(
@@ -149,37 +520,26 @@ class Electrostatics(Potential[dict[str, Any]]):
 
     # -- solver selection ----------------------------------------------------
     def _solver_for_atoms(self, atoms: Atoms) -> CoulombSolver:
-        pbc = np.asarray(atoms.pbc, dtype=bool)
-        if pbc.any() and not pbc.all():
-            raise NotImplementedError(
-                f"{type(self).__name__} supports fully periodic or "
-                f"non-periodic systems only; got pbc={pbc.tolist()}"
-            )
-        if pbc.all() and atoms.cell.rank != 3:
-            raise ValueError("a periodic system needs a full 3D cell")
-        if isinstance(self.solver, CoulombSolver):
-            return self.solver
-        if self.solver == "direct":
-            return self._direct
-        if self.solver == "ewald":
-            return self._ewald
-        if self.solver == "pme":
-            return self._pme
-        if pbc.all() and self.kernel.range is None:
-            if len(atoms) >= self.pme_threshold and self.solver_method in (
-                "minres",
-                "cg",
-            ):
-                return self._pme
-            return self._ewald
-        return self._direct
+        return select_solver(
+            atoms,
+            owner_name=type(self).__name__,
+            solver=self.solver,
+            direct=self._direct,
+            ewald=self._ewald,
+            pme=self._pme,
+            allow_pme=self.solver_method in ("minres", "cg"),
+            pme_threshold=self.pme_threshold,
+            long_range_kernel=self.kernel.range is None,
+        )
 
     def _solver_from(self, nbrs: Neighbors) -> CoulombSolver:
-        if isinstance(self.solver, CoulombSolver):
-            return self.solver
-        if isinstance(nbrs.reciprocal, PMELattice):
-            return self._pme
-        return self._direct if nbrs.reciprocal is None else self._ewald
+        return solver_from_neighbors(
+            nbrs,
+            solver=self.solver,
+            direct=self._direct,
+            ewald=self._ewald,
+            pme=self._pme,
+        )
 
     def _warn_inexact(self) -> None:
         if self._warned_inexact:
@@ -195,58 +555,25 @@ class Electrostatics(Potential[dict[str, Any]]):
         )
 
     # -- neighbour tables ----------------------------------------------------
-    def _all_pairs(self, atoms: Atoms) -> NeighborEdgeList:
-        n = len(atoms)
-        source, target = np.nonzero(~np.eye(n, dtype=bool))
-        zeros = np.zeros(len(source), dtype=np.int64)
-        table = NeighborEdgeList(
-            source=source.astype(np.int64),
-            target=target.astype(np.int64),
-            shift_x=zeros,
-            shift_y=zeros.copy(),
-            shift_z=zeros.copy(),
+    def _all_pairs(self, atoms: Atoms):
+        return all_pairs_table(
+            atoms, backend=self.backend, device=self.device
         )
-        return table.to_backend(self.backend, device=self.device)
 
     def _table(self, atoms: Atoms) -> Neighbors:
         solver = self._solver_for_atoms(atoms)
-        cutoff = solver.pair_cutoff(atoms, self.kernel)
-
-        def build(radius: float) -> Neighbors:
-            reciprocal = solver.prepare(atoms, self.kernel)
-            if reciprocal is not None and not self.kernel.exact_ewald:
-                self._warn_inexact()
-            if cutoff is None:
-                pairs = self._all_pairs(atoms)
-            else:
-                pairs = NeighborEdgeList.from_ase(
-                    atoms,
-                    radius,
-                    backend=self.backend,
-                    builder=self.builder,
-                    device=self.device,
-                )
-            if isinstance(reciprocal, PMELattice):
-                reciprocal = PMELattice(
-                    kvectors=self._to_backend(reciprocal.kvectors),
-                    alpha=reciprocal.alpha,
-                    mesh=reciprocal.mesh,
-                    b_mod=self._to_backend(reciprocal.b_mod),
-                    rfft_mult=self._to_backend(reciprocal.rfft_mult),
-                )
-            elif reciprocal is not None:
-                reciprocal = type(reciprocal)(
-                    kvectors=self._to_backend(reciprocal.kvectors),
-                    alpha=reciprocal.alpha,
-                )
-            return Neighbors(pairs=pairs, reciprocal=reciprocal)
-
-        return self._neighbors.get(
+        return build_electrostatics_table(
+            self,
             atoms,
-            np.inf if cutoff is None else cutoff,
-            build,
-            self._table_options() + (solver.name,),
+            solver,
+            self.kernel,
+            on_inexact=self._warn_inexact,
         )
+
+    def clear_cache(self) -> None:
+        super().clear_cache()
+        self._cg_warm = None
+        self._minres_warm = None
 
     def _batch_context(self, atoms_list: Sequence[Atoms]):
         raise ScopeError(
@@ -255,8 +582,9 @@ class Electrostatics(Potential[dict[str, Any]]):
 
     # -- parameters ----------------------------------------------------------
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        data = dict(self.charge_model.element_parameters(elements))
-        data.update(self.kernel.element_parameters(elements))
+        mapped = self._map_elements(elements)
+        data = dict(self.charge_model.element_parameters(mapped))
+        data.update(self.kernel.element_parameters(mapped))
         return {name: self._to_backend(value) for name, value in data.items()}
 
     # -- kernels ---------------------------------------------------------------
@@ -273,8 +601,9 @@ class Electrostatics(Potential[dict[str, Any]]):
         if self.solver_method == "cg":
             return self._solve_cg_with_mu(matrix, chi)
         if self.solver_method == "minres":
+            diag = do("einsum", "ii->i", matrix)
             return self._solve_minres_operator_with_mu(
-                lambda v: matrix @ v, chi
+                lambda v: do("matmul", matrix, v), chi, diag=diag
             )
         return self._solve_dense_with_mu(matrix, chi)
 
@@ -346,14 +675,6 @@ class Electrostatics(Potential[dict[str, Any]]):
     def _solve_dense(self, matrix: Any, chi: Any) -> Any:
         return self._solve_dense_with_mu(matrix, chi)[0]
 
-    def _cg_guess(self, n: int, like: Any) -> tuple[Any, Any]:
-        """Warm start for the two CG solves (numpy only; a constant there)."""
-        warm = self._cg_warm
-        if warm is None or warm[0] != n or self.backend != "numpy":
-            zero = do("zeros", (n,), like=like)
-            return zero, zero
-        return self._to_backend(warm[1]), self._to_backend(warm[2])
-
     def _cg(self, matvec: Any, rhs: Any, guess: Any, diag: Any) -> Any:
         """Jacobi-preconditioned conjugate gradient, ``H x = rhs``."""
         residual = rhs - matvec(guess)
@@ -361,10 +682,12 @@ class Electrostatics(Potential[dict[str, Any]]):
         direction = step
         rho = do("sum", residual * step)
         solution = guess
+        rhs_norm2 = float(np.asarray(to_numpy(do("sum", rhs * rhs))))
+        tol2 = 1e-24 * max(1.0, rhs_norm2)
         limit = max(2 * int(rhs.shape[0]), 1)
         for _ in range(limit):
             squared = do("sum", residual * residual)
-            if float(np.asarray(to_numpy(squared))) < 1e-24:
+            if float(np.asarray(to_numpy(squared))) <= tol2:
                 break
             rho_val = float(np.asarray(to_numpy(rho)))
             if abs(rho_val) < 1e-30:
@@ -383,24 +706,84 @@ class Electrostatics(Potential[dict[str, Any]]):
         return solution
 
     def _solve_cg_operator_with_mu(
-        self, matvec: Any, diag: Any, chi: Any
+        self,
+        matvec: Any,
+        diag: Any,
+        chi: Any,
+        *,
+        use_warm: bool = True,
     ) -> tuple[Any, Any]:
-        """Two preconditioned matrix-free solves, then the charge constraint."""
-        n = int(chi.shape[0])
-        ones = do("ones", (n,), like=chi)
-        guess_s, guess_t = self._cg_guess(n, chi)
-        response = self._cg(matvec, -chi, guess_s, diag)
-        constraint = self._cg(matvec, -ones, guess_t, diag)
-        scale = (do("sum", response) - self.charge_model.q_total) / do(
-            "sum", constraint
-        )
-        if self.backend == "numpy":
-            self._cg_warm = (
-                n,
-                np.asarray(to_numpy(response), dtype=float).copy(),
-                np.asarray(to_numpy(constraint), dtype=float).copy(),
+        """Projected Jacobi-PCG on ``sum(q) = q_total``."""
+        if self.backend == "jax":
+            return _jax_solve_krylov_with_mu(
+                matvec, diag, chi, self.charge_model.q_total, kind="cg"
             )
-        return response - scale * constraint, -scale
+        if (
+            self.backend == "numpy"
+            and type(chi) is np.ndarray
+            and type(diag) is np.ndarray
+        ):
+            n = int(chi.shape[0])
+            warm = self._cg_warm
+            q0 = (
+                warm[1]
+                if use_warm and warm is not None and warm[0] == n
+                else None
+            )
+            q, mu = _numpy_projected_pcg(
+                matvec, diag, chi, self.charge_model.q_total, q0=q0
+            )
+            if use_warm:
+                self._cg_warm = (n, q.copy())
+            return q, mu
+
+        n = int(chi.shape[0])
+        if n == 0:
+            return chi, do("sum", chi * 0.0)
+        q_total = self.charge_model.q_total
+        q = do("zeros", (n,), like=chi) + (q_total / float(n))
+        if n == 1:
+            mu = -chi[0] - matvec(q)[0]
+            return q, mu
+        abs_d = do("abs", diag)
+        safe_d = do("where", abs_d > 1.0, abs_d, abs_d * 0.0 + 1.0)
+        inv_d = 1.0 / safe_d
+        inv_d_sum = do("sum", inv_d)
+
+        def prec(vec: Any) -> Any:
+            out = inv_d * vec
+            return out - (do("sum", out) / inv_d_sum) * inv_d
+
+        g = -chi - matvec(q)
+        r = g - do("sum", g) / float(n)
+        chi_p = chi - do("sum", chi) / float(n)
+        rhs_norm2 = float(np.asarray(to_numpy(do("sum", chi_p * chi_p))))
+        tol2 = 1e-24 * max(1.0, rhs_norm2)
+        z = prec(r)
+        p = z
+        rz = do("sum", r * z)
+        limit = max(2 * n, 1)
+        for _ in range(limit):
+            if float(np.asarray(to_numpy(do("sum", r * r)))) <= tol2:
+                break
+            rz_val = float(np.asarray(to_numpy(rz)))
+            if abs(rz_val) < 1e-30:
+                break
+            hp = matvec(p)
+            php = do("sum", p * hp)
+            if float(np.asarray(to_numpy(php))) <= 1e-30:
+                return self._solve_minres_operator_with_mu(
+                    matvec, chi, diag=diag
+                )
+            alpha = rz / php
+            q = q + alpha * p
+            g = g - alpha * hp
+            r = g - do("sum", g) / float(n)
+            z = prec(r)
+            rz_next = do("sum", r * z)
+            p = z + (rz_next / rz) * p
+            rz = rz_next
+        return q, do("sum", g) / float(n)
 
     def _solve_cg_operator(
         self, matvec: Any, diag: Any, chi: Any
@@ -408,86 +791,137 @@ class Electrostatics(Potential[dict[str, Any]]):
         return self._solve_cg_operator_with_mu(matvec, diag, chi)[0]
 
     def _solve_minres_operator_with_mu(
-        self, matvec: Any, chi: Any
+        self, matvec: Any, chi: Any, diag: Any = None
     ) -> tuple[Any, Any]:
-        """Matrix-free MINRES on the symmetric bordered KKT system."""
+        """Projected Jacobi-preconditioned MINRES on ``sum(q) = q_total``."""
+        if self.backend == "jax":
+            return _jax_solve_krylov_with_mu(
+                matvec, diag, chi, self.charge_model.q_total, kind="minres"
+            )
+        if self.backend == "numpy" and type(chi) is np.ndarray:
+            n = int(chi.shape[0])
+            warm = self._minres_warm
+            q0 = warm[1] if warm is not None and warm[0] == n else None
+            diag_np = (
+                np.asarray(to_numpy(diag), dtype=float)
+                if diag is not None
+                else None
+            )
+            q, mu = _numpy_projected_pminres(
+                matvec, diag_np, chi, self.charge_model.q_total, q0=q0
+            )
+            self._minres_warm = (n, q.copy())
+            return q, mu
+
         n = int(chi.shape[0])
-        total = do(
-            "reshape", do("sum", chi * 0.0) + self.charge_model.q_total, (1,)
-        )
-        rhs = do("concatenate", [-chi, total], axis=0)
-
-        def aug_mv(x: Any) -> Any:
-            q_part, mu = x[:n], x[n]
-            top = matvec(q_part) + mu
-            bot = do("reshape", do("sum", q_part), (1,))
-            return do("concatenate", [top, bot], axis=0)
-
-        warm = self._minres_warm
-        if warm is not None and warm[0] == n + 1 and self.backend == "numpy":
-            x = self._to_backend(warm[1])
+        if n == 0:
+            return chi, do("sum", chi * 0.0)
+        q_total = self.charge_model.q_total
+        q = do("zeros", (n,), like=chi) + (q_total / float(n))
+        if n == 1:
+            mu = -chi[0] - matvec(q)[0]
+            return q, mu
+        if diag is None:
+            inv_d = do("ones", (n,), like=chi)
         else:
-            x = do("zeros", (n + 1,), like=rhs)
+            abs_d = do("abs", diag)
+            inv_d = 1.0 / do("where", abs_d > 1.0, abs_d, abs_d * 0.0 + 1.0)
+        inv_d_sum = do("sum", inv_d)
 
-        rhs_norm = float(np.asarray(to_numpy(do("sqrt", do("sum", rhs * rhs)))))
-        tol = 1e-12 * max(1.0, rhs_norm)
+        def prec(vec: Any) -> Any:
+            out = inv_d * vec
+            return out - (do("sum", out) / inv_d_sum) * inv_d
 
-        r = rhs - aug_mv(x)
-        beta1_t = do("sqrt", do("sum", r * r))
+        hq = matvec(q)
+        g = -chi - hq
+        r = g - do("sum", g) / float(n)
+        z = prec(r)
+        rz0 = do("sum", r * z)
+        beta1_t = do("sqrt", do("where", rz0 > 0.0, rz0, rz0 * 0.0))
         beta1 = float(np.asarray(to_numpy(beta1_t)))
+        chi_p = -chi + do("sum", chi) / float(n)
+        cpz = do("sum", chi_p * prec(chi_p))
+        rhs_val = do("sqrt", do("where", cpz > 0.0, cpz, cpz * 0.0))
+        rhs_norm = max(1.0, float(np.asarray(to_numpy(rhs_val))))
+        tol = 1e-12 * rhs_norm
         if beta1 <= tol:
-            return x[:n], x[n]
+            return q, do("sum", g) / float(n)
 
-        v_prev = do("zeros", (n + 1,), like=rhs)
+        v_prev = do("zeros", (n,), like=chi)
         v = r / beta1_t
-        w_prev = do("zeros", (n + 1,), like=rhs)
-        w = do("zeros", (n + 1,), like=rhs)
-        gamma_old, sigma_old = 1.0, 0.0
-        gamma, sigma = 1.0, 0.0
+        z_v = z / beta1_t
+        w_prev = do("zeros", (n,), like=chi)
+        w = do("zeros", (n,), like=chi)
+        hw_prev = do("zeros", (n,), like=chi)
+        hw = do("zeros", (n,), like=chi)
+        c_old: Any = 1.0
+        s_old: Any = 0.0
+        c: Any = 1.0
+        s: Any = 0.0
         beta_prev: Any = 0.0
         eta: Any = beta1_t
-        limit = max(2 * (n + 1), 1)
+        limit = max(2 * n, 1)
         for _ in range(limit):
-            u = aug_mv(v) - beta_prev * v_prev
-            alpha = do("sum", v * u)
+            hz = matvec(z_v)
+            u = (hz - do("sum", hz) / float(n)) - beta_prev * v_prev
+            alpha = do("sum", z_v * u)
             u = u - alpha * v
-            beta_next = do("sqrt", do("sum", u * u))
+            z_u = prec(u)
+            uz = do("sum", u * z_u)
+            beta_next = do("sqrt", do("where", uz > 0.0, uz, uz * 0.0))
             beta_next_f = float(np.asarray(to_numpy(beta_next)))
-
-            eps = sigma_old * beta_prev
-            delta_bar = gamma_old * beta_prev
-            delta = gamma * delta_bar + sigma * alpha
-            gamma_bar = -sigma * delta_bar + gamma * alpha
+            eps = s_old * beta_prev
+            delta_bar = c_old * beta_prev
+            delta = c * delta_bar + s * alpha
+            gamma_bar = -s * delta_bar + c * alpha
             rho = do("sqrt", gamma_bar * gamma_bar + beta_next * beta_next)
-            gamma_new = gamma_bar / rho
-            sigma_new = beta_next / rho
-
-            w_new = (v - delta * w - eps * w_prev) / rho
-            x = x + (gamma_new * eta) * w_new
-            eta = -sigma_new * eta
+            if float(np.asarray(to_numpy(rho))) < 1e-30:
+                break
+            c_new = gamma_bar / rho
+            s_new = beta_next / rho
+            w_new = (z_v - delta * w - eps * w_prev) / rho
+            hw_new = (hz - delta * hw - eps * hw_prev) / rho
+            step = c_new * eta
+            q = q + step * w_new
+            hq = hq + step * hw_new
+            eta = -s_new * eta
             eta_f = abs(float(np.asarray(to_numpy(eta))))
             if eta_f < tol or beta_next_f < 1e-15:
                 break
             v_prev, v = v, u / beta_next
+            z_v = z_u / beta_next
             w_prev, w = w, w_new
-            gamma_old, sigma_old = gamma, sigma
-            gamma, sigma = gamma_new, sigma_new
+            hw_prev, hw = hw, hw_new
+            c_old, s_old = c, s
+            c, s = c_new, s_new
             beta_prev = beta_next
+        return q, do("sum", -chi - hq) / float(n)
 
-        if self.backend == "numpy":
-            self._minres_warm = (
-                n + 1,
-                np.asarray(to_numpy(x), dtype=float).copy(),
-            )
-        return x[:n], x[n]
-
-    def _solve_minres_operator(self, matvec: Any, chi: Any) -> Any:
-        return self._solve_minres_operator_with_mu(matvec, chi)[0]
+    def _solve_minres_operator(
+        self, matvec: Any, chi: Any, diag: Any = None
+    ) -> Any:
+        return self._solve_minres_operator_with_mu(matvec, chi, diag=diag)[0]
 
     def _solve_operator(self, matvec: Any, diag: Any, chi: Any) -> Any:
         if self.solver_method == "minres":
-            return self._solve_minres_operator(matvec, chi)
+            return self._solve_minres_operator(matvec, chi, diag=diag)
         return self._solve_cg_operator(matvec, diag, chi)
+
+    def _solve_operator_frozen(
+        self, matvec: Any, diag: Any, chi: Any, hardness: Any
+    ) -> Any:
+        """Solve operator charges, skipping torch autograd graph when frozen."""
+        if (
+            self.backend == "torch"
+            and not self._compiles
+            and not getattr(chi, "requires_grad", False)
+            and not getattr(hardness, "requires_grad", False)
+        ):
+            import torch
+
+            with torch.no_grad():
+                return self._solve_operator(matvec, diag, chi)
+        return ad.stop_gradient(self._solve_operator(matvec, diag, chi))
 
     def _solve_cg_with_mu(self, matrix: Any, chi: Any) -> tuple[Any, Any]:
         """Two preconditioned solves on a dense matrix, then the constraint."""
@@ -549,7 +983,9 @@ class Electrostatics(Potential[dict[str, Any]]):
         if self.solver_method in ("cg", "minres"):
             self._single(system)
             solver = self._solver_from(nbrs)
-            view, phi, _ = solver.real_space(system, nbrs, self.kernel, params)
+            view, phi, _ = solver.real_space(
+                system, nbrs, self.kernel, params, with_derivative=False
+            )
             h_mv, diag, _ = self._hardness_operator(
                 solver, view, phi, system, nbrs, params
             )
@@ -563,13 +999,18 @@ class Electrostatics(Potential[dict[str, Any]]):
         if self.solver_method in ("cg", "minres"):
             self._single(system)
             solver = self._solver_from(nbrs)
-            view, phi, _ = solver.real_space(system, nbrs, self.kernel, params)
+            view, phi, _ = solver.real_space(
+                system, nbrs, self.kernel, params, with_derivative=False
+            )
             h_mv, diag, _ = self._hardness_operator(
                 solver, view, phi, system, nbrs, params
             )
-            charges = self._solve_operator(h_mv, diag, chi)
             if self.charge_model.response == "frozen":
-                charges = ad.stop_gradient(charges)
+                charges = self._solve_operator_frozen(
+                    h_mv, diag, chi, params["hardness"]
+                )
+            else:
+                charges = self._solve_operator(h_mv, diag, chi)
             energy = self._energy_from_hq(charges, chi, h_mv(charges))
             return do("reshape", energy, (1,))
         matrix = self.matrix(system, nbrs, params)
@@ -587,7 +1028,15 @@ class Electrostatics(Potential[dict[str, Any]]):
     ) -> dict[str, Any]:
         self._single(system)
         solver = self._solver_from(nbrs)
-        view, phi, dphi = solver.real_space(system, nbrs, self.kernel, params)
+        want_forces = "forces" in want
+        want_stress = "stress" in want
+        view, phi, dphi = solver.real_space(
+            system,
+            nbrs,
+            self.kernel,
+            params,
+            with_derivative=want_forces or want_stress,
+        )
         chi = params["chi"][system.species]
         structure = None
         if self.solver_method in ("cg", "minres"):
@@ -595,7 +1044,9 @@ class Electrostatics(Potential[dict[str, Any]]):
                 solver, view, phi, system, nbrs, params
             )
             if self.solver_method == "minres":
-                charges, mu = self._solve_minres_operator_with_mu(h_mv, chi)
+                charges, mu = self._solve_minres_operator_with_mu(
+                    h_mv, chi, diag=diag
+                )
             else:
                 charges, mu = self._solve_cg_operator_with_mu(h_mv, diag, chi)
             out: dict[str, Any] = {}
@@ -620,8 +1071,6 @@ class Electrostatics(Potential[dict[str, Any]]):
                 out["energy"] = do("reshape", energy, (1,))
         if "charges" in want:
             out["charges"] = charges
-        want_forces = "forces" in want
-        want_stress = "stress" in want
         if not (want_forces or want_stress):
             return out
         coefficient = (

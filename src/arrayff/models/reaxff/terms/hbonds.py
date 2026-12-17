@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-import numpy as np
-
-from arrayff.core.dispatch import do
+from arrayff.core.dispatch import active_indices, do
 from arrayff.core.system import System
 from arrayff.models.reaxff.bond_order import Adjoint, BondState
 from arrayff.models.reaxff.terms.angles import cos_gradient
@@ -16,13 +14,6 @@ __all__ = ["hydrogen_bonds"]
 
 #: Minimum bond order of the donor-hydrogen bond (LAMMPS ``HB_THRESHOLD``).
 HB_THRESHOLD = 1e-2
-
-
-def _active_rows(mask: Any) -> np.ndarray | None:
-    """Active hydrogen-bond indices on eager NumPy; ``None`` under tracing."""
-    if type(mask) is np.ndarray:
-        return np.flatnonzero(mask)
-    return None
 
 
 def hydrogen_bonds(
@@ -42,10 +33,10 @@ def hydrogen_bonds(
     r_jk = view.r[edge]
     bo = state.bo[bond]
     active = do("logical_and", bo >= HB_THRESHOLD, r_jk <= hbond_cut)
-    rows = _active_rows(active)
+    rows = active_indices(active)
     if rows is not None:
         if len(rows) == 0:
-            return 0.0
+            return do("sum", bo * 0.0)
         bond = bond[rows]
         edge = edge[rows]
         r_jk = r_jk[rows]
@@ -53,7 +44,9 @@ def hydrogen_bonds(
         active = active[rows]
     d_ji = state.vectors[bond]
     d_jk = view.vectors[edge]
-    cos = do("sum", d_ji * d_jk, axis=-1) / (state.r[bond] * r_jk)
+    r_ji = state.r[bond]
+    dot_hb = do("sum", d_ji * d_jk, axis=-1)
+    cos = dot_hb / (r_ji * r_jk)
     cos = do("clip", cos, -1.0, 1.0)
     sin4 = (0.5 * (1.0 - cos)) ** 2
     donor = species[topology.bond_target[bond]]
@@ -81,7 +74,9 @@ def hydrogen_bonds(
         adjoint.scatter("bo", g_bo, bond)
         g_r = masked(energy * (-p_hb3) * (1.0 / r0 - r0 / (r_jk * r_jk)))
         adjoint.scatter("edge_r", g_r, edge)
-        _, d_first, d_second = cos_gradient(d_ji, d_jk, limit=1.0)
+        _, d_first, d_second = cos_gradient(
+            d_ji, d_jk, limit=1.0, dot=dot_hb, n1=r_ji, n2=r_jk
+        )
         g_cos = masked(
             p_hb1 * (1.0 - exp_bo) * exp_r * (-0.5) * (1.0 - cos)
         )

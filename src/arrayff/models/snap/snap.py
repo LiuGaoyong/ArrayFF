@@ -14,9 +14,8 @@ from typing import Any, ClassVar
 
 import numpy as np
 from ase import Atoms
-from ase.data import chemical_symbols
 
-from arrayff.core.dispatch import do, segment_sum
+from arrayff.core.dispatch import active_indices, do, segment_sum, to_backend
 from arrayff.core.system import System, graph_sum, graph_volume
 from arrayff.data import resolve_potential
 from arrayff.io.snap import SNAPParameters, read_snap
@@ -25,7 +24,9 @@ from arrayff.models.snap.bispectrum import (
     _uarray_forward,
     bispectrum_and_adjoint,
     bispectrum_zero,
-    build_cg_tables,
+    build_snap_tables,
+    compute_yi,
+    mirror_half_columns,
     uarray_and_backward,
 )
 from arrayff.neighbors.container import Neighbors
@@ -57,13 +58,6 @@ def _resolve_snap_paths(
     return resolve_potential(coeff, subdir), resolve_potential(param, subdir)
 
 
-def _active_indices(mask: Any) -> np.ndarray | None:
-    """Return active edge indices on eager NumPy; ``None`` under tracing."""
-    if type(mask) is np.ndarray:
-        return np.flatnonzero(mask)
-    return None
-
-
 class SNAP(Potential[dict[str, Any]]):
     """Linear and Quadratic SNAP potential matching LAMMPS ``pair_style snap``.
 
@@ -80,6 +74,7 @@ class SNAP(Potential[dict[str, Any]]):
     name = "snap"
     data_subdir: ClassVar[str] = "snap"
     default_layout = "edges"
+    pads_pairs = True
     capabilities = Capabilities(
         analytic_forces=True,
         analytic_stress=True,
@@ -102,30 +97,32 @@ class SNAP(Potential[dict[str, Any]]):
         element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         if isinstance(coeff, SNAPParameters):
-            self.parameters = coeff
+            self._potential_params = coeff
         else:
             c_path, p_path = _resolve_snap_paths(coeff, param, self.data_subdir)
-            self.parameters = read_snap(c_path, p_path)
-        self._idxb, self._cg_np, self._rootpq_np = build_cg_tables(
-            self.parameters.twojmax, self.parameters.diagonalstyle
+            self._potential_params = read_snap(c_path, p_path)
+        p = self._potential_params
+        n_ch = len(p.elements) if p.chemflag else 1
+        self._tables_np = build_snap_tables(
+            p.twojmax, p.diagonalstyle, n_ch, p.bnormflag
         )
-        n_ch = len(self.parameters.elements) if self.parameters.chemflag else 1
+        self._idxb = self._tables_np["idxb"]
         self._bzero_np = (
             bispectrum_zero(
-                self.parameters.twojmax,
-                self.parameters.diagonalstyle,
-                self.parameters.bnormflag,
-                self.parameters.wself,
-                self.parameters.chemflag,
-                self.parameters.wselfallflag,
+                p.twojmax,
+                p.diagonalstyle,
+                p.bnormflag,
+                p.wself,
+                p.chemflag,
+                p.wselfallflag,
                 n_ch,
             )
-            if self.parameters.bzeroflag
+            if p.bzeroflag
             else None
         )
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
         super().__init__(
-            self.parameters.max_cutoff(),
+            self._potential_params.max_cutoff(),
             backend=backend,
             dtype=dtype,
             device=device,
@@ -138,15 +135,22 @@ class SNAP(Potential[dict[str, Any]]):
             element_map=element_map,
         )
 
+    @property
+    def potential_params(self) -> SNAPParameters:
+        return self._potential_params
+
+    @property
+    def parameters(self) -> SNAPParameters:
+        return self._potential_params
+
     def _slot_of(self, z: int) -> int:
-        mapped = int(self._map_elements(np.array([z]))[0])
-        sym = chemical_symbols[mapped]
-        for i, el in enumerate(self.parameters.elements):
+        sym = self._map_symbols(np.array([z], dtype=np.int64))[0]
+        for i, el in enumerate(self._potential_params.elements):
             if el.symbol == sym:
                 return i
         raise KeyError(
             f"Element {sym!r} (Z={z}) is not in SNAP elements "
-            f"{self.parameters.symbols}"
+            f"{self._potential_params.symbols}"
         )
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
@@ -155,7 +159,7 @@ class SNAP(Potential[dict[str, Any]]):
         if cached is not None:
             return cached
         slots = [self._slot_of(z) for z in key]
-        p = self.parameters
+        p = self._potential_params
         elems = [p.elements[s] for s in slots]
         radelem = np.array([e.radelem for e in elems], dtype=float)
         weight = np.array([e.weight for e in elems], dtype=float)
@@ -170,10 +174,45 @@ class SNAP(Potential[dict[str, Any]]):
         chan_map = np.array(
             slots if p.chemflag else [0] * len(slots), dtype=np.int64
         )
-        cg_b = {k: self._to_backend(v) for k, v in self._cg_np.items()}
+        def _int_to_backend(arr: np.ndarray | None) -> Any:
+            if arr is None:
+                return None
+            return to_backend(arr, self.backend, device=self.device)
+
+        t = self._tables_np
         rootpq_b = [
-            tuple(self._to_backend(a) for a in step) for step in self._rootpq_np
+            (
+                self._to_backend(ra),
+                self._to_backend(rb),
+                None if sgn is None else self._to_backend(sgn),
+                _int_to_backend(rev),
+            )
+            for ra, rb, sgn, rev in t["rootpq"]
         ]
+
+        def _convert_groups(
+            groups_np: dict[tuple[int, int], tuple[Any, ...]],
+        ) -> dict[tuple[int, int], tuple[Any, ...]]:
+            return {
+                k: (
+                    jcs,
+                    has,
+                    self._to_backend(c_x_yd),
+                    tuple(self._to_backend(g) for g in cg_zw_list),
+                )
+                for k, (jcs, has, c_x_yd, cg_zw_list) in groups_np.items()
+            }
+
+        half_weights_b = [self._to_backend(w) for w in t["half_weights"]]
+        mirror_col_b = [
+            None if s is None else self._to_backend(s)
+            for s in t["mirror_col_sgn"]
+        ]
+        mirror_row_b = [
+            None if s is None else self._to_backend(s)
+            for s in t["mirror_row_sgn"]
+        ]
+        eye_half_b = [self._to_backend(e) for e in t["eye_half"]]
         bzero_b = None
         if self._bzero_np is not None:
             if p.chemflag:
@@ -188,8 +227,16 @@ class SNAP(Potential[dict[str, Any]]):
             "alpha": None if alpha is None else self._to_backend(alpha),
             "chan_map": self._to_backend(chan_map),
             "n_channels": len(p.elements) if p.chemflag else 1,
-            "cg": cg_b,
+            "groups_fwd": _convert_groups(t["groups_fwd"]),
+            "groups_all": _convert_groups(t["groups_all"]),
             "rootpq": rootpq_b,
+            "half_weights": half_weights_b,
+            "mirror_col_sgn": mirror_col_b,
+            "mirror_row_sgn": mirror_row_b,
+            "rev_full": [_int_to_backend(a) for a in t["rev_full"]],
+            "rev_rem": [_int_to_backend(a) for a in t["rev_rem"]],
+            "rev_col_src": [_int_to_backend(a) for a in t["rev_col_src"]],
+            "eye_half": eye_half_b,
             "bzero": bzero_b,
         }
         self._param_cache[key] = out
@@ -205,21 +252,18 @@ class SNAP(Potential[dict[str, Any]]):
         with_stress: bool = True,
     ) -> tuple[Any, Any, Any, Any, Any]:
         """Compute bispectrum, energies and optional forces & virial."""
-        from arrayff.neighbors._table import NeighborEdgeList
-
-        p = self.parameters
+        p = self._potential_params
         species = system.species
         view = pair_view(system, nbrs.pairs)
         n_atoms = int(system.positions.shape[0])
-        assert isinstance(nbrs.pairs, NeighborEdgeList)
-        src = nbrs.pairs.source
-        tgt = nbrs.pairs.target
+        src = view.centre
+        tgt = view.neighbour
         si = species[src]
         sj = species[tgt]
 
         rcut_ij = p.rcutfac * (params["radelem"][si] + params["radelem"][sj])
         inside = view.valid(do("logical_and", view.r < rcut_ij, view.r > 0.0))
-        active = _active_indices(inside)
+        active = active_indices(inside)
         if active is not None:
             src = src[active]
             tgt = tgt[active]
@@ -273,11 +317,32 @@ class SNAP(Potential[dict[str, Any]]):
             a_r, a_i, b_r, b_i, params["rootpq"]
         )
 
-        # Accumulate U_tot per atom and chemical channel
+        # Accumulate half-column U_tot per atom via one packed segment_sum
+        # per channel, then expand to full (N, 2j+1, 2j+1) on the N atoms.
         n_ch = int(params["n_channels"])
         twojmax = p.twojmax
         chan_atom = params["chan_map"][species]
         chan_edge = params["chan_map"][sj]
+        n_edges = int(r_safe.shape[0])
+        shapes = [(twoj + 1, twoj // 2 + 1) for twoj in range(twojmax + 1)]
+        sizes = [m * cw for m, cw in shapes]
+        half_total = sum(sizes)
+        packed_u = do(
+            "concatenate",
+            [
+                do("reshape", u_r_edges[j], (n_edges, sizes[j]))
+                for j in range(twojmax + 1)
+            ]
+            + [
+                do("reshape", u_i_edges[j], (n_edges, sizes[j]))
+                for j in range(twojmax + 1)
+            ],
+            axis=1,
+        )
+        eye_half = params["eye_half"]
+        mirror_col = params["mirror_col_sgn"]
+        rev_full = params["rev_full"]
+        rev_rem = params["rev_rem"]
 
         utot_r: list[list[Any]] = []
         utot_i: list[list[Any]] = []
@@ -297,32 +362,51 @@ class SNAP(Potential[dict[str, Any]]):
                 mask_e = w_edge
                 self_w = do("ones", (n_atoms,), like=r_safe) * p.wself
 
+            acc = segment_sum(mask_e[:, None] * packed_u, src, n_atoms)
             ch_r: list[Any] = []
             ch_i: list[Any] = []
+            off_r = 0
+            off_i = half_total
             for twoj in range(twojmax + 1):
-                eye = do("eye", twoj + 1, like=r_safe)
-                sr = segment_sum(
-                    mask_e[:, None, None] * u_r_edges[twoj], src, n_atoms
+                m, cw = shapes[twoj]
+                sz = sizes[twoj]
+                sr_h = (
+                    do("reshape", acc[:, off_r : off_r + sz], (n_atoms, m, cw))
+                    + self_w[:, None, None] * eye_half[twoj][None, :, :]
                 )
-                si_acc = segment_sum(
-                    mask_e[:, None, None] * u_i_edges[twoj], src, n_atoms
+                si_h = do(
+                    "reshape", acc[:, off_i : off_i + sz], (n_atoms, m, cw)
                 )
-                ch_r.append(sr + self_w[:, None, None] * eye[None, :, :])
-                ch_i.append(si_acc)
+                off_r += sz
+                off_i += sz
+                fr, fi = mirror_half_columns(
+                    sr_h,
+                    si_h,
+                    twoj,
+                    mirror_col[twoj],
+                    rev_full[twoj],
+                    rev_rem[twoj],
+                )
+                ch_r.append(fr)
+                ch_i.append(fi)
             utot_r.append(ch_r)
             utot_i.append(ch_i)
 
-        # Bispectrum B (N, n_features) computed once; cache Z for adjoint.
-        b_mat, z_cache, _ = bispectrum_and_adjoint(
+        # Bispectrum B (N, n_features) computed once; cache half-a Z for yi.
+        t_np = self._tables_np
+        b_mat, z_map = bispectrum_and_adjoint(
             utot_r,
             utot_i,
             self._idxb,
-            params["cg"],
+            params["groups_all"] if with_derivatives else params["groups_fwd"],
+            t_np["all_chan_pairs"]
+            if with_derivatives
+            else t_np["fwd_chan_pairs"],
+            params["half_weights"],
             p.bnormflag,
             params["bzero"],
             species,
             p.chemflag,
-            g_b=None,
             keep_cache=with_derivatives,
         )
 
@@ -340,12 +424,17 @@ class SNAP(Potential[dict[str, Any]]):
         if not with_derivatives:
             return energies, b_mat, None, None, view
 
-        # Adjoint through bispectrum -> Y[ch][twoj] = dE / dU_tot
-        from arrayff.models.snap.bispectrum import bispectrum_backward
-
-        assert z_cache is not None
-        y_r, y_i = bispectrum_backward(
-            utot_r, utot_i, z_cache, params["cg"], g_b
+        # Folded half-column adjoint Y[ch][twoj] via SU(2) compute_yi.
+        assert z_map is not None
+        y_r, y_i = compute_yi(
+            utot_r,
+            z_map,
+            t_np["yi_plan"],
+            g_b,
+            params["mirror_row_sgn"],
+            params["half_weights"],
+            params["rev_rem"],
+            params["rev_col_src"],
         )
 
         # Gather per-edge cotangents Y_{i, chan(j)} and accumulate dE / dw_edge.

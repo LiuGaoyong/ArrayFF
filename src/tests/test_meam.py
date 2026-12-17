@@ -209,7 +209,7 @@ def test_meam_torch_parameter_gradients_match_finite_differences():
         return float(objective().detach())
 
     checked = 0
-    for name, gradient in zip(names, grads):
+    for name, gradient in zip(names, grads, strict=True):
         flat = module.raw[name].view(-1)
         for index in range(min(flat.numel(), 4)):
             original = float(flat[index].detach())
@@ -244,7 +244,7 @@ def test_meam_torch_training_lowers_loss():
 
     def loss_value() -> torch.Tensor:
         total = torch.zeros((), dtype=torch.float64)
-        for atoms, target in zip(structures, targets):
+        for atoms, target in zip(structures, targets, strict=True):
             energy = module(atoms)
             forces = module.forces_tensor(atoms)
             total = total + (energy - target["energy"]) ** 2 / len(atoms)
@@ -399,7 +399,7 @@ def test_analytic_forces_parameter_gradients_match_autodiff():
     finally:
         module.eval()
     for name, mine, reference in zip(
-        names, grads["analytic"], grads["autodiff"]
+        names, grads["analytic"], grads["autodiff"], strict=True
     ):
         assert float(reference.abs().max()) > 1e-6, name
         np.testing.assert_allclose(
@@ -583,6 +583,7 @@ def test_triplets_are_built_lazily_on_the_pair_table():
 def test_meam_2nn_and_lattices_analytic_vs_autodiff(
     lib: str, meam_f: str | None, elems: tuple[str, ...], kind: str
 ) -> None:
+    pytest.importorskip("autograd")
     if kind == "mo_bcc":
         atoms = bulk("Mo", "bcc", a=3.15, cubic=True).repeat((2, 2, 2))
     elif kind == "moco_b2":

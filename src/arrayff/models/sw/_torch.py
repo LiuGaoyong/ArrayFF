@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from ase.data import chemical_symbols
 from torch import nn
 
 from arrayff.io.sw import SWEntry, SWParameters
@@ -26,6 +25,15 @@ class SWTorch(StillingerWeber, TorchPotential):
     and integer exponents (``p``, ``q``) fixed so the neighbour table
     cutoff stays invariant.
     """
+
+    parameters = nn.Module.parameters  # type: ignore[assignment]
+    _sigma: torch.Tensor
+    _a: torch.Tensor
+    _cut: torch.Tensor
+    _gamma_sigma: torch.Tensor
+    _gamma: torch.Tensor
+    _p: torch.Tensor
+    _q: torch.Tensor
 
     def __init__(
         self,
@@ -49,7 +57,7 @@ class SWTorch(StillingerWeber, TorchPotential):
             skin=skin,
             element_map=element_map,
         )
-        syms = list(self.parameters.elements)
+        syms = list(self._potential_params.elements)
         self._param_symbols = syms
         s = len(syms)
         eps2 = np.zeros((s, s))
@@ -62,7 +70,7 @@ class SWTorch(StillingerWeber, TorchPotential):
         q_exp = np.zeros((s, s))
         for i, ei in enumerate(syms):
             for j, ej in enumerate(syms):
-                e = self.parameters.entry(ei, ej, ej)
+                e = self._potential_params.entry(ei, ej, ej)
                 eps2[i, j] = e.epsilon
                 sigma[i, j] = e.sigma
                 a_arr[i, j] = e.a
@@ -77,7 +85,7 @@ class SWTorch(StillingerWeber, TorchPotential):
         for i, ei in enumerate(syms):
             for j, ej in enumerate(syms):
                 for k, ek in enumerate(syms):
-                    e = self.parameters.entry(ei, ej, ek)
+                    e = self._potential_params.entry(ei, ej, ek)
                     lam_eps3[i, j, k] = e.lam * e.epsilon
                     cos0[i, j, k] = e.costheta0
 
@@ -103,8 +111,7 @@ class SWTorch(StillingerWeber, TorchPotential):
         self._init_placement(dtype, device)
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        mapped = self._map_elements(elements)
-        syms = [chemical_symbols[int(z)] for z in mapped]
+        syms = self._map_symbols(elements)
         idx = torch.as_tensor(
             [self._param_symbols.index(s) for s in syms],
             dtype=torch.long,
@@ -197,7 +204,7 @@ class SWTorch(StillingerWeber, TorchPotential):
                             tol=0.0,
                         )
                     else:
-                        orig = self.parameters.entry(ei, ej, ek)
+                        orig = self._potential_params.entry(ei, ej, ek)
                         eps_val = (
                             orig.epsilon if abs(orig.epsilon) > 1e-15 else 1.0
                         )
@@ -219,5 +226,23 @@ class SWTorch(StillingerWeber, TorchPotential):
                         )
         return SWParameters(entries=entries, elements=tuple(syms))
 
-    def forward(self, atoms: Any) -> torch.Tensor:
-        return self.energy_tensor(atoms)
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> StillingerWeber:
+        """Plain :class:`StillingerWeber` with the current trained entries."""
+        options: dict[str, Any] = {
+            "backend": backend,
+            "dtype": dtype,
+            "device": device,
+            "max_neighbors": self.max_neighbors,
+            "builder": self.builder,
+            "skin": self.skin,
+            "element_map": self._element_map,
+        }
+        options.update(kwargs)
+        return StillingerWeber(self.as_parameters(), **options)

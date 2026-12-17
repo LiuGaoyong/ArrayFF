@@ -84,6 +84,10 @@ def test_builder_auto_prefers_vesin_and_falls_back(monkeypatch):
     i_auto, j_auto, s_auto = neighbor_list("ijS", atoms, 4.0, backend="auto")
     i_ref, j_ref, s_ref = neighbor_list("ijS", atoms, 4.0, backend="scipy")
     assert len(i_auto) == len(i_ref)
-    pairs_auto = sorted(zip(i_auto.tolist(), j_auto.tolist(), s_auto.tolist()))
-    pairs_ref = sorted(zip(i_ref.tolist(), j_ref.tolist(), s_ref.tolist()))
+    pairs_auto = sorted(
+        zip(i_auto.tolist(), j_auto.tolist(), s_auto.tolist(), strict=True)
+    )
+    pairs_ref = sorted(
+        zip(i_ref.tolist(), j_ref.tolist(), s_ref.tolist(), strict=True)
+    )
     assert pairs_auto == pairs_ref

@@ -159,14 +159,16 @@ Charge models and ReaxFF keep their own tables.
 - **Vashishta (`vashishta`)**: LAMMPS `.vashishta` shifted-force two-body plus
   three-body potential (e.g. `SiC.vashishta`, `SiO.*.vashishta`).
 - **MEAM (1NN and 2NN)**: LAMMPS `library.meam` / `library_2nn.meam` plus an
-  optional `.meam` parameter file. Partial densities `rho^(0..3)`, `G(Gamma)`
-  (`ibar` 0/1/3/4/-5), `augt1`, `ialloy` (0/1/2), `erose_form` (0/1/2) with
-  `attrac`/`repuls`, 1NN and 2NN (`nn2=1`) reference-crystal pair potentials
-  for `fcc`/`bcc`/`hcp`/`dia`/`sc`/`dim`/`b1`/`b2`/`l12` (pure elements and
-  binary alloy pairs), and elliptical many-body screening (`Cmin`/`Cmax`).
-  Forces and stress are closed form and agree with `method="autodiff"` to
-  1e-14. On a 256-atom Cu cell energy+forces take ~3.2 ms on NumPy (~1.8x the
-  energy alone).
+  optional `.meam` parameter file (or in-memory `MEAMElement` / `MEAMFile`
+  mappings). Partial densities `rho^(0..3)`, `G(Gamma)` (`ibar` 0/1/3/4/-5),
+  `augt1`, `ialloy` (0/1/2), `erose_form` (0/1/2) with `attrac`/`repuls`, 1NN
+  and 2NN (`nn2=1`) reference-crystal pair potentials for
+  `fcc`/`bcc`/`hcp`/`dia`/`sc`/`dim`/`b1`/`b2`/`l12` (pure elements and binary
+  alloy pairs), and elliptical many-body screening (`Cmin`/`Cmax`). Supports
+  batched evaluation (`evaluate_batch`). Forces and stress are closed form and
+  agree with `method="autodiff"` to 1e-14. On a 256-atom Cu cell energy+forces
+  take ~2.3 ms (`skin=0.0`, ~1.6x energy) or ~9.5 ms (default `skin=0.5`,
+  which includes the FCC 3rd shell) on NumPy, and ~3.9 ms under JAX+JIT.
   ```python
   from arrayff.models import MEAM
 
@@ -181,29 +183,33 @@ Charge models and ReaxFF keep their own tables.
   4D hyperspherical bispectrum potentials supporting linear SNAP, quadratic
   SNAP (`quadraticflag=1`) and explicit multi-element chemistry
   (`chemflag=1`, `bnormflag=1`, `bzeroflag=1`, `wselfallflag=1`), with
-  closed-form adjoint forces/stress and closed-form `ridge_fit`.
+  closed-form SU(2) `compute_yi` adjoint forces/stress, `pads_pairs=True`
+  bucketed JIT padding, and closed-form `ridge_fit`.
 - **UF2 / UF3**: uniform-knot cubic B-splines, LAMMPS `.uf3` files and a
-JSON form; two-body (`UF2`) or two- plus three-body (`UF3`) terms.
+  JSON form; two-body (`UF2`) or two- plus three-body (`UF3`) terms.
 - **ReaxFF**: LAMMPS `ffield`; bond orders with corrections, bond,
-lone-pair, over/under-coordination, valence-angle, penalty, coalition,
-torsion, conjugation, hydrogen-bond, van der Waals and Coulomb terms.
-Charges from the built-in QEq/EEM solve (`charges="qeq"` / `"eem"`,
-`solver_method="auto" | "dense" | "cg"`: `"auto"` uses dense Cholesky for
-small systems and switches to $O(N)$ matrix-free CG on non-compiled paths
-above `cg_threshold`, default `64`) or from an external charge model
-(`charges="none"`, e.g. `"reaxff+qeq"`).
-Forces and stress are closed form (every term's derivative by the bond
-orders, `Delta` and the geometry, carried back through the bond order
-corrections as in LAMMPS), at fixed charges; they agree with
-`method="autodiff"` to 1e-12 and with LAMMPS to 1e-9. On ethanol energy+forces take ~1.0 ms on
-NumPy (1.8x the energy alone).
+  lone-pair, over/under-coordination, valence-angle, penalty, coalition,
+  torsion, conjugation, hydrogen-bond, van der Waals and Coulomb terms.
+  Charges from the built-in QEq/EEM solve (`charges="qeq"` / `"eem"`,
+  `solver_method="auto" | "dense" | "cg"`: `"auto"` uses dense Cholesky for
+  small-to-medium systems and switches to $O(N)$ SciPy-CSR matrix-free CG on
+  non-compiled paths at or above `cg_threshold`, default `1536`) or from an
+  external charge model (`charges="none"`, e.g. `"reaxff+qeq"`).
+  Forces and stress are closed form (every term's derivative by the bond
+  orders, `Delta` and the geometry, carried back through the bond order
+  corrections as in LAMMPS), at fixed charges; they agree with
+  `method="autodiff"` to 1e-12 and with LAMMPS to 1e-9. On ethanol
+  energy+forces take ~0.87 ms on NumPy (~1.7x the energy alone).
 
 All of them provide per-atom energies except ReaxFF. File-based potentials
 (`EAM`, `ADP`, `SW`, `Tersoff`, `Vashishta`, `MEAM`, `KC`, `ILP`, `SNAP`,
 `UF2`/`UF3`, `ReaxFF`) accept local paths or bundled parameter files shipped
 under `arrayff.data` (`eam/`, `adp/`, `sw/`, `tersoff/`, `vashishta/`, `meam/`,
 `interlayer/`, `snap/`, `reaxff/`, `uf3/`, resolved by exact filename or
-unambiguous stem).
+unambiguous stem), expose their parsed parameter dataclass via
+`potential_params`, and all built-in potentials and `*Torch` modules support
+`element_map` (including non-chemical LAMMPS labels such as `"Si1"`,
+`"Si(D)"`, or `"C_g"`).
 
 ### External potentials
 
@@ -231,8 +237,8 @@ A charge model is assembled from a charge model (`QEqCharges`,
 
 - **Coulomb (`coul`)**: fixed-charge electrostatics (per-element charge mapping
   or `atoms.get_initial_charges()`), supporting `direct`, `ewald`, `pme`,
-  `wolf` and `dsf` (`coul/dsf`), composable with short-range potentials such as
-  `"buck+coul"`.
+  `wolf` and `dsf` (`coul/dsf`, with per-atom energies and `evaluate_batch`),
+  composable with short-range potentials such as `"buck+coul"`.
 - **QEq** (Rappe-Goddard, `chi q + 1/2 J q^2`) and **EEM** (Mortier,
 `chi q + eta q^2`).
 - Kernels: `"shielded"` (default, `1/sqrt(r^2 + lambda^2)`), `"gaussian"`
@@ -252,11 +258,15 @@ taper) and `PairGaussianKernel` (per-element Gaussian widths).
 - Charge solve: `solver_method="dense"` (default) solves the bordered system
   (using Cholesky + Schur complement on SPD matrices, falling back to symmetric
   indefinite `assume_a="sym"` on NumPy or dense solve on Torch/JAX when
-  indefinite); `"cg"` runs two matrix-free Jacobi-preconditioned
-  conjugate-gradient solves warm-started from the previous geometry;
-  `"minres"` runs a single matrix-free MINRES solve directly on the symmetric
-  bordered KKT system (converging even when `H` is indefinite). Monte Carlo
-  switches charge models to `"cg"`.
+  indefinite; emits a `UserWarning` when combined with `solver="pme"`); `"cg"`
+  runs a single projected Jacobi-preconditioned conjugate-gradient solve on the
+  zero-sum subspace (automatically falling back to projected PMINRES if
+  indefinite), warm-started from the previous geometry; `"minres"` runs a single
+  projected Jacobi-preconditioned MINRES solve on the zero-sum subspace
+  (converging even when `H` is indefinite). On JAX, both `"cg"` and `"minres"`
+  are differentiable and `jax.jit`-compatible via `jax.lax.custom_linear_solve`.
+  Monte Carlo evaluates charge models with `"cg"` without mutating the
+  potential's `solver_method`.
 - `charge_response="frozen"` (Hellmann-Feynman, default) or `"relaxed"`
 (differentiate through the charge solve); both give the same forces.
 
@@ -295,8 +305,8 @@ stress are exact (envelope theorem) and agree with the analytic ones to
 lattice and the core-core block of the Coulomb matrix once and updates
 only the shell columns at each line-search point; the set-up is kept
 while the cell and the parameters are unchanged. On a 12-atom periodic
-water cell energy, forces and stress together take about 6 ms on NumPy
-(see Performance).
+water cell (6.2 Å cubic box) energy, forces and stress together take about
+15 ms on NumPy (see Performance).
 
 ## Monte Carlo
 
@@ -370,7 +380,9 @@ them directly (they stay differentiable in the parameters, so force matching
 trains them); components without them are differentiated with
 respect to one positions leaf shared by the batch, together with one strain
 leaf per structure when stress is requested, in a single backward pass.
-All modules follow `module.to(device, dtype)`.
+All modules follow `module.to(device, dtype)`, preserve
+`nn.Module.parameters()`, and expose `as_potential()` to export trained weights
+into a standalone immutable inference `Potential`.
 
 Notes on the trainable modules:
 
@@ -509,7 +521,8 @@ stops before the first epoch.
   `.json`), the CLI flags (`--spec`, `--data`, `--epochs`, `--lr`,
   `--init-from`, ...), then `--set section.key=value`, which takes TOML
   values (`--set model.species=[1,8]`). No config file is needed.
-- Supports `adam`, `adamw` and `lbfgs` optimizers, EMA (`train.ema_decay`),
+- Supports `adam`, `adamw` and `lbfgs` optimizers, `train.dtype` (`float64` or
+  `float32`), mixed-stress batches (`stress_mask`), EMA (`train.ema_decay`),
   LR schedulers (`plateau`, `cosine`, `step`), gradient clipping,
   `mse` / `mae` / `huber` losses with optional dynamic weight schedules,
   automatic per-species energy shifts (`data.energy_shift = "auto"`), and
@@ -524,8 +537,9 @@ epoch).
 - Neighbour tables (and the ReaxFF topology) of the training and
 validation structures are built once and reused while their geometry is
 unchanged (`TorchModel.cache_structures`).
-- `eval` prints the metrics (`--json` also writes them); `export` writes a
-checkpoint in any of the formats above.
+- `eval` prints the metrics (`--json` also writes them, `--device` selects the
+  target device); `export` writes a checkpoint in any of the formats above
+  (also accepting `--device`).
 
 Checked in `src/tests/test_cli.py` with LJ (Adam, resume, export),
 Morse (L-BFGS, config file, eval, export) and, under `-m slow`, a ReaxFF
@@ -723,22 +737,25 @@ gives the same numbers:
 | PyTorch | compiled (`torch.jit.trace`) | compiled energy kernel, then `torch.autograd` | compiled with forces (one pass), eager alone |
 | JAX | compiled (`jax.jit`) | compiled `value_and_grad` | compiled with forces (one pass), eager alone |
 
-For QEq, `jit` applies to the analytic path only.
+For QEq on JAX, `jit` supports both dense and Krylov (`cg`/`minres`) paths
+(via `jax.lax.custom_linear_solve`); on PyTorch, `jit` applies to the analytic
+path only.
 
 Compiled kernels are keyed on the array shapes. For pair-type models
-(`pads_pairs = True`: LJ, Morse, LJ 9-3, EAM, EMT, UF2/UF3 without
-three-body terms) the pair table handed to a compiled kernel is padded to
-a bucketed length with masked entries, so a Verlet rebuild usually reuses
-the compiled kernel. `src/tests/test_jit_shapes.py` checks this for LJ
-(32 atoms, 25 rattled steps on JAX); in 200 MD steps of 108-atom LJ and
-EAM on JAX one compiled kernel was kept instead of one per rebuild. MEAM, ReaxFF and three-body UF3 still
-recompile when the number of pairs or triplets changes.
+(`pads_pairs = True`: LJ, Morse, LJ 9-3, Buckingham, ZBL, EAM, ADP, EMT, SNAP,
+and UF2/UF3 without three-body terms) the pair table handed to a compiled
+kernel is padded to a bucketed length with masked entries, so a Verlet rebuild
+usually reuses the compiled kernel. `src/tests/test_jit_shapes.py` checks this
+for LJ (32 atoms, 25 rattled steps on JAX); in 200 MD steps of 108-atom LJ and
+EAM on JAX one compiled kernel was kept instead of one per rebuild. MEAM,
+ReaxFF and three-body UF3 still recompile when the number of pairs or triplets
+changes.
 
 ## Performance
 
 ### Inference Speed on Si Supercells (`ms/step`, CPU)
 
-Median CPU wall time (float64, Apple M-series CPU, `backend="auto"` →
+Median CPU wall time (float64, Apple M2 CPU, `backend="auto"` →
 JAX+JIT for classical and composite potentials, `torch` for NequIP and
 compiled `NequIP-OAM-*-0.1.nequip.pth` models, `builder="auto"` with `vesin`,
 1 warm-up step + `1e-3 Å` atomic jitter) on rattled 64-, 216-, 512- and
@@ -749,125 +766,153 @@ compiled `NequIP-OAM-*-0.1.nequip.pth` models, `builder="auto"` with `vesin`,
 
 | Model | 64 atoms (ms) | 216 atoms (ms) | 512 atoms (ms) | 1000 atoms (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| `lj` | 0.61 | 1.27 | 2.36 | 4.34 |
-| `eam` | 0.50 | 0.62 | 1.17 | 2.49 |
-| `uf2` | 0.42 | 0.92 | 1.82 | 3.21 |
-| `uf3` | 2.09 | 5.90 | 12.10 | 20.45 |
-| `uf3+qeq` | 6.06 | 19.95 | 41.17 | 126.60 |
-| `uf3+qeq+lj` | 6.26 | 20.48 | 41.67 | 125.42 |
-| `reaxff` | 3.62 | 7.56 | 13.70 | 20.71 |
-| `nequip` (`layers=2, feat=16`) | 6.05 | 17.45 | 33.50 | 60.88 |
-| `NequIP-OAM-S-0.1` | 8.02 | 18.46 | 40.88 | 76.83 |
-| `NequIP-OAM-M-0.1` | 213.29 | 524.77 | 1231.25 | 2561.55 |
-| `NequIP-OAM-L-0.1` | 890.20 | 2245.09 | 6467.09 | 15631.27 |
+| `lj` | 0.48 | 1.00 | 2.00 | 3.62 |
+| `eam` | 0.32 | 0.69 | 1.05 | 1.98 |
+| `uf2` | 0.41 | 0.84 | 1.40 | 2.42 |
+| `uf3` | 1.82 | 3.96 | 8.03 | 13.84 |
+| `uf3+qeq` | 3.94 | 14.16 | 29.26 | 100.31 |
+| `uf3+qeq+lj` | 4.51 | 15.39 | 31.42 | 102.21 |
+| `reaxff` | 2.24 | 4.37 | 8.36 | 13.31 |
+| `nequip` (`layers=2, feat=16`) | 5.41 | 12.57 | 25.63 | 48.41 |
+| `NequIP-OAM-S-0.1` | 6.09 | 14.33 | 32.12 | 59.70 |
+| `NequIP-OAM-M-0.1` | 174.90 | 461.82 | 1075.57 | 2026.88 |
+| `NequIP-OAM-L-0.1` | 774.92 | 1969.52 | 5691.21 | 12597.62 |
 
 **Forces (`energy_and_forces()`, ms/step):**
 
 | Model | 64 atoms (ms) | 216 atoms (ms) | 512 atoms (ms) | 1000 atoms (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| `lj` | 0.70 | 1.41 | 2.84 | 5.54 |
-| `eam` | 0.45 | 0.80 | 1.39 | 2.68 |
-| `uf2` | 0.51 | 1.17 | 2.10 | 3.66 |
-| `uf3` | 3.28 | 8.83 | 16.93 | 32.47 |
-| `uf3+qeq` | 7.24 | 26.32 | 47.13 | 145.16 |
-| `uf3+qeq+lj` | 7.45 | 25.20 | 50.71 | 151.65 |
-| `reaxff` | 6.02 | 12.50 | 20.22 | 32.28 |
-| `nequip` (`layers=2, feat=16`) | 6.67 | 17.41 | 32.78 | 61.54 |
-| `NequIP-OAM-S-0.1` | 7.91 | 18.35 | 41.05 | 75.16 |
-| `NequIP-OAM-M-0.1` | 164.63 | 498.75 | 1170.32 | 2279.22 |
-| `NequIP-OAM-L-0.1` | 668.81 | 2219.68 | 7207.42 | 11813.50 |
+| `lj` | 0.62 | 1.22 | 2.46 | 4.27 |
+| `eam` | 0.39 | 0.80 | 1.28 | 2.50 |
+| `uf2` | 0.47 | 1.05 | 1.81 | 3.24 |
+| `uf3` | 2.63 | 6.25 | 12.29 | 22.00 |
+| `uf3+qeq` | 5.18 | 17.84 | 35.95 | 120.06 |
+| `uf3+qeq+lj` | 5.76 | 19.01 | 38.47 | 119.57 |
+| `reaxff` | 3.73 | 6.72 | 12.38 | 20.81 |
+| `nequip` (`layers=2, feat=16`) | 5.22 | 12.53 | 25.71 | 48.29 |
+| `NequIP-OAM-S-0.1` | 5.67 | 14.27 | 32.10 | 59.48 |
+| `NequIP-OAM-M-0.1` | 131.31 | 441.11 | 1035.71 | 2041.77 |
+| `NequIP-OAM-L-0.1` | 577.54 | 1970.54 | 5694.81 | 9545.54 |
 
 ### Additional System Timings
 
-Reference micro-benchmarks on other chemical systems (float64, warm caches,
-Apple M-series CPU; expect 10–30 % scatter under load):
+Reference micro-benchmarks on other chemical systems (float64, warm Verlet
+caches, default `skin=0.5` with `1e-4 Å` jitter unless noted, Apple M2 CPU):
 
 | System | Path | Time |
 |---|---|---|
-| ReaxFF ethanol, 9 atoms, NumPy | energy + forces, analytic | 1.0 ms (1.8x energy) |
-| ReaxFF ethanol, 243 atoms, NumPy | energy + forces, analytic | 2.9 ms (1.8x energy) |
-| ReaxFF ethanol, 9 atoms, PyTorch | energy + forces, analytic | 5.2 ms |
-| ReaxFF ethanol, 243 atoms, PyTorch | energy + forces, analytic | 16.8 ms |
-| MEAM Cu, 256 atoms, NumPy | energy + forces, analytic | 3.2 ms |
-| MEAM Cu, 256 atoms, PyTorch | energy + forces, analytic | 4.7 ms |
-| Stillinger-Weber Si, 216 atoms, NumPy | energy + forces, analytic | 0.47 ms |
-| Tersoff Si, 216 atoms, NumPy | energy + forces, analytic | 0.35 ms |
-| Vashishta SiC, 64 atoms, NumPy | energy + forces, analytic | 0.54 ms |
-| SNAP Ta, 128 atoms, NumPy | energy + forces, analytic | 17.7 ms |
-| PQEq 12-atom periodic H2O, NumPy | energy + forces + stress (`dense` / `cg`) | 5.8 ms / 6.1 ms |
-| QEq NaCl, 1000 atoms, NumPy | Ewald (`dense`) / PME (`minres`, warm) | 124 ms / 22 ms |
+| ReaxFF ethanol, 9 atoms, NumPy | energy + forces, analytic | 0.87 ms (1.74x energy) |
+| ReaxFF ethanol, 243 atoms, NumPy | energy + forces, analytic | 2.70 ms (1.65x energy) |
+| ReaxFF ethanol, 9 atoms, PyTorch | energy + forces, analytic | 2.02 ms |
+| ReaxFF ethanol, 243 atoms, PyTorch | energy + forces, analytic | 3.97 ms |
+| MEAM Cu, 256 atoms, NumPy | energy + forces, analytic (`skin=0.0` / `skin=0.5`) | 2.31 ms (1.61x E) / 9.47 ms |
+| MEAM Cu, 256 atoms, PyTorch / JAX+JIT | energy + forces, analytic (`skin=0.5`) | 10.02 ms / 3.94 ms |
+| Stillinger-Weber Si, 216 atoms, NumPy | energy + forces, analytic (`skin=0.0` / `skin=0.5`) | 0.39 ms / 0.89 ms |
+| Tersoff Si, 216 atoms, NumPy | energy + forces, analytic | 0.75 ms |
+| Vashishta SiC, 64 atoms, NumPy | energy + forces, analytic | 1.56 ms |
+| SNAP Ta, 128 atoms, NumPy / JAX+JIT | energy + forces, analytic | 17.2 ms / 5.8 ms |
+| PQEq 12-atom periodic H2O (6.2 Å cube), NumPy | energy + forces + stress (`dense` / `cg`) | 15.0 ms / 16.5 ms |
+| QEq NaCl, 1000 atoms, NumPy | Ewald (`dense`) / PME (`minres` / `cg`, warm) | 113.7 ms / 24.2 ms / 23.9 ms |
 
 ### Multi-Thousand Atom Systems (2,000–4,096 atoms, NumPy)
 
-Eager NumPy `energy_and_forces()` wall times (float64, Apple M-series CPU,
+Eager NumPy `energy_and_forces()` wall times (float64, Apple M2 CPU,
 `builder="auto"` with `vesin`, warm Verlet cache):
 
 | System | Atoms | Potential | Warm Time (ms) |
 | --- | ---: | --- | ---: |
-| Diamond Si (8×8×8 cubic) | 4,096 | `Tersoff` (`SiC.tersoff`) | 12.1 |
-| Diamond Si (8×8×8 cubic) | 4,096 | `StillingerWeber` (`Si.sw`) | 24.4 |
-| FCC Cu (16×16×16) | 4,096 | `EAM` (`AlCu.eam.alloy`) | 39.3 |
-| Ethanol box (6×6×6) | 1,944 | `ReaxFF` (`ffield.reax.cho`, `auto` CG) | 43.5 |
-| Rocksalt NaCl (10×10×10) | 2,000 | `QEq` (`gaussian`, PME + `minres`) | 51.1 |
-| Bilayer graphene (32×16) | 2,048 | `KolmogorovCrespi` (`CC.KC`) | 81.1 |
-| FCC Cu (16×16×8) | 2,048 | `MEAM` (`library.meam` + `Cu.meam`) | 93.0 |
-| Bilayer graphene (32×16) | 2,048 | `ILP` (`BNCH.ILP`) | 110.1 |
-| BCC Nb (10×10×10 cubic) | 2,000 | `UF3` (`Nb.uf3`) | 125.9 |
-| BCC Ta (10×10×10 cubic) | 2,000 | `SNAP` (`Ta06A`) | 501.8 |
+| Diamond Si (8×8×8 cubic) | 4,096 | `Tersoff` (`SiC.tersoff`) | 10.7 |
+| Ethanol box (6×6×6) | 1,944 | `ReaxFF` (`ffield.reax.cho`, `auto` CSR-CG) | 16.7 |
+| Diamond Si (8×8×8 cubic) | 4,096 | `StillingerWeber` (`Si.sw`) | 19.7 |
+| FCC Cu (16×16×16) | 4,096 | `EAM` (`AlCu.eam.alloy`) | 36.6 |
+| Rocksalt NaCl (10×10×10) | 2,000 | `QEq` (`gaussian`, PME + `minres`, warm) | 48.1 |
+| FCC Cu (16×16×8) | 2,048 | `MEAM` (`library.meam` + `Cu.meam`) | 70.9 |
+| Bilayer graphene (32×16) | 2,048 | `KolmogorovCrespi` (`CC.KC`) | 76.7 |
+| Bilayer graphene (32×16) | 2,048 | `ILP` (`BNCH.ILP`) | 101.6 |
+| BCC Nb (10×10×10 cubic) | 2,000 | `UF3` (`Nb.uf3`) | 116.6 |
+| BCC Ta (10×10×10 cubic) | 2,000 | `SNAP` (`Ta06A`) | 257.6 |
 
-Local Monte Carlo on a 2048-atom Cu cell (one step, NumPy): MEAM 2.5 ms,
-EAM 9.9 ms, EMT 5.0 ms. Below about 500 atoms the moved cluster covers more
+*(Dense periodic ethanol `6×6×6` with `2.5 Å` vacuum runs in 52.4 ms under `auto`
+CSR-CG; a perturbed `1e-4 Å` MD step of 2,000-atom NaCl QEq PME+`minres` with
+`skin=0.5` runs in 123.4 ms.)*
+
+Local Monte Carlo on a 2048-atom Cu cell (one step, NumPy): MEAM 1.78 ms,
+EAM 7.65 ms, EMT 3.35 ms. Below about 500 atoms the moved cluster covers more
 than half of the cell and a step evaluates the whole cell instead.
 
 ### Key Performance Optimizations
 
 - **Automatic compiled backend (`backend="auto"`)**: defaults to JAX + `jit`
   (with 64-bit floats enabled) when available, falling back to PyTorch + `jit`
-  or NumPy. Pair-type models pad edge lists to bucketed lengths so Verlet
-  rebuilds reuse compiled kernels.
+  or NumPy. All 20 auto-JIT models (including `EAM`, `ADP`, `MEAM`, and `SNAP`)
+  compile cleanly under `jax.jit` without silent eager fallback (guarded by
+  `src/tests/test_jit_all_models.py`). Pair-type models (including `SNAP`,
+  `pads_pairs = True`) pad edge lists to bucketed lengths so Verlet rebuilds
+  reuse compiled kernels.
 - **Fast neighbour construction (`builder="auto"`)**: uses `vesin` when
   installed (including mixed-PBC 2D slabs / 1D wires via orthogonal vacuum
   padding, avoiding Python fallback) and falls back to
   `scipy.spatial.KDTree` otherwise. `NeighborCache` checks raw Euclidean
   displacement before invoking `ase.geometry.find_mic`, skipping Minkowski
-  reduction on >99% of MD steps.
+  reduction on >99% of MD steps. `NeighborEdgeList.to_padded` and triplet
+  grouping detect already-sorted edge lists (such as `vesin` output) to skip
+  redundant `argsort` passes.
 - **Core dispatch & scatter-gather**:
-  - `do` calls with plain NumPy arrays (including `einsum`/`stack`/
-    `concatenate` and `like=ndarray` creation ops) skip `autoray` and call
-    cached NumPy implementations directly; Torch native reductions bind
-    `torch.*` once;
-  - `lattice_shift` uses BLAS `matmul` instead of `einsum`;
+  - `do` calls with plain NumPy arrays, scalars and dtypes (including
+    `einsum`/`stack`/`concatenate` and `like=ndarray` creation ops) skip
+    `autoray` and call cached NumPy implementations directly; PyTorch
+    `like=Tensor` creation ops and native reductions bind `torch.*` directly;
+  - `System.from_atoms` caches unique-species mappings across MD, MC, and
+    optimisation steps, and stores a static Python boolean `System.has_pbc` so
+    `pair_view` skips periodic shifts on non-periodic clusters with zero
+    TorchDynamo graph breaks;
+  - `lattice_shift` and single-graph `PairView.virial` use BLAS `matmul`
+    instead of `einsum`;
   - `_numpy_segment_sum` uses single-pass C `np.add.reduceat` for sorted
     multi-column segment IDs (such as neighbor-list source indices),
-    avoiding `(E, C)` transpose copies and per-column `bincount` loops.
+    avoiding `(E, C)` transpose copies and per-column `bincount` loops;
+  - centralized `active_indices` compacts active pairs, triplets, and
+    quadruplets on both eager NumPy and eager PyTorch (while preserving static
+    shapes under JAX/autograd/`torch.func`/`torch.compile` and keeping empty
+    autograd graphs intact during training).
 - **UF3 three-body kernel**:
   - zero-gather interior cubic B-spline fast path on eager NumPy (only
     boundary intervals gather from the transposed 5-case monomial table);
   - active-triplet (`r < cutoff3`) and active-edge filtering on non-padded
-    eager paths, plus edge-basis reuse when radial knots are shared;
+    eager paths, plus edge-basis and radial-derivative reuse when radial knots
+    are shared;
   - pre-packed 1D `(R * s1 * s2 * s3, 16, 4)` cell table cached across calls
     on immutable `UF3` models, with cache-blocked (16k-triplet) fused
     contractions on large systems so blocks stay in L2/L3 cache.
 - **Many-body & interlayer kernels (SW, Tersoff, Vashishta, MEAM, SNAP, ILP/KC)**:
-  - SW, Tersoff, Vashishta, SNAP, and ReaxFF compact active pairs/triplets
-    on eager NumPy before radial/angular math, eliminating Verlet-skin
-    second-shell waste;
-  - MEAM compresses symmetric `tensor2` (9 → 6) and `tensor3` (27 → 10),
-    computes triplet `r12` without `(T, 3)` temporaries, compacts screening
-    triplets inside the ellipse (`ebound`), and merges screening gradients
-    into one active pass;
-  - SNAP replaces `einsum` bispectrum contractions with BLAS `matmul`
-    (sharing CG contractions across real/imaginary parts) and uses
-    zero-concatenate slice-based 4D hyperspherical `U` recursions on NumPy;
+  - SW, Tersoff, Vashishta, SNAP, ILP/KC, and ReaxFF compact active
+    pairs/triplets on eager NumPy and eager PyTorch via `active_indices` before
+    radial/angular math, eliminating Verlet-skin second-shell waste during both
+    inference and `TorchModel` training; SW uses an integer-power fast path for
+    standard `p=4, q=0`, and Tersoff short-circuits single-species gathers and
+    reuses `sin(theta)`;
+  - MEAM compacts active edges (`fc > 0`) before density/pair evaluation,
+    separates pure-element vs alloy pair-reference lookups, compresses
+    symmetric `tensor2` (9 → 6) and `tensor3` (27 → 10), computes triplet `r12`
+    without `(T, 3)` temporaries, compacts screening triplets inside the
+    ellipse (`ebound`) on eager NumPy and PyTorch, and merges screening
+    gradients into one active pass;
+  - SNAP uses SU(2) `compute_yi` adjoint contraction (computing the per-atom
+    bispectrum gradient `Y` directly instead of backpropagating per-element `Z`,
+    halving 2,000-atom runtime and cutting JAX+JIT Ta 128 by 4.4x), half-column
+    `Z` compression (`m >= 0`), BLAS `matmul` CG contractions, and
+    zero-concatenate slice-based 4D hyperspherical `U` recursions across all
+    backends;
   - ILP and KC split the cached neighbor table into interlayer pairs and
     compact intralayer normal pairs (~3N edges), halving `pair_view` work,
     and use scalar parameters for single-species systems.
-- **Pairwise, EAM & EMT kernels**:
+- **Pairwise, EAM, ADP & EMT kernels**:
   - pairwise forms fuse `energy_and_derivative`, pre-mix parameters and
     cutoff shifts on `(S, S)` species grids, and cache per-element tables;
   - EAM shares radial spline segment lookups across `rphi`, `density_j`, and
     `density_slope_i`, short-circuits single-element density slopes, and
-    caches `EAMTorch` tridiagonal Green's function kernels;
+    caches `EAMTorch` tridiagonal Green's function kernels; ADP exploits
+    symmetry of the quadrupole tensor to compute only its 6 unique components;
   - EMT short-circuits single-species pair/density exponentials and checks
     neighbour presence directly from `sigma1 > 0`.
 - **Electrostatics (Ewald, Smooth PME & PQEq)**:
@@ -875,24 +920,27 @@ than half of the cell and a step evaluates the whole cell instead.
     reciprocal Gram matrix, caches the reciprocal structure across energy and
     derivative passes, and skips k-space mesh construction in `pair_cutoff`;
   - `solver_method="dense"` uses Cholesky + Schur complement on SPD matrices
-    (falling back to symmetric indefinite `assume_a="sym"` solve); `"cg"`
-    and bordered `"minres"` use SciPy CSR SpMV for real-space matvecs on
-    NumPy and warm-start with `||rhs||`-scaled tolerances;
+    (falling back to symmetric indefinite `assume_a="sym"` solve); `"cg"` and
+    `"minres"` run a single projected Jacobi-preconditioned solve on the
+    zero-sum subspace using SciPy CSR SpMV for real-space matvecs on NumPy
+    (warm-started with `||rhs||`-scaled tolerances) and differentiable
+    `jax.lax.custom_linear_solve` on JAX;
   - `solver="pme"` (`PMESolver`, auto-selected for `N >= pme_threshold` with
-    iterative solvers) computes the reciprocal sum in $O(N \log N)$ via cubic
-    cardinal B-spline spreading, 3D `rfftn`/`irfftn`, and separable force
-    contractions;
+    iterative solvers) computes the reciprocal sum in $O(N \log N)$ via
+    vectorized 64-point cubic cardinal B-spline spreading, 3D `rfftn`/`irfftn`,
+    and separable force contractions;
   - PQEq checks shell displacements directly against the cached Verlet
     reference (avoiding `ase.Atoms` construction on L-BFGS trials), uses
     Cholesky + Schur complement in `dense` mode and unconstrained-response
     warm starts in `cg` mode, fuses core forces and stress, and evaluates
     `total_energy` matrix-free.
 - **ReaxFF**:
-  - compacts active angle, torsion, hydrogen-bond, and VdW rows on eager
-    NumPy, halves VdW `exp()` and power calls, supports `solver_method="auto"`
-    ($O(N)$ matrix-free CG above `cg_threshold` and Cholesky factor reuse
-    under `charge_response="relaxed"`), and batches `ReaxFFTorch` parameter
-    scatters per section.
+  - compacts active angle, torsion, hydrogen-bond, and VdW rows on eager NumPy
+    and eager PyTorch, halves VdW `exp()` and power calls, uses
+    `solver_method="auto"` ($O(N)$ SciPy-CSR matrix-free CG with `||rhs||`-scaled
+    tolerance at `N >= cg_threshold=1536` and Cholesky factor reuse under
+    `charge_response="relaxed"`), and batches `ReaxFFTorch` parameter scatters
+    per section.
 
 For molecular dynamics, the default `backend="auto"` (JAX + `jit`, or PyTorch
 + `jit` on GPU) gives the best throughput; pass `backend="numpy"` for short

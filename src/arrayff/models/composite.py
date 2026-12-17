@@ -104,6 +104,7 @@ class CompositePotential(PotentialBase):
         )
         self._shared: NeighborCache | None = None
         self._views: dict[int, Neighbors] = {}
+        self._views_reach: dict[int, float] = {}
         self._views_version = -1
 
     def __len__(self) -> int:
@@ -134,16 +135,19 @@ class CompositePotential(PotentialBase):
                 f"Unsupported properties for composite: {sorted(unsupported)}"
             )
         component_props = tuple(
-            dict.fromkeys(("energy", *(p for p in props if p != "charges")))
+            dict.fromkeys(p for p in props if p != "charges")
         )
-        results = []
+        results: list[dict[str, Any]] = []
         shared = [c for c in self.components if _shares_neighbor_table(c)]
-        use_shared = len(shared) >= 2
+        use_shared = len(shared) >= 2 and bool(component_props)
         table = self._shared_table(atoms, shared) if use_shared else None
         for component in self.components:
             wanted = component_props
             if "charges" in props and component is self._charge_component:
                 wanted = component_props + ("charges",)
+            if not wanted:
+                results.append({})
+                continue
             if table is not None and component in shared:
                 view = self._component_view(component, atoms, table)
                 results.append(
@@ -157,9 +161,9 @@ class CompositePotential(PotentialBase):
                         atoms, properties=wanted, method=method
                     )
                 )
-        out: dict[str, Any] = {
-            "energy": float(sum(result["energy"] for result in results))
-        }
+        out: dict[str, Any] = {}
+        if "energy" in props:
+            out["energy"] = float(sum(result["energy"] for result in results))
         if "forces" in props:
             out["forces"] = np.sum(
                 [result["forces"] for result in results], axis=0
@@ -205,6 +209,7 @@ class CompositePotential(PotentialBase):
         if self._views_version != self._shared.version:
             # Rebuilt, or image shifts were fixed in place after a wrap.
             self._views.clear()
+            self._views_reach.clear()
             self._views_version = self._shared.version
         return table
 
@@ -217,11 +222,11 @@ class CompositePotential(PotentialBase):
         component, the same Verlet margin its own cache would use, so a
         view stays valid for as long as the shared table is reused.
         """
+        reach = float(component._cutoff_for(atoms)) + float(component.skin)
         key = id(component)
         cached = self._views.get(key)
-        if cached is not None:
+        if cached is not None and self._views_reach.get(key) == reach:
             return cached
-        reach = float(component._cutoff_for(atoms)) + float(component.skin)
         sys_np = System.from_atoms(atoms)
         view = table.within(reach, sys_np)
         pairs = view.pairs
@@ -238,12 +243,14 @@ class CompositePotential(PotentialBase):
         view = dc.replace(view, pairs=pairs)
         view = component._extend_neighbors(sys_np, view)
         self._views[key] = view
+        self._views_reach[key] = reach
         return view
 
     def clear_cache(self) -> None:
         if self._shared is not None:
             self._shared.clear()
         self._views.clear()
+        self._views_reach.clear()
         for component in self.components:
             component.clear_cache()
 

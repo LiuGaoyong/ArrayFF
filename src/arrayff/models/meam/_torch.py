@@ -19,6 +19,7 @@ from torch import nn
 
 from arrayff.io.meam_library import MEAMElement, MEAMFile
 from arrayff.models._torch import TorchPotential
+from arrayff.models.meam._reference import _lattice_spec
 from arrayff.models.meam.meam import _CMAX, _CMIN, MEAM, _nearest_factor
 
 __all__ = ["MEAMTorch", "TRAINABLE"]
@@ -39,6 +40,19 @@ TRAINABLE = (
 _POSITIVE = ("alpha", "esub", "asub", "re", "rozero")
 
 
+def _screen_2nn_torch(
+    cref: float, nscr: int, cmin: torch.Tensor, cmax: torch.Tensor
+) -> torch.Tensor:
+    """Differentiable reference-crystal 2NN screening factor ``S_2nn``."""
+    if nscr <= 0:
+        return cmin * 0.0
+    x = torch.clamp((cref - cmin) / (cmax - cmin), 0.0, 1.0)
+    tail = 1.0 - x
+    inner = 1.0 - tail * tail * tail * tail
+    s = inner * inner
+    return s**nscr
+
+
 class MEAMTorch(MEAM, TorchPotential):
     """MEAM as an ``nn.Module`` with trainable library parameters.
 
@@ -54,6 +68,8 @@ class MEAMTorch(MEAM, TorchPotential):
         not require gradients.  ``ibar``, ``Z`` and the reference lattice
         stay fixed.
     """
+
+    _t0: torch.Tensor
 
     def __init__(
         self,
@@ -89,22 +105,55 @@ class MEAMTorch(MEAM, TorchPotential):
         found = [self.library[name] for name in self.element_names]
         size = len(found)
         values: dict[str, np.ndarray] = {
-            "alpha": np.array([e.alpha for e in found]),
+            "alpha": np.array(
+                [
+                    float(
+                        self._lookup_pair(self.file.alpha_pair, s, s, e.alpha)
+                    )
+                    for s, e in enumerate(found)
+                ]
+            ),
             "beta": np.array([e.beta for e in found], dtype=float),
             "t": np.array([e.t[1:] for e in found], dtype=float),
-            "esub": np.array([e.esub for e in found]),
+            "esub": np.array(
+                [
+                    float(self._lookup_pair(self.file.ec, s, s, e.esub))
+                    for s, e in enumerate(found)
+                ]
+            ),
             "asub": np.array([e.asub for e in found]),
             "re": np.array(
-                [e.alat * _nearest_factor(e.lattice) for e in found]
+                [
+                    float(
+                        self._lookup_pair(
+                            self.file.re,
+                            s,
+                            s,
+                            e.alat * _nearest_factor(e.lattice),
+                        )
+                    )
+                    for s, e in enumerate(found)
+                ]
             ),
-            "rozero": np.array([e.rozero for e in found]),
+            "rozero": np.array(
+                [
+                    float(self.file.rho0.get(s, e.rozero))
+                    for s, e in enumerate(found)
+                ]
+            ),
         }
         cmin = np.full((size, size, size), _CMIN)
         cmax = np.full((size, size, size), _CMAX)
         for (lo, hi, c), value in self.file.cmin.items():
-            cmin[lo, hi, c] = value
+            a, b = (lo, hi) if lo <= hi else (hi, lo)
+            if 0 <= a < size and 0 <= b < size and 0 <= c < size:
+                cmin[a, b, c] = value
+                cmin[b, a, c] = value
         for (lo, hi, c), value in self.file.cmax.items():
-            cmax[lo, hi, c] = value
+            a, b = (lo, hi) if lo <= hi else (hi, lo)
+            if 0 <= a < size and 0 <= b < size and 0 <= c < size:
+                cmax[a, b, c] = value
+                cmax[b, a, c] = value
         if np.any(cmax <= cmin):
             raise ValueError("MEAM Cmax must exceed Cmin")
         values["cmin"] = cmin
@@ -146,6 +195,7 @@ class MEAMTorch(MEAM, TorchPotential):
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
         params = dict(MEAM.element_parameters(self, elements))
         slots = [self._slot_of(int(z)) for z in elements]
+        size = len(slots)
         index = torch.as_tensor(slots, device=self._placement.device)
         for name in ("alpha", "beta", "esub", "asub", "re", "rozero"):
             params[name] = self._value(name)[index]
@@ -154,8 +204,100 @@ class MEAMTorch(MEAM, TorchPotential):
         b = index[None, :, None]
         c = index[None, None, :]
         lo, hi = torch.minimum(a, b), torch.maximum(a, b)
-        params["cmin"] = self._value("cmin")[lo, hi, c]
-        params["cmax"] = self._value("cmax")[lo, hi, c]
+        cmin_t = self._value("cmin")[lo, hi, c]
+        cmax_t = self._value("cmax")[lo, hi, c]
+        params["cmin"] = cmin_t
+        params["cmax"] = cmax_t
+        over = cmax_t > 2.0
+        safe_den = torch.where(
+            over, 4.0 * (cmax_t - 1.0), torch.ones_like(cmax_t)
+        )
+        params["ebound"] = torch.where(
+            over, cmax_t * cmax_t / safe_den, torch.ones_like(cmax_t)
+        )
+        found = [self.library[self.element_names[s]] for s in slots]
+        specs = [_lattice_spec(e.lattice) for e in found]
+        if params["has_nn2"]:
+            s2nn_list: list[torch.Tensor] = []
+            for i in range(size):
+                if int(self._lookup_pair(self.file.nn2, slots[i], slots[i], 0)):
+                    s2nn_list.append(
+                        _screen_2nn_torch(
+                            specs[i].cref,
+                            specs[i].nscr,
+                            cmin_t[i, i, i],
+                            cmax_t[i, i, i],
+                        )
+                    )
+                else:
+                    s2nn_list.append(cmin_t[i, i, i] * 0.0)
+            s2nn_t = torch.stack(s2nn_list)
+            params["s2nn"] = s2nn_t
+            if params["has_alloy_pairs"]:
+                rows_a: list[torch.Tensor] = []
+                rows_b: list[torch.Tensor] = []
+                for i in range(size):
+                    row_a: list[torch.Tensor] = []
+                    row_b: list[torch.Tensor] = []
+                    for j in range(size):
+                        if i == j:
+                            row_a.append(s2nn_t[i])
+                            row_b.append(s2nn_t[i])
+                        else:
+                            sa, sb = slots[i], slots[j]
+                            if int(self._lookup_pair(self.file.nn2, sa, sb, 0)):
+                                lat_ab = str(
+                                    self._lookup_pair(
+                                        self.file.lattce,
+                                        sa,
+                                        sb,
+                                        found[i].lattice,
+                                    )
+                                )
+                                sp = _lattice_spec(lat_ab)
+                                row_a.append(
+                                    _screen_2nn_torch(
+                                        sp.cref,
+                                        sp.nscr,
+                                        cmin_t[i, i, j],
+                                        cmax_t[i, i, j],
+                                    )
+                                )
+                                row_b.append(
+                                    _screen_2nn_torch(
+                                        sp.cref,
+                                        sp.nscr,
+                                        cmin_t[j, j, i],
+                                        cmax_t[j, j, i],
+                                    )
+                                )
+                            else:
+                                zero = cmin_t[i, i, j] * 0.0
+                                row_a.append(zero)
+                                row_b.append(zero)
+                    rows_a.append(torch.stack(row_a))
+                    rows_b.append(torch.stack(row_b))
+                params["pair_s2_a"] = torch.stack(rows_a)
+                params["pair_s2_b"] = torch.stack(rows_b)
+        if params["has_alloy_pairs"]:
+            for key, live, override in (
+                ("pair_re", params["re"], self.file.re),
+                ("pair_alpha", params["alpha"], self.file.alpha_pair),
+                ("pair_ec", params["esub"], self.file.ec),
+            ):
+                base_mat = params[key]
+                avg = 0.5 * (live[:, None] + live[None, :])
+                fixed = torch.zeros(
+                    (size, size), dtype=torch.bool, device=live.device
+                )
+                for i in range(size):
+                    for j in range(size):
+                        if i != j and (
+                            (slots[i], slots[j]) in override
+                            or (slots[j], slots[i]) in override
+                        ):
+                            fixed[i, j] = True
+                params[key] = torch.where(fixed, base_mat, avg)
         return params
 
     # -- export ----------------------------------------------------------------
@@ -187,10 +329,46 @@ class MEAMTorch(MEAM, TorchPotential):
         size = len(self.element_names)
         cmin = self._value("cmin").detach().cpu().numpy()
         cmax = self._value("cmax").detach().cpu().numpy()
-        file = dc.replace(self.file, cmin=dict(), cmax=dict())
+        file = dc.replace(
+            self.file,
+            cmin=dict(),
+            cmax=dict(),
+            re={k: v for k, v in self.file.re.items() if k[0] != k[1]},
+            ec={k: v for k, v in self.file.ec.items() if k[0] != k[1]},
+            alpha_pair={
+                k: v for k, v in self.file.alpha_pair.items() if k[0] != k[1]
+            },
+            rho0={},
+        )
         for lo in range(size):
             for hi in range(lo, size):
                 for c in range(size):
                     file.cmin[(lo, hi, c)] = float(cmin[lo, hi, c])
                     file.cmax[(lo, hi, c)] = float(cmax[lo, hi, c])
         return library, file
+
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> MEAM:
+        """Plain :class:`MEAM` holding the current trained parameters."""
+        library, file = self.as_parameters()
+        options: dict[str, Any] = {
+            "backend": backend,
+            "dtype": dtype,
+            "device": device,
+            "builder": self.builder,
+            "skin": self.skin,
+            "element_map": self._element_map,
+        }
+        options.update(kwargs)
+        return MEAM(
+            library,
+            file,
+            elements=self.element_names,
+            **options,
+        )

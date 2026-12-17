@@ -101,9 +101,7 @@ class ADP(Potential[dict[str, Any]]):
             "rphi": self._to_backend(spline_coefficients(rphi, dr)),
             "u": self._to_backend(spline_coefficients(u_arr, dr)),
             "w": self._to_backend(spline_coefficients(w_arr, dr)),
-            "nr": self.table.nr,
             "dr": dr,
-            "nrho": self.table.nrho,
             "drho": drho,
         }
         self._param_cache[key] = out

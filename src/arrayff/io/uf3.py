@@ -96,7 +96,9 @@ def read_uf3_lammps(path: str | pathlib.Path) -> UF3Parameters:
     """Read a LAMMPS ``pair_style uf3`` potential file."""
     lines = [
         line.strip()
-        for line in pathlib.Path(path).read_text().splitlines()
+        for line in pathlib.Path(path)
+        .read_text(encoding="utf-8", errors="replace")
+        .splitlines()
         if line.strip()
     ]
     twobody: dict = {}
@@ -214,7 +216,9 @@ def write_uf3_lammps(
 # -- JSON ------------------------------------------------------------------
 def read_uf3_json(path: str | pathlib.Path) -> UF3Parameters:
     """Read the JSON form written by :func:`write_uf3_json`."""
-    data = json.loads(pathlib.Path(path).read_text())
+    data = json.loads(
+        pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+    )
     twobody = {
         tuple(key.split("-")): (
             np.asarray(value["knots"], dtype=float),

@@ -7,6 +7,7 @@ Wolf (``coul/wolf``) and Damped Shifted Force (``coul/dsf``) forms.
 
 from __future__ import annotations
 
+import dataclasses as dc
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -18,15 +19,19 @@ from arrayff.core.dispatch import do
 from arrayff.core.exceptions import ScopeError
 from arrayff.core.system import System, graph_sum, graph_volume
 from arrayff.models.base import Capabilities, Potential
+from arrayff.models.electrostatics._routing import (
+    all_pairs_table,
+    build_electrostatics_table,
+    select_solver,
+    solver_from_neighbors,
+)
 from arrayff.models.electrostatics.kernels import KE, PointKernel
 from arrayff.models.electrostatics.solvers import (
     CoulombSolver,
     DirectSolver,
     EwaldSolver,
-    PMELattice,
     PMESolver,
 )
-from arrayff.neighbors._table import NeighborEdgeList
 from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import pair_view
 
@@ -92,6 +97,7 @@ class Coulomb(Potential[dict[str, Any]]):
         method: str = "auto",
         skin: float = 0.0,
         builder: str = "auto",
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         if not isinstance(solver, CoulombSolver) and solver not in _SOLVERS:
             raise ValueError(
@@ -112,6 +118,7 @@ class Coulomb(Potential[dict[str, Any]]):
             jit=jit,
             method=method,
             layout="edges",
+            element_map=element_map,
         )
         self.element_charges: dict[int, float] | None = (
             {int(k): float(v) for k, v in charges.items()}
@@ -129,95 +136,60 @@ class Coulomb(Potential[dict[str, Any]]):
         )
         self._direct = DirectSolver()
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
+        if self._is_short_range():
+            self.capabilities = dc.replace(
+                self.capabilities, per_atom_energy=True, batched=True
+            )
 
     # -- solver & neighbour handling -----------------------------------------
     def _is_short_range(self) -> bool:
         return isinstance(self.solver, str) and self.solver in ("wolf", "dsf")
 
     def _solver_for_atoms(self, atoms: Atoms) -> CoulombSolver:
-        pbc = np.asarray(atoms.pbc, dtype=bool)
-        if pbc.any() and not pbc.all():
-            raise NotImplementedError(
-                f"{type(self).__name__} supports fully periodic or "
-                f"non-periodic systems only; got pbc={pbc.tolist()}"
-            )
-        if pbc.all() and atoms.cell.rank != 3:
-            raise ValueError("a periodic system needs a full 3D cell")
-        if isinstance(self.solver, CoulombSolver):
-            return self.solver
-        if self.solver == "direct":
-            return self._direct
-        if self.solver == "ewald":
-            return self._ewald
-        if self.solver == "pme":
-            return self._pme
-        if pbc.all():
-            if len(atoms) >= self.pme_threshold:
-                return self._pme
-            return self._ewald
-        return self._direct
+        return select_solver(
+            atoms,
+            owner_name=type(self).__name__,
+            solver=self.solver,
+            direct=self._direct,
+            ewald=self._ewald,
+            pme=self._pme,
+            allow_pme=True,
+            pme_threshold=self.pme_threshold,
+        )
 
     def _solver_from(self, nbrs: Neighbors) -> CoulombSolver:
-        if isinstance(self.solver, CoulombSolver):
-            return self.solver
-        if isinstance(nbrs.reciprocal, PMELattice):
-            return self._pme
-        return self._direct if nbrs.reciprocal is None else self._ewald
-
-    def _all_pairs(self, atoms: Atoms) -> NeighborEdgeList:
-        n = len(atoms)
-        source, target = np.nonzero(~np.eye(n, dtype=bool))
-        zeros = np.zeros(len(source), dtype=np.int64)
-        table = NeighborEdgeList(
-            source=source.astype(np.int64),
-            target=target.astype(np.int64),
-            shift_x=zeros,
-            shift_y=zeros.copy(),
-            shift_z=zeros.copy(),
+        return solver_from_neighbors(
+            nbrs,
+            solver=self.solver,
+            direct=self._direct,
+            ewald=self._ewald,
+            pme=self._pme,
         )
-        return table.to_backend(self.backend, device=self.device)
+
+    def _all_pairs(self, atoms: Atoms):
+        return all_pairs_table(
+            atoms, backend=self.backend, device=self.device
+        )
 
     def _table(self, atoms: Atoms) -> Neighbors:
         if self._is_short_range():
             return super()._table(atoms)
         solver = self._solver_for_atoms(atoms)
-        cutoff = solver.pair_cutoff(atoms, self.kernel)
-
-        def build(radius: float) -> Neighbors:
-            reciprocal = solver.prepare(atoms, self.kernel)
-            if cutoff is None:
-                pairs = self._all_pairs(atoms)
-            else:
-                pairs = NeighborEdgeList.from_ase(
-                    atoms,
-                    radius,
-                    backend=self.backend,
-                    builder=self.builder,
-                    device=self.device,
-                )
-            if isinstance(reciprocal, PMELattice):
-                reciprocal = PMELattice(
-                    kvectors=self._to_backend(reciprocal.kvectors),
-                    alpha=reciprocal.alpha,
-                    mesh=reciprocal.mesh,
-                    b_mod=self._to_backend(reciprocal.b_mod),
-                    rfft_mult=self._to_backend(reciprocal.rfft_mult),
-                )
-            elif reciprocal is not None:
-                reciprocal = type(reciprocal)(
-                    kvectors=self._to_backend(reciprocal.kvectors),
-                    alpha=reciprocal.alpha,
-                )
-            return Neighbors(pairs=pairs, reciprocal=reciprocal)
-
-        return self._neighbors.get(
-            atoms,
-            np.inf if cutoff is None else cutoff,
-            build,
-            self._table_options() + (solver.name,),
-        )
+        return build_electrostatics_table(self, atoms, solver, self.kernel)
 
     def _batch_context(self, atoms_list: Sequence[Atoms]):
+        if self._is_short_range():
+            system, nbrs, params = super()._batch_context(atoms_list)
+            if self.element_charges is None:
+                q_init = np.concatenate(
+                    [
+                        np.asarray(a.get_initial_charges(), dtype=float)
+                        for a in atoms_list
+                    ]
+                )
+                params = dict(params)
+                params["atom_charges"] = self._to_backend(q_init)
+            return system, nbrs, params
         raise ScopeError(
             f"{type(self).__name__} evaluates one structure at a time"
         )
@@ -240,13 +212,14 @@ class Coulomb(Potential[dict[str, Any]]):
         cached = self._param_cache.get(key)
         if cached is not None:
             return cached
+        mapped = self._map_elements(elements)
         missing = [
-            int(z) for z in elements if int(z) not in self.element_charges
+            int(z) for z in mapped if int(z) not in self.element_charges
         ]
         if missing:
             raise KeyError(f"Missing Coulomb charges for Z={missing}")
         arr = np.array(
-            [self.element_charges[int(z)] for z in elements], dtype=float
+            [self.element_charges[int(z)] for z in mapped], dtype=float
         )
         out = {"species_charges": self._to_backend(arr)}
         self._param_cache[key] = out
@@ -333,7 +306,9 @@ class Coulomb(Potential[dict[str, Any]]):
             raise ScopeError("Coulomb Ewald/PME/direct is not batched")
         q = self._atom_charges(system, params)
         solver = self._solver_from(nbrs)
-        view, phi, _ = solver.real_space(system, nbrs, self.kernel, params)
+        view, phi, _ = solver.real_space(
+            system, nbrs, self.kernel, params, with_derivative=False
+        )
         j_mv, _, _ = solver.operator(view, phi, system, nbrs)
         energy = 0.5 * self.ke * do("sum", q * j_mv(q))
         return do("reshape", energy, (1,))
@@ -372,7 +347,15 @@ class Coulomb(Potential[dict[str, Any]]):
         if want == ("charges",):
             return {"charges": q}
         solver = self._solver_from(nbrs)
-        view, phi, dphi = solver.real_space(system, nbrs, self.kernel, params)
+        want_forces = "forces" in want
+        want_stress = "stress" in want
+        view, phi, dphi = solver.real_space(
+            system,
+            nbrs,
+            self.kernel,
+            params,
+            with_derivative=want_forces or want_stress,
+        )
         j_mv, _, structure = solver.operator(view, phi, system, nbrs)
         out = {}
         if "energy" in want:
@@ -380,8 +363,6 @@ class Coulomb(Potential[dict[str, Any]]):
             out["energy"] = do("reshape", energy, (1,))
         if "charges" in want:
             out["charges"] = q
-        want_forces = "forces" in want
-        want_stress = "stress" in want
         if not (want_forces or want_stress):
             return out
         pos_r = view.r > 0.0

@@ -5,6 +5,8 @@ from __future__ import annotations
 import dataclasses as dc
 import pathlib
 
+from arrayff.io._text import nonempty_comment_rows
+
 __all__ = [
     "ILPEntry",
     "ILPParameters",
@@ -104,19 +106,9 @@ class ILPParameters:
         raise KeyError(f"Missing ILP entry for ({el1}, {el2})")
 
 
-def _nonempty_lines(path: str | pathlib.Path) -> list[list[str]]:
-    rows: list[list[str]] = []
-    text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if line:
-            rows.append(line.split())
-    return rows
-
-
 def read_kc(path: str | pathlib.Path) -> KCParameters:
     """Read a LAMMPS ``.KC`` or ``.KC-full`` file (11 or 12 columns)."""
-    rows = _nonempty_lines(path)
+    rows = nonempty_comment_rows(path)
     if not rows:
         raise ValueError(f"{path}: empty KC file")
     entries: dict[tuple[str, str], KCEntry] = {}
@@ -179,7 +171,7 @@ def write_kc(
 
 def read_ilp(path: str | pathlib.Path) -> ILPParameters:
     """Read a LAMMPS ``.ILP`` file (13 columns per row)."""
-    rows = _nonempty_lines(path)
+    rows = nonempty_comment_rows(path)
     if not rows:
         raise ValueError(f"{path}: empty ILP file")
     entries: dict[tuple[str, str], ILPEntry] = {}

@@ -62,6 +62,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     train.add_argument("--grad-clip", type=float)
     train.add_argument("--device")
+    train.add_argument("--dtype", choices=("float64", "float32"))
     train.add_argument("--out", help="output directory (default: run)")
     train.add_argument(
         "--export",
@@ -84,10 +85,12 @@ def _parser() -> argparse.ArgumentParser:
     evaluate.add_argument("checkpoint")
     evaluate.add_argument("--data", required=True)
     evaluate.add_argument("--batch-size", type=int)
+    evaluate.add_argument("--device")
     evaluate.add_argument("--json", help="also write the metrics to this file")
 
     export = commands.add_parser("export", help="write trained parameters")
     export.add_argument("checkpoint")
+    export.add_argument("--device")
     export.add_argument(
         "--out",
         required=True,
@@ -138,6 +141,7 @@ def _train(args: argparse.Namespace) -> int:
         "train.scheduler": args.scheduler,
         "train.grad_clip": args.grad_clip,
         "train.device": args.device,
+        "train.dtype": args.dtype,
         "output.dir": args.out,
         "output.export": args.export,
     }
@@ -154,10 +158,18 @@ def _evaluate(args: argparse.Namespace) -> int:
         model_from_checkpoint,
     )
 
-    model, checkpoint = model_from_checkpoint(args.checkpoint)
+    model, checkpoint = model_from_checkpoint(
+        args.checkpoint, device=args.device
+    )
     config = checkpoint["config"]
     structures = load_structures(args.data, config["data"])
-    size = args.batch_size or int(config["train"]["batch_size"])
+    size = (
+        int(config["train"]["batch_size"])
+        if args.batch_size is None
+        else int(args.batch_size)
+    )
+    if size < 1:
+        raise ValueError("batch_size must be at least 1")
     metrics = evaluate_model(model, structures, config["loss"], size)
     text = json.dumps(metrics, indent=1)
     print(text)
@@ -171,7 +183,7 @@ def _export(args: argparse.Namespace) -> int:
     from arrayff.io.export import export
     from arrayff.train import model_from_checkpoint
 
-    model, _ = model_from_checkpoint(args.checkpoint)
+    model, _ = model_from_checkpoint(args.checkpoint, device=args.device)
     for path in export(model, _export_path(args.out)):
         print(path)
     return 0
@@ -184,7 +196,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         _require_torch()
         return commands[args.command](args)
-    except (ArrayFFError, ValueError, KeyError, FileNotFoundError) as exc:
+    except (
+        ArrayFFError,
+        ValueError,
+        TypeError,
+        KeyError,
+        FileNotFoundError,
+    ) as exc:
         print(f"arrayff {args.command}: error: {exc}", file=sys.stderr)
         return 2
 

@@ -6,7 +6,6 @@ import pathlib
 
 import numpy as np
 import pytest
-import torch
 from _lammps_snapshot import (
     assert_frames_match,
     load_snapshot,
@@ -21,7 +20,6 @@ from arrayff import build_potential
 from arrayff.data import resolve_potential
 from arrayff.io.export import export
 from arrayff.models.snap import SNAP
-from arrayff.models.snap._torch import SNAPTorch
 from arrayff.models.snap.fit import ridge_fit, template
 
 
@@ -44,6 +42,7 @@ def _rattled(symbol: str, crystal: str, a: float, seed: int = 42) -> Atoms:
 def test_snap_analytic_vs_autodiff(
     name: str, atoms_args: tuple[str, str, float]
 ) -> None:
+    pytest.importorskip("autograd")
     atoms = _rattled(*atoms_args)
     pot = SNAP(name, backend="numpy")
     res_a = pot.evaluate(
@@ -66,6 +65,9 @@ def test_snap_analytic_vs_autodiff(
 
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
 def test_snap_backends(backend: str) -> None:
+    if backend != "numpy":
+        pytest.importorskip(backend)
+        pytest.importorskip("autoray")
     atoms = _rattled("Cu", "fcc", 3.61)
     ref = SNAP("Cu_Zuo_JPCA2020", backend="numpy")
     pot = build_potential("snap", coeff="Cu_Zuo_JPCA2020", backend=backend)
@@ -132,6 +134,9 @@ def test_snap_ridge_fit() -> None:
 
 
 def test_snap_torch_gradients_and_export(tmp_path: pathlib.Path) -> None:
+    torch = pytest.importorskip("torch")
+    from arrayff.models.snap._torch import SNAPTorch
+
     atoms = _rattled("Si", "diamond", 5.43)
     mod = SNAPTorch("Si_Zuo_JPCA2020.quadratic")
     e = mod.energy_tensor(atoms)

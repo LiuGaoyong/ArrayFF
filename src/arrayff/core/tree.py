@@ -11,7 +11,6 @@ static: they are stored in the tree definition and enter the cache key.
 from __future__ import annotations
 
 import dataclasses as dc
-from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -27,9 +26,9 @@ def static_field(**kwargs: Any) -> Any:
 
 
 def _is_leaf(value: Any) -> bool:
-    if isinstance(value, bool):
+    if isinstance(value, (bool, int)):
         return False
-    if isinstance(value, (int, float, np.ndarray, np.generic)):
+    if isinstance(value, (float, np.ndarray, np.generic)):
         return True
     return hasattr(value, "shape") and hasattr(value, "dtype")
 
@@ -139,7 +138,10 @@ def _build(node: tuple, leaves: Any) -> Any:
     if kind == "static":
         return node[1]
     if kind == "dict":
-        return {k: _build(child, leaves) for k, child in zip(node[1], node[2])}
+        return {
+            k: _build(child, leaves)
+            for k, child in zip(node[1], node[2], strict=True)
+        }
     if kind == "seq":
         return node[1](_build(child, leaves) for child in node[2])
     cls, parts = node[1], node[2]
@@ -176,9 +178,3 @@ def signature(leaves: list[Any] | tuple[Any, ...]) -> tuple:
         )
         for a in leaves
     )
-
-
-def map_leaves(fn: Callable[[Any], Any], value: Any) -> Any:
-    """Apply ``fn`` to every leaf of ``value``."""
-    leaves, treedef = flatten(value)
-    return treedef.unflatten([fn(leaf) for leaf in leaves])

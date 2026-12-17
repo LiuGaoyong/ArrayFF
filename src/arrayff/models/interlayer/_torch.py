@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from ase.data import chemical_symbols
 from torch import nn
 
 from arrayff.io.interlayer import (
@@ -27,6 +26,8 @@ __all__ = ["ILPTorch", "KCTorch"]
 
 class KCTorch(KolmogorovCrespi, TorchPotential):
     """Trainable Kolmogorov-Crespi potential (trains ``C0, C2, C4, C, A``)."""
+
+    parameters = nn.Module.parameters  # type: ignore[assignment]
 
     def __init__(
         self,
@@ -58,13 +59,9 @@ class KCTorch(KolmogorovCrespi, TorchPotential):
             skin=skin,
             element_map=element_map,
         )
-        syms = list(self.parameters.elements)
+        syms = list(self._potential_params.elements)
         self._param_symbols = syms
-        base = KolmogorovCrespi.element_parameters(
-            self,
-            np.array([chemical_symbols.index(s) for s in syms], dtype=np.int64),
-        )
-        self._rcut_full_np = np.array(base["_rcut_normal_np"], dtype=float)
+        base = self._tables_for_symbols(syms)
         self.C0_param = nn.Parameter(base["C0"].detach().clone())
         self.C2_param = nn.Parameter(base["C2"].detach().clone())
         self.C4_param = nn.Parameter(base["C4"].detach().clone())
@@ -72,14 +69,13 @@ class KCTorch(KolmogorovCrespi, TorchPotential):
         self.A_param = nn.Parameter(base["A"].detach().clone())
         self._static_keys: list[str] = []
         for k, v in base.items():
-            if k not in ("C0", "C2", "C4", "C", "A", "_rcut_normal_np"):
+            if k not in ("C0", "C2", "C4", "C", "A"):
                 self.register_buffer(f"_buf_{k}", v.detach().clone())
                 self._static_keys.append(k)
         self._init_placement(dtype, device)
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        mapped = self._map_elements(elements)
-        syms = [chemical_symbols[int(z)] for z in mapped]
+        syms = self._map_symbols(elements)
         idxs = [self._param_symbols.index(s) for s in syms]
         idx = torch.as_tensor(
             idxs, dtype=torch.long, device=self._placement.device
@@ -95,7 +91,6 @@ class KCTorch(KolmogorovCrespi, TorchPotential):
             "C4": sel(self.C4_param),
             "C": sel(self.C_param),
             "A": sel(self.A_param),
-            "_rcut_normal_np": self._rcut_full_np[np.ix_(idxs, idxs)],
         }
         for k in self._static_keys:
             out[k] = sel(getattr(self, f"_buf_{k}"))
@@ -116,7 +111,7 @@ class KCTorch(KolmogorovCrespi, TorchPotential):
         A = (0.5 * (self.A_param + self.A_param.T)).detach().cpu().numpy() * inv
         syms = self._param_symbols
         entries: dict[tuple[str, str], KCEntry] = {}
-        for (e1, e2), orig in self.parameters.entries.items():
+        for (e1, e2), orig in self._potential_params.entries.items():
             i, j = syms.index(e1), syms.index(e2)
             entries[(e1, e2)] = KCEntry(
                 el1=e1,
@@ -135,15 +130,39 @@ class KCTorch(KolmogorovCrespi, TorchPotential):
         return KCParameters(
             entries=entries,
             elements=tuple(syms),
-            has_rcut=self.parameters.has_rcut,
+            has_rcut=self._potential_params.has_rcut,
         )
 
-    def forward(self, atoms: Any) -> torch.Tensor:
-        return self.energy_tensor(atoms)
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> KolmogorovCrespi:
+        """Plain :class:`KolmogorovCrespi` holding the trained parameters."""
+        return KolmogorovCrespi(
+            self.as_parameters(),
+            cutoff=self.cutoff,
+            mode=self.mode,
+            taper=self.taper,
+            layers=self.explicit_layers,
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            max_neighbors=self.max_neighbors,
+            builder=self.builder,
+            skin=self.skin,
+            element_map=self._element_map,
+            **kwargs,
+        )
 
 
 class ILPTorch(ILP, TorchPotential):
     """Trainable ILP potential (trains ``eps``, ``C``, ``C6``)."""
+
+    parameters = nn.Module.parameters  # type: ignore[assignment]
 
     def __init__(
         self,
@@ -173,26 +192,21 @@ class ILPTorch(ILP, TorchPotential):
             skin=skin,
             element_map=element_map,
         )
-        syms = list(self.parameters.elements)
+        syms = list(self._potential_params.elements)
         self._param_symbols = syms
-        base = ILP.element_parameters(
-            self,
-            np.array([chemical_symbols.index(s) for s in syms], dtype=np.int64),
-        )
-        self._rcut_full_np = np.array(base["_rcut_normal_np"], dtype=float)
+        base = self._tables_for_symbols(syms)
         self.eps_param = nn.Parameter(base["eps"].detach().clone())
         self.C_param = nn.Parameter(base["C"].detach().clone())
         self.C6_param = nn.Parameter(base["C6"].detach().clone())
         self._static_keys: list[str] = []
         for k, v in base.items():
-            if k not in ("eps", "C", "C6", "_rcut_normal_np"):
+            if k not in ("eps", "C", "C6"):
                 self.register_buffer(f"_buf_{k}", v.detach().clone())
                 self._static_keys.append(k)
         self._init_placement(dtype, device)
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        mapped = self._map_elements(elements)
-        syms = [chemical_symbols[int(z)] for z in mapped]
+        syms = self._map_symbols(elements)
         idxs = [self._param_symbols.index(s) for s in syms]
         idx = torch.as_tensor(
             idxs, dtype=torch.long, device=self._placement.device
@@ -206,7 +220,6 @@ class ILPTorch(ILP, TorchPotential):
             "eps": sel(self.eps_param),
             "C": sel(self.C_param),
             "C6": sel(self.C6_param),
-            "_rcut_normal_np": self._rcut_full_np[np.ix_(idxs, idxs)],
         }
         for k in self._static_keys:
             out[k] = sel(getattr(self, f"_buf_{k}"))
@@ -223,7 +236,7 @@ class ILPTorch(ILP, TorchPotential):
         ).detach().cpu().numpy() * inv
         syms = self._param_symbols
         entries: dict[tuple[str, str], ILPEntry] = {}
-        for (e1, e2), orig in self.parameters.entries.items():
+        for (e1, e2), orig in self._potential_params.entries.items():
             i, j = syms.index(e1), syms.index(e2)
             entries[(e1, e2)] = ILPEntry(
                 el1=e1,
@@ -242,5 +255,26 @@ class ILPTorch(ILP, TorchPotential):
             )
         return ILPParameters(entries=entries, elements=tuple(syms))
 
-    def forward(self, atoms: Any) -> torch.Tensor:
-        return self.energy_tensor(atoms)
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> ILP:
+        """Plain :class:`ILP` holding the current trained parameters."""
+        return ILP(
+            self.as_parameters(),
+            cutoff=self.cutoff,
+            taper=self.taper,
+            layers=self.explicit_layers,
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            max_neighbors=self.max_neighbors,
+            builder=self.builder,
+            skin=self.skin,
+            element_map=self._element_map,
+            **kwargs,
+        )

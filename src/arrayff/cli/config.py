@@ -54,6 +54,7 @@ DEFAULTS: dict[str, Any] = {
         "patience": 20,
         "seed": 0,
         "device": "cpu",
+        "dtype": "float64",
         "lbfgs_max_iter": 20,
         "grad_clip": None,
         "ema_decay": 0.0,
@@ -71,6 +72,7 @@ DEFAULTS: dict[str, Any] = {
 }
 
 _OPTIMIZERS = ("adam", "adamw", "lbfgs")
+_DTYPES = ("float64", "float32")
 _LOSS_TYPES = ("mse", "mae", "huber")
 _SCHEDULERS = ("none", "plateau", "cosine", "step")
 _MONITORS = (
@@ -198,6 +200,14 @@ def _validate(config: dict[str, Any]) -> None:
             f"train.optimizer must be one of {_OPTIMIZERS}, got "
             f"{train['optimizer']!r}"
         )
+    if train["dtype"] not in _DTYPES:
+        raise ConfigError(
+            f"train.dtype must be one of {_DTYPES}, got {train['dtype']!r}"
+        )
+    if float(train["lr"]) <= 0.0:
+        raise ConfigError("train.lr must be positive")
+    if float(train["min_lr"]) < 0.0:
+        raise ConfigError("train.min_lr must be non-negative")
     for key in (
         "epochs",
         "batch_size",
@@ -262,8 +272,19 @@ def _validate(config: dict[str, Any]) -> None:
         raise ConfigError("loss weights must be non-negative")
     if not any(float(loss[k]) > 0.0 for k in ("energy", "forces", "stress")):
         raise ConfigError("at least one loss weight must be positive")
+    _schedule_keys = {"epoch", "energy", "forces", "stress"}
     for entry in loss["schedule"]:
         if not isinstance(entry, dict) or "epoch" not in entry:
             raise ConfigError(
                 "each loss.schedule entry must be a table with an 'epoch' key"
             )
+        extra = sorted(set(entry) - _schedule_keys)
+        if extra:
+            raise ConfigError(f"unknown keys in loss.schedule entry: {extra}")
+        if int(entry["epoch"]) < 1:
+            raise ConfigError("loss.schedule epoch must be at least 1")
+        for key in ("energy", "forces", "stress"):
+            if key in entry and float(entry[key]) < 0.0:
+                raise ConfigError(
+                    f"loss.schedule {key} weight must be non-negative"
+                )

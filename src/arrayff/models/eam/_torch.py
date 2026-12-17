@@ -154,6 +154,8 @@ class EAMTorch(EAM, TorchPotential):
         Grid definition used when ``potential=None``.
     """
 
+    _cutoff_mask: torch.Tensor
+
     def __init__(
         self,
         potential: str | pathlib.Path | EAMTable | None = None,
@@ -263,9 +265,7 @@ class EAMTorch(EAM, TorchPotential):
             "embedded": _torch_spline_coefficients(emb_sel, drho),
             "density": _torch_spline_coefficients(den_sel, dr),
             "rphi": _torch_spline_coefficients(rphi_sel, dr),
-            "nr": self.table.nr,
             "dr": dr,
-            "nrho": self.table.nrho,
             "drho": drho,
         }
 

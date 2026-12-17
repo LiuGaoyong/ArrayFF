@@ -20,7 +20,7 @@ bond order part back through ``f1 f4 f5`` to the bond lengths.
 
 from __future__ import annotations
 
-from typing import Any, NamedTuple
+from typing import Any, ClassVar, NamedTuple
 
 from arrayff.core.dispatch import do, segment_sum
 from arrayff.core.system import System
@@ -88,7 +88,7 @@ class Adjoint:
     )
 
     #: Rows of each channel: ``"bonds"``, ``"atoms"`` or ``"edges"``.
-    SIZES = {
+    SIZES: ClassVar[dict[str, str]] = {
         "bo": "bonds",
         "bo_s": "bonds",
         "bo_pi": "bonds",

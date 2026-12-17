@@ -7,13 +7,12 @@ from __future__ import annotations
 
 import math
 import pathlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar
 
 import numpy as np
-from ase.data import chemical_symbols
 
-from arrayff.core.dispatch import do, segment_sum
+from arrayff.core.dispatch import active_indices, do, segment_sum
 from arrayff.core.system import System, graph_sum, graph_volume
 from arrayff.data import resolve_potential
 from arrayff.io.tersoff import TersoffParameters, read_tersoff
@@ -75,7 +74,7 @@ def _zbl_raw(
     inv_r = 1.0 / r
     phi: Any = 0.0
     dphi: Any = 0.0
-    for ci, di in zip(_ZBL_C, _ZBL_D):
+    for ci, di in zip(_ZBL_C, _ZBL_D, strict=True):
         k = di * inv_a
         term = ci * do("exp", -k * r)
         phi = phi + term
@@ -88,11 +87,111 @@ def _zbl_raw(
     return e, de
 
 
-def _active_indices(mask: Any) -> np.ndarray | None:
-    """Return active triplet indices on eager NumPy; ``None`` under tracing."""
-    if type(mask) is np.ndarray:
-        return np.flatnonzero(mask)
-    return None
+def _tersoff_angular(
+    variant: str,
+    params: dict[str, Any],
+    sc: Any,
+    sb: Any,
+    se: Any,
+    cos_t: Any,
+    with_derivatives: bool,
+) -> tuple[Any, Any]:
+    """Angular function ``g(cos theta)`` and optional ``dg / d(cos theta)``."""
+    h = params["h3"][sc, sb, se]
+    dh_cos = h - cos_t
+    dh2 = dh_cos * dh_cos
+    if variant == "mod":
+        c1 = params["c1_3"][sc, sb, se]
+        c2 = params["c2_3"][sc, sb, se]
+        c3 = params["c3_3"][sc, sb, se]
+        c4 = params["c4_3"][sc, sb, se]
+        c5 = params["c5_3"][sc, sb, se]
+        exp_c5 = do("exp", -c5 * dh2)
+        denom_g = c3 + dh2
+        frac = c2 * dh2 / denom_g
+        g_val = c1 + frac * (1.0 + c4 * exp_c5)
+        if not with_derivatives:
+            return g_val, None
+        dfrac_dh = 2.0 * c2 * c3 * dh_cos / (denom_g * denom_g)
+        dg_dh = dfrac_dh * (1.0 + c4 * exp_c5) + frac * (
+            -2.0 * c4 * c5 * dh_cos * exp_c5
+        )
+        return g_val, -dg_dh
+    c = params["c3"][sc, sb, se]
+    d = params["d3"][sc, sb, se]
+    c2 = c * c
+    d2 = d * d
+    denom_g = d2 + dh2
+    g_val = 1.0 + c2 / d2 - c2 / denom_g
+    if not with_derivatives:
+        return g_val, None
+    return g_val, -2.0 * c2 * dh_cos / (denom_g * denom_g)
+
+
+def _tersoff_zeta_forces(
+    dE_dzeta: Any,
+    tri_cache: tuple[Any, ...],
+    n_atoms: int,
+    with_stress: bool,
+) -> tuple[Any, Any]:
+    """Scatter three-body bond-order forces and optional per-atom virial."""
+    (
+        valid3,
+        e_bond,
+        center,
+        bond_at,
+        env_at,
+        vec_b,
+        vec_e,
+        inv_rb,
+        inv_re,
+        u_b,
+        u_e,
+        cos_t,
+        fc_e,
+        dfc_e,
+        gamma,
+        g_val,
+        dg_dcos,
+        alpha,
+        exp_diff,
+        ddiff_m,
+        dzeta,
+    ) = tri_cache
+
+    w_edge = dE_dzeta[e_bond]
+    ddz_drb = dzeta * (alpha * ddiff_m)
+    ddz_dre = dfc_e * gamma * g_val * exp_diff - dzeta * (alpha * ddiff_m)
+    ddz_dcos = fc_e * gamma * dg_dcos * exp_diff
+
+    dE_drb = w_edge * ddz_drb
+    dE_dre = w_edge * ddz_dre
+    dE_dcos = w_edge * ddz_dcos
+
+    g_b = (
+        dE_drb[:, None] * u_b
+        + (dE_dcos * inv_rb)[:, None] * (u_e - cos_t[:, None] * u_b)
+    )
+    g_e = (
+        dE_dre[:, None] * u_e
+        + (dE_dcos * inv_re)[:, None] * (u_b - cos_t[:, None] * u_e)
+    )
+    g_b = do("where", valid3[:, None], g_b, 0.0)
+    g_e = do("where", valid3[:, None], g_e, 0.0)
+
+    f3 = (
+        segment_sum(g_b + g_e, center, n_atoms)
+        - segment_sum(g_b, bond_at, n_atoms)
+        - segment_sum(g_e, env_at, n_atoms)
+    )
+    v3_atom = None
+    if with_stress:
+        v3_tri = (
+            vec_b[:, :, None] * g_b[:, None, :]
+            + vec_e[:, :, None] * g_e[:, None, :]
+        )
+        v3_atom = segment_sum(v3_tri, center, n_atoms)
+    return f3, v3_atom
 
 
 class Tersoff(Potential[dict[str, Any]]):
@@ -127,19 +226,17 @@ class Tersoff(Potential[dict[str, Any]]):
         element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         if isinstance(potential, TersoffParameters):
-            self.parameters = potential
+            self._potential_params = potential
         else:
-            self.parameters = read_tersoff(
+            self._potential_params = read_tersoff(
                 resolve_potential(potential, self.data_subdir),
                 variant=variant,
             )
-        self.variant = self.parameters.variant
-        cutoff = self.parameters.max_cutoff()
+        self.variant = self._potential_params.variant
+        cutoff = self._potential_params.max_cutoff()
         if cutoff <= 0.0:
             raise ValueError("Tersoff potential has zero cutoff")
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
-        self._triplets_for: Any = None
-        self._extended: Neighbors | None = None
         super().__init__(
             cutoff,
             backend=backend,
@@ -154,6 +251,14 @@ class Tersoff(Potential[dict[str, Any]]):
             element_map=element_map,
         )
 
+    @property
+    def potential_params(self) -> TersoffParameters:
+        return self._potential_params
+
+    @property
+    def parameters(self) -> TersoffParameters:
+        return self._potential_params
+
     def _with_triplets(self, base: Neighbors) -> Neighbors:
         if base.triplets is not None:
             return base
@@ -167,15 +272,9 @@ class Tersoff(Potential[dict[str, Any]]):
         return self._with_triplets(nbrs)
 
     def _symbols(self, elements: np.ndarray) -> list[str]:
-        mapped = self._map_elements(elements)
-        return [chemical_symbols[int(z)] for z in mapped]
+        return self._map_symbols(elements)
 
-    def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        key = tuple(int(z) for z in elements)
-        cached = self._param_cache.get(key)
-        if cached is not None:
-            return cached
-        syms = self._symbols(elements)
+    def _tables_for_symbols(self, syms: Sequence[str]) -> dict[str, Any]:
         s = len(syms)
         A = np.zeros((s, s))
         B = np.zeros((s, s))
@@ -193,7 +292,7 @@ class Tersoff(Potential[dict[str, Any]]):
 
         for i, ei in enumerate(syms):
             for j, ej in enumerate(syms):
-                e = self.parameters.entry(ei, ej, ej)
+                e = self._potential_params.entry(ei, ej, ej)
                 A[i, j] = e.A
                 B[i, j] = e.B
                 lam1[i, j] = e.lambda1
@@ -228,7 +327,7 @@ class Tersoff(Potential[dict[str, Any]]):
         for i, ei in enumerate(syms):
             for j, ej in enumerate(syms):
                 for k, ek in enumerate(syms):
-                    e = self.parameters.entry(ei, ej, ek)
+                    e = self._potential_params.entry(ei, ej, ek)
                     m3[i, j, k] = e.m
                     gamma3[i, j, k] = e.gamma
                     alpha3[i, j, k] = (
@@ -285,6 +384,14 @@ class Tersoff(Potential[dict[str, Any]]):
                     "c5_3": self._to_backend(c5_3),
                 }
             )
+        return out
+
+    def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
+        key = tuple(int(z) for z in elements)
+        cached = self._param_cache.get(key)
+        if cached is not None:
+            return cached
+        out = self._tables_for_symbols(self._symbols(elements))
         self._param_cache[key] = out
         return out
 
@@ -365,7 +472,7 @@ class Tersoff(Potential[dict[str, Any]]):
                 )
                 valid3 = do("logical_and", valid3, m_cat)
 
-            active3 = _active_indices(valid3)
+            active3 = active_indices(valid3)
             if active3 is not None:
                 if len(active3) == 0:
                     has_tri = False
@@ -402,39 +509,9 @@ class Tersoff(Potential[dict[str, Any]]):
             u_e = vec_e * inv_re[:, None]
             cos_t = do("sum", u_b * u_e, axis=-1)
 
-            h = params["h3"][sc, sb, se]
-            dh_cos = h - cos_t
-            dh2 = dh_cos * dh_cos
-
-            if self.variant == "mod":
-                c1 = params["c1_3"][sc, sb, se]
-                c2 = params["c2_3"][sc, sb, se]
-                c3 = params["c3_3"][sc, sb, se]
-                c4 = params["c4_3"][sc, sb, se]
-                c5 = params["c5_3"][sc, sb, se]
-                exp_c5 = do("exp", -c5 * dh2)
-                denom_g = c3 + dh2
-                frac = c2 * dh2 / denom_g
-                g_val = c1 + frac * (1.0 + c4 * exp_c5)
-                if with_derivatives:
-                    dfrac_dh = 2.0 * c2 * c3 * dh_cos / (denom_g * denom_g)
-                    dg_dh = dfrac_dh * (1.0 + c4 * exp_c5) + frac * (
-                        -2.0 * c4 * c5 * dh_cos * exp_c5
-                    )
-                    dg_dcos = -dg_dh
-                else:
-                    dg_dcos = None
-            else:
-                c = params["c3"][sc, sb, se]
-                d = params["d3"][sc, sb, se]
-                c2 = c * c
-                d2 = d * d
-                denom_g = d2 + dh2
-                g_val = 1.0 + c2 / d2 - c2 / denom_g
-                if with_derivatives:
-                    dg_dcos = -2.0 * c2 * dh_cos / (denom_g * denom_g)
-                else:
-                    dg_dcos = None
+            g_val, dg_dcos = _tersoff_angular(
+                self.variant, params, sc, sb, se, cos_t, with_derivatives
+            )
 
             m_val = params["m3"][sc, sb, se]
             alpha = params["alpha3"][sc, sb, se]
@@ -561,66 +638,9 @@ class Tersoff(Potential[dict[str, Any]]):
             0.0,
         )
         dE_dzeta = do("where", inside2, dE_db * db_dx * dx_dzeta, 0.0)
-
-        (
-            valid3,
-            e_bond,
-            center,
-            bond_at,
-            env_at,
-            vec_b,
-            vec_e,
-            inv_rb,
-            inv_re,
-            u_b,
-            u_e,
-            cos_t,
-            fc_e,
-            dfc_e,
-            gamma,
-            g_val,
-            dg_dcos,
-            alpha,
-            exp_diff,
-            ddiff_m,
-            dzeta,
-        ) = tri_cache
-
-        w_edge = dE_dzeta[e_bond]
-        # Derivatives of dzeta w.r.t. r_b, r_e, cos_t
-        ddz_drb = dzeta * (alpha * ddiff_m)
-        ddz_dre = (
-            dfc_e * gamma * g_val * exp_diff - dzeta * (alpha * ddiff_m)
+        f3, v3_atom = _tersoff_zeta_forces(
+            dE_dzeta, tri_cache, n_atoms, with_stress
         )
-        ddz_dcos = fc_e * gamma * dg_dcos * exp_diff
-
-        dE_drb = w_edge * ddz_drb
-        dE_dre = w_edge * ddz_dre
-        dE_dcos = w_edge * ddz_dcos
-
-        g_b = (
-            dE_drb[:, None] * u_b
-            + (dE_dcos * inv_rb)[:, None] * (u_e - cos_t[:, None] * u_b)
-        )
-        g_e = (
-            dE_dre[:, None] * u_e
-            + (dE_dcos * inv_re)[:, None] * (u_b - cos_t[:, None] * u_e)
-        )
-        g_b = do("where", valid3[:, None], g_b, 0.0)
-        g_e = do("where", valid3[:, None], g_e, 0.0)
-
-        f3 = (
-            segment_sum(g_b + g_e, center, n_atoms)
-            - segment_sum(g_b, bond_at, n_atoms)
-            - segment_sum(g_e, env_at, n_atoms)
-        )
-        v3_atom = None
-        if with_stress:
-            v3_tri = (
-                vec_b[:, :, None] * g_b[:, None, :]
-                + vec_e[:, :, None] * g_e[:, None, :]
-            )
-            v3_atom = segment_sum(v3_tri, center, n_atoms)
         return energies, view, pair_coeff, f3, v3_atom
 
     def per_atom_energy(

@@ -51,6 +51,9 @@ class KernelCache:
         """Whether any cached kernel fell back after a failed compilation."""
         return any(value is FAILED for value in self._data.values())
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> KernelCache:
+        return KernelCache(self.maxsize)
+
 
 def jit(
     fn: Callable[..., Any] | None = None,

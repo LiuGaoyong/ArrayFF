@@ -147,9 +147,8 @@ def _tree_get_distance_pairs(
             "scipy/sklearn neighbour backends; use backend='ase_3loop'"
         )
     else:
-        assert np.isfinite(max_distance), (
-            "max_distance must be finite for periodic cell."
-        )
+        if not np.isfinite(max_distance):
+            raise ValueError("max_distance must be finite for periodic cell.")
         # The Minkowski-reduced cell is used for the periodic expansion,
         # while the returned shift vectors are expressed in the original cell.
         rcell, op = minkowski_reduce(cell)
@@ -239,6 +238,7 @@ def _pymatgen_get_distance_pairs(
     max_distance: float = float("inf"),
     return_distance: bool = True,
     pbc: np.ndarray | None = None,
+    self_interaction: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     if not isinstance(cell, Cell):
         cell = Cell.new(cell=cell)
@@ -247,11 +247,14 @@ def _pymatgen_get_distance_pairs(
         p2 = p1
     else:
         p2 = np.asarray(p2, dtype=float)
-    assert p1.ndim == p2.ndim == 2
-    assert p1.shape[1] == p2.shape[1] == 3
+    if p1.ndim != 2 or p2.ndim != 2:
+        raise ValueError("p1 and p2 must be 2D coordinate arrays")
+    if p1.shape[1] != 3 or p2.shape[1] != 3:
+        raise ValueError("p1 and p2 must have shape (N, 3)")
     l1, l2 = p1.shape[0], p2.shape[0]
     max_distance = float(max_distance)
-    assert max_distance > 0
+    if max_distance <= 0.0:
+        raise ValueError(f"max_distance must be positive, got {max_distance}")
     if pbc is None:
         pbc = np.linalg.norm(np.asarray(cell, dtype=float), axis=1) > 0.0
     pbc = np.asarray(pbc, dtype=bool)
@@ -273,20 +276,20 @@ def _pymatgen_get_distance_pairs(
     else:
         try:
             import pymatgen  # type: ignore  # noqa: F401
-        except ImportError:
+        except ImportError as exc:
             raise ImportError(
                 "Cannot import `pymatgen` module. Please install it first."
-            )
+            ) from exc
         try:
             from pymatgen.optimization.neighbors import (  # type: ignore
                 find_points_in_spheres,
             )
-        except ImportError:
+        except ImportError as exc:
             raise ImportError(
                 "Cannot import `find_points_in_spheres` from "
                 "`pymatgen.optimization.neighbors` module. Please "
                 "upgrade your pymatgen to 2022.0.10 or later."
-            )
+            ) from exc
         target, source, shift, distance = find_points_in_spheres(
             np.ascontiguousarray(p1, dtype=float),
             np.ascontiguousarray(p2, dtype=float),
@@ -305,6 +308,13 @@ def _pymatgen_get_distance_pairs(
         assert shift.shape == (len(source), 3), "Impossible"
         if len(source) > 0:
             assert source.max() < l1 and target.max() < l2
+        if self_interaction:
+            return (
+                source,
+                target,
+                shift if cell.rank != 0 else None,  # type: ignore
+                distance if return_distance else None,
+            )
         self_pair = (source == target) & (distance <= 1e-5)
         cond = np.logical_not(self_pair)  # exclude self pair
         return (
@@ -325,6 +335,8 @@ def distance_pairs(
     cutoff: float = 6.0,
     backend: str | Literal["scipy", "sklearn", "pmg", "pymatgen"] = "scipy",
     pbc: ArrayLike | None = None,
+    *,
+    self_interaction: bool = False,
 ) -> tuple[np.ndarray, ...]:
     """Compute distance pairs for two points set.
 
@@ -366,8 +378,10 @@ def distance_pairs(
         p2 = p1
     else:
         p2 = np.asarray(p2, dtype=float)
-    assert p1.ndim == p2.ndim == 2
-    assert p1.shape[1] == p2.shape[1] == 3
+    if p1.ndim != 2 or p2.ndim != 2:
+        raise ValueError("p1 and p2 must be 2D coordinate arrays")
+    if p1.shape[1] != 3 or p2.shape[1] != 3:
+        raise ValueError("p1 and p2 must have shape (N, 3)")
     cell = Cell.new(cell)
     if pbc is None:
         pbc = np.linalg.norm(np.asarray(cell, dtype=float), axis=1) > 0.0
@@ -393,6 +407,7 @@ def distance_pairs(
             max_distance=cutoff,
             return_distance=bool("d" in quantities),
             pbc=pbc,
+            self_interaction=self_interaction,
         )
         # Swap i-j & p1-p2 for that the result match:
         #       D = p2[j] - p1[i] + S @ a.cell
@@ -401,7 +416,7 @@ def distance_pairs(
             f"Invalid backend='{backend}', only 'scipy', 'sklearn',"
             " 'pmg' and 'pymatgen' are supported."
         )
-    dct = dict(zip("ijS", [i, j, S]))
+    dct = dict(zip("ijS", [i, j, S], strict=True))
     if "D" in quantities:
         dct["D"] = p2[j] - p1[i] + S @ cell
     if "d" in quantities:
@@ -463,7 +478,7 @@ def _matscipy_neighbor_list(
     cutoff: float,
 ) -> tuple[np.ndarray, ...]:
     try:
-        from matscipy.neighbours import (  # type: ignore  # noqa: F401
+        from matscipy.neighbours import (  # type: ignore
             neighbour_list as _matscipy_neighbour_list,
         )
     except ImportError as exc:
@@ -513,7 +528,7 @@ def _mixed_pbc_aux_atoms(a: Atoms, cutoff: float) -> Atoms | None:
     perp = vt[len(per_axes) :]  # (len(open_axes), 3)
     pos = np.asarray(a.positions, dtype=float)
     aux_cell = cell.copy()
-    for axis, unit in zip(open_axes, perp):
+    for axis, unit in zip(open_axes, perp, strict=True):
         proj = pos @ unit
         span = float(proj.max() - proj.min()) if len(pos) > 0 else 0.0
         aux_cell[axis] = (span + 2.0 * float(cutoff) + 1.0) * unit
@@ -632,14 +647,15 @@ def neighbor_list(
         are returned in ascending order 0..len(a), but the order of (i,j)
         pairs is not guaranteed.
     """
-    assert isinstance(a, Atoms), (
-        f"The `a` must be ase.Atoms, but"  #
-        f" {a.__class__.__name__} got"
-    )
-    assert all(i in "ijdDS" for i in quantities), (
-        "The `quantities` must be an elements of "  #
-        f"'ijdDS', but got {quantities},"
-    )
+    if not isinstance(a, Atoms):
+        raise TypeError(
+            f"The `a` must be ase.Atoms, but {a.__class__.__name__} got"
+        )
+    if not all(i in "ijdDS" for i in quantities):
+        raise ValueError(
+            "The `quantities` must be elements of 'ijdDS', "
+            f"but got {quantities!r}"
+        )
     old_quantities = quantities
     for s in "ijS":
         if s not in quantities:
@@ -675,7 +691,8 @@ def neighbor_list(
     if indices is not None and bothways is not True:
         raise ValueError("indices is only supported with bothways=True")
 
-    backend = resolve_builder(str(backend), a=a, indices=indices)
+    requested_backend = str(backend)
+    backend = resolve_builder(requested_backend, a=a, indices=indices)
     msg = "The {} backend is not supported for non-empty indices."
     if backend == "ase_kdtree":
         return _ase_neighbor_list_kdtree(
@@ -707,10 +724,13 @@ def neighbor_list(
                 )
             aux = _mixed_pbc_aux_atoms(a, float(cutoff))
             if aux is not None:
-                global _VESIN_AVAILABLE
-                if _VESIN_AVAILABLE is None:
-                    _VESIN_AVAILABLE = is_available("vesin")
-                if _VESIN_AVAILABLE:
+                use_vesin = False
+                if requested_backend == "auto":
+                    global _VESIN_AVAILABLE
+                    if _VESIN_AVAILABLE is None:
+                        _VESIN_AVAILABLE = is_available("vesin")
+                    use_vesin = bool(_VESIN_AVAILABLE)
+                if use_vesin:
                     result = _vesin_neighbor_list(
                         quantities=quantities,
                         a=aux,
@@ -727,6 +747,7 @@ def neighbor_list(
                         cutoff=cutoff,
                         backend=backend,
                         pbc=np.array([True, True, True]),
+                        self_interaction=self_interaction,
                     )
             else:
                 result = _ase_neighbor_list_3loop(
@@ -747,6 +768,7 @@ def neighbor_list(
                 cutoff=cutoff,
                 backend=backend,
                 pbc=pbc,
+                self_interaction=self_interaction,
             )
             if selected is not None:
                 result = list(result)
@@ -756,13 +778,33 @@ def neighbor_list(
     elif backend == "vesin":
         if indices is not None:
             raise ValueError(msg.format(backend))
-        result = _vesin_neighbor_list(
-            quantities=quantities,
-            a=a,
-            cutoff=float(cutoff),
-            self_interaction=self_interaction,
-            max_nbins=int(max_nbins),
-        )  # type: ignore
+        pbc = np.asarray(a.pbc, dtype=bool)
+        if pbc.any() and not pbc.all():
+            aux = _mixed_pbc_aux_atoms(a, float(cutoff))
+            if aux is not None:
+                result = _vesin_neighbor_list(
+                    quantities=quantities,
+                    a=aux,
+                    cutoff=float(cutoff),
+                    self_interaction=self_interaction,
+                    max_nbins=int(max_nbins),
+                )
+            else:
+                result = _ase_neighbor_list_3loop(
+                    quantities=quantities,
+                    a=a,
+                    cutoff=float(cutoff),
+                    self_interaction=self_interaction,
+                    max_nbins=int(max_nbins),
+                )  # type: ignore
+        else:
+            result = _vesin_neighbor_list(
+                quantities=quantities,
+                a=a,
+                cutoff=float(cutoff),
+                self_interaction=self_interaction,
+                max_nbins=int(max_nbins),
+            )  # type: ignore
     elif backend == "matscipy":
         if indices is not None:
             raise ValueError(msg.format(backend))

@@ -6,7 +6,6 @@ import pathlib
 
 import numpy as np
 import pytest
-import torch
 from _lammps_snapshot import (
     assert_frames_match,
     load_snapshot,
@@ -19,7 +18,7 @@ from ase.build import bulk
 
 from arrayff import build_potential
 from arrayff.io.export import export, read_parameters_json
-from arrayff.models.electrostatics import Coulomb, CoulombTorch
+from arrayff.models.electrostatics import Coulomb
 
 
 def _rattled_nacl() -> Atoms:
@@ -120,6 +119,9 @@ def test_coulomb_initial_charges_and_cluster() -> None:
 @pytest.mark.parametrize("backend", ["numpy", "torch", "jax"])
 @pytest.mark.parametrize("solver", ["ewald", "dsf"])
 def test_coulomb_backends(backend: str, solver: str) -> None:
+    if backend != "numpy":
+        pytest.importorskip(backend)
+        pytest.importorskip("autoray")
     atoms = _rattled_nacl()
     kwargs = dict(
         charges={11: 1.0, 17: -1.0},
@@ -314,6 +316,9 @@ def test_buck_plus_coul_composite() -> None:
 
 
 def test_coulomb_torch_gradients_and_export(tmp_path: pathlib.Path) -> None:
+    torch = pytest.importorskip("torch")
+    from arrayff.models.electrostatics import CoulombTorch
+
     atoms = _rattled_nacl()
     mod = CoulombTorch(
         [11, 17], charges={11: 0.9, 17: -0.9}, solver="dsf", cutoff=8.0
