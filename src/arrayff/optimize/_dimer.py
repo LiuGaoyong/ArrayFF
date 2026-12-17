@@ -104,6 +104,9 @@ def call_dimer(
         param["initial_eigenmode_method"] = "displacement"
         param["displacement_method"] = "vector"
         displacement = np.asarray(displacement, copy=True)
+    else:
+        param.setdefault("initial_eigenmode_method", "gauss")
+        param.setdefault("displacement_method", "gauss")
 
     # record initial energy
     atoms.calc.reset()
@@ -114,22 +117,30 @@ def call_dimer(
     data: list[Atoms] = [target]
     converged = False
 
-    # run dimer
-    with DimerControl(**param) as d_control:
-        d_atoms = MinModeAtoms(atoms, d_control)
-        d_atoms.displace(displacement_vector=displacement)
-        with MinModeTranslate(d_atoms, logfile=param["logfile"]) as dim_rlx:
-            for _ in range(max_steps):
-                _trajectory_record(container=data, object=dim_rlx)
-                converged = dim_rlx.run(fmax=fmax, steps=1)
-                if np.any(np.isinf(atoms.positions)):
-                    raise RuntimeError(_ERR_MSG)
-                if np.any(np.isnan(atoms.positions)):
-                    raise RuntimeError(_ERR_MSG)
-                if converged:
+    # run dimer (ASE's DimerControl mutates its class-level ``parameters``
+    # dict in place, so snapshot and restore it around every call).
+    saved_dimer_params = DimerControl.parameters.copy()
+    try:
+        with DimerControl(**param) as d_control:
+            d_atoms = MinModeAtoms(atoms, d_control)
+            d_atoms.displace(displacement_vector=displacement)
+            with MinModeTranslate(
+                d_atoms, logfile=param["logfile"]
+            ) as dim_rlx:
+                for _ in range(max_steps):
                     _trajectory_record(container=data, object=dim_rlx)
-                    break
-            else:
-                if max_steps > 0:
-                    _trajectory_record(container=data, object=dim_rlx)
+                    converged = dim_rlx.run(fmax=fmax, steps=1)
+                    if np.any(np.isinf(atoms.positions)):
+                        raise RuntimeError(_ERR_MSG)
+                    if np.any(np.isnan(atoms.positions)):
+                        raise RuntimeError(_ERR_MSG)
+                    if converged:
+                        _trajectory_record(container=data, object=dim_rlx)
+                        break
+                else:
+                    if max_steps > 0:
+                        _trajectory_record(container=data, object=dim_rlx)
+    finally:
+        DimerControl.parameters.clear()
+        DimerControl.parameters.update(saved_dimer_params)
     return DimerResult(lst=data, converged=bool(converged))
