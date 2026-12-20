@@ -102,6 +102,96 @@ def test_grand_canonical_ideal_gas():
     assert np.isclose(result.n_atoms.var(), target, rtol=0.5)
 
 
+def test_thermal_de_broglie():
+    """Thermal de Broglie wavelength matches h / sqrt(2 pi m k_B T) in A."""
+    from arrayff.mc import thermal_de_broglie
+
+    # H (1.00794 u) at 300 K -> ~1.006 A; scales as 1/sqrt(m * T).
+    lam_h_300 = thermal_de_broglie(1.00794, 300.0)
+    assert lam_h_300 == pytest.approx(1.006, rel=1e-2)
+    lam_h_1200 = thermal_de_broglie(1.00794, 1200.0)
+    assert lam_h_1200 == pytest.approx(0.5 * lam_h_300, rel=1e-12)
+
+
+def test_grand_canonical_slab_species_and_z_bounds():
+    """GCMC protects FixAtoms substrate and matches ideal gas in z_bounds."""
+    from ase.constraints import FixAtoms
+
+    from arrayff.mc import InsertDeleteMove, thermal_de_broglie
+
+    # 4 fixed Ni substrate atoms at z=2.0 inside a 10x10x20 cell.
+    substrate = Atoms(
+        "Ni4",
+        positions=[
+            [1.0, 1.0, 2.0],
+            [6.0, 1.0, 2.0],
+            [1.0, 6.0, 2.0],
+            [6.0, 6.0, 2.0],
+        ],
+        cell=[10.0, 10.0, 20.0],
+        pbc=[True, True, True],
+    )
+    substrate.set_constraint(FixAtoms(indices=[0, 1, 2, 3]))
+    pinned_pos = substrate.positions.copy()
+
+    # Exchange region z in [5, 10] -> V_ex = 10 * 10 * 5 = 500 A^3.
+    z_bounds = (5.0, 10.0)
+    v_ex = 10.0 * 10.0 * 5.0
+    temp = 373.0
+    beta = 1.0 / (kB * temp)
+
+    # Multi-species ideal gas: H (Z=1) targeting <N_H>=3, C (Z=6) <N_C>=2.
+    lam_h = thermal_de_broglie(1.008, temp)
+    lam_c = thermal_de_broglie(12.011, temp)
+    target_h, target_c = 3.0, 2.0
+    mu_h = float(np.log(target_h * lam_h**3 / v_ex) / beta)
+    mu_c = float(np.log(target_c * lam_c**3 / v_ex) / beta)
+
+    moves = [
+        InsertDeleteMove(
+            [1],
+            z_bounds=z_bounds,
+            chemical_potential=mu_h,
+            de_broglie=lam_h,
+        ),
+        InsertDeleteMove(
+            [6],
+            z_bounds=z_bounds,
+            chemical_potential=mu_c,
+            de_broglie=lam_c,
+        ),
+    ]
+    mc = GrandCanonical(
+        substrate,
+        Zero(),
+        temp,
+        mu_h,
+        elements=[1],
+        de_broglie=lam_h,
+        moves=moves,
+        rng=7,
+    )
+    res = mc.run(8000, n_equil=2000, record_interval=20, record_atoms=True)
+
+    # Substrate Ni atoms are never deleted or moved.
+    final = res.current_atoms
+    assert int(np.sum(final.numbers == 28)) == 4
+    np.testing.assert_array_equal(final.positions[:4], pinned_pos)
+
+    # Every inserted adsorbate lies strictly within z_bounds.
+    for frame in res.atoms_history:
+        ads = frame.positions[frame.numbers != 28, 2]
+        if len(ads) > 0:
+            assert float(ads.min()) >= z_bounds[0]
+            assert float(ads.max()) <= z_bounds[1]
+
+    # Mean counts match analytical ideal-gas grand-canonical expectations.
+    n_h = np.mean([int(np.sum(f.numbers == 1)) for f in res.atoms_history])
+    n_c = np.mean([int(np.sum(f.numbers == 6)) for f in res.atoms_history])
+    assert np.isclose(n_h, target_h, rtol=0.15)
+    assert np.isclose(n_c, target_c, rtol=0.15)
+
+
 def test_nve_demon_conserves_total_energy():
     atoms = _trap_atoms(1)
     mc = NVE(atoms, Harmonic(k=1.0), demon_energy=0.5, max_step=0.3, rng=3)

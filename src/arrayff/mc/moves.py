@@ -15,7 +15,8 @@ import abc
 from typing import Any
 
 import numpy as np
-from ase import Atom, Atoms
+from ase import Atom, Atoms, units
+from ase.constraints import FixAtoms
 from ase.data import chemical_symbols
 
 __all__ = [
@@ -24,7 +25,40 @@ __all__ = [
     "Move",
     "SwapMove",
     "VolumeMove",
+    "thermal_de_broglie",
 ]
+
+
+def thermal_de_broglie(mass: float, temperature: float) -> float:
+    """Thermal de Broglie wavelength ``h / sqrt(2 pi m k_B T)`` in Angstrom.
+
+    Parameters
+    ----------
+    mass:
+        Atomic or molecular mass in unified atomic mass units (u / Da).
+    temperature:
+        Temperature in Kelvin.
+    """
+    if mass <= 0.0:
+        raise ValueError("mass must be positive")
+    if temperature <= 0.0:
+        raise ValueError("temperature must be positive")
+    m_kg = float(mass) * units._amu
+    lam_m = units._hplanck / np.sqrt(
+        2.0 * np.pi * m_kg * units._k * float(temperature)
+    )
+    return float(lam_m * 1e10)
+
+
+def _fixed_mask(atoms: Atoms) -> np.ndarray | None:
+    """Boolean mask of atoms pinned by ASE ``FixAtoms`` constraints."""
+    mask: np.ndarray | None = None
+    for constraint in atoms.constraints:
+        if isinstance(constraint, FixAtoms):
+            if mask is None:
+                mask = np.zeros(len(atoms), dtype=bool)
+            mask[constraint.get_indices()] = True
+    return mask
 
 
 class Move(abc.ABC):
@@ -72,7 +106,14 @@ class DisplacementMove(Move):
     ) -> Any:
         if len(atoms) == 0:
             return None
-        index = int(rng.integers(0, len(atoms)))
+        fixed = _fixed_mask(atoms)
+        if fixed is not None:
+            free = np.flatnonzero(~fixed)
+            if len(free) == 0:
+                return None
+            index = int(rng.choice(free))
+        else:
+            index = int(rng.integers(0, len(atoms)))
         previous = atoms.positions[index].copy()
         pos = previous + rng.uniform(-self.max_step, self.max_step, size=3)
         if atoms.pbc.any() and atoms.cell.rank > 0:
@@ -187,6 +228,9 @@ class InsertDeleteMove(Move):
         *,
         min_n: int = 0,
         max_n: int | None = None,
+        z_bounds: tuple[float, float] | None = None,
+        chemical_potential: float | None = None,
+        de_broglie: float | None = None,
         weight: float = 1.0,
     ) -> None:
         super().__init__(weight=weight)
@@ -195,11 +239,44 @@ class InsertDeleteMove(Move):
             raise ValueError("elements must not be empty")
         self.min_n = int(min_n)
         self.max_n = None if max_n is None else int(max_n)
+        if z_bounds is not None:
+            z_lo, z_hi = float(z_bounds[0]), float(z_bounds[1])
+            if z_hi <= z_lo:
+                raise ValueError("z_bounds must satisfy z_lo < z_hi")
+            self.z_bounds: tuple[float, float] | None = (z_lo, z_hi)
+        else:
+            self.z_bounds = None
+        self.chemical_potential = (
+            None if chemical_potential is None else float(chemical_potential)
+        )
+        if de_broglie is not None and de_broglie <= 0.0:
+            raise ValueError("de_broglie must be positive")
+        self.de_broglie = None if de_broglie is None else float(de_broglie)
+
+    def _exchange_volume(self, atoms: Atoms) -> float:
+        if self.z_bounds is None:
+            return float(atoms.get_volume())
+        cell = np.asarray(atoms.cell.array, dtype=float)
+        area_xy = float(np.linalg.norm(np.cross(cell[0], cell[1])))
+        return area_xy * (self.z_bounds[1] - self.z_bounds[0])
+
+    def _candidates(self, atoms: Atoms, z: int) -> np.ndarray:
+        mask = atoms.numbers == z
+        fixed = _fixed_mask(atoms)
+        if fixed is not None:
+            mask = mask & (~fixed)
+        if self.z_bounds is not None:
+            zs = atoms.positions[:, 2]
+            mask = mask & (zs >= self.z_bounds[0]) & (zs <= self.z_bounds[1])
+        return np.flatnonzero(mask)
+
+    def _total_exchangeable(self, atoms: Atoms) -> int:
+        return sum(len(self._candidates(atoms, z)) for z in self.elements)
 
     def propose(
         self, atoms: Atoms, rng: np.random.Generator, ensemble: Any = None
     ) -> Any:
-        n = len(atoms)
+        n = self._total_exchangeable(atoms)
         if rng.random() < 0.5:
             if self.max_n is not None and n >= self.max_n:
                 return None
@@ -210,25 +287,32 @@ class InsertDeleteMove(Move):
 
     def _insert(self, atoms: Atoms, rng: np.random.Generator) -> Any:
         z = int(rng.choice(self.elements))
-        n_species = int(np.sum(atoms.numbers == z))
-        position = rng.random(3) @ atoms.cell.array
+        n_species = int(len(self._candidates(atoms, z)))
+        if self.z_bounds is None:
+            position = rng.random(3) @ atoms.cell.array
+        else:
+            cell = np.asarray(atoms.cell.array, dtype=float)
+            uv = rng.random(2)
+            xy = uv[0] * cell[0] + uv[1] * cell[1]
+            z_pos = float(rng.uniform(self.z_bounds[0], self.z_bounds[1]))
+            position = np.array([xy[0], xy[1], z_pos], dtype=float)
         atoms.append(Atom(symbol=chemical_symbols[z], position=position))
         return (
             "insert",
             z,
             position,
-            float(atoms.get_volume()),
+            self._exchange_volume(atoms),
             n_species,
         )
 
     def _delete(self, atoms: Atoms, rng: np.random.Generator) -> Any:
         z = int(rng.choice(self.elements))
-        candidates = np.flatnonzero(atoms.numbers == z)
+        candidates = self._candidates(atoms, z)
         if len(candidates) == 0:
             return None
         index = int(rng.choice(candidates))
         position = atoms.positions[index].copy()
-        volume = float(atoms.get_volume())
+        volume = self._exchange_volume(atoms)
         n_species = int(len(candidates))
         atoms.pop(index)
         return ("delete", z, position, volume, n_species)
@@ -244,8 +328,14 @@ class InsertDeleteMove(Move):
     def log_bias(self, trial: Any, ensemble: Any) -> float:
         kind, _, _, volume, n_old = trial
         beta = ensemble.beta
-        mu = ensemble.chemical_potential
-        lam = ensemble.de_broglie
+        mu = (
+            ensemble.chemical_potential
+            if self.chemical_potential is None
+            else self.chemical_potential
+        )
+        lam = (
+            ensemble.de_broglie if self.de_broglie is None else self.de_broglie
+        )
         if kind == "insert":
             return (
                 beta * mu

@@ -389,6 +389,7 @@ class GrandCanonical(MonteCarlo):
         max_step: float = 0.1,
         min_n: int = 0,
         max_n: int | None = None,
+        z_bounds: tuple[float, float] | None = None,
         moves=None,
         rng=None,
         logfile: Any = None,
@@ -407,7 +408,9 @@ class GrandCanonical(MonteCarlo):
         if moves is None:
             moves = [
                 DisplacementMove(max_step),
-                InsertDeleteMove(elements, min_n=min_n, max_n=max_n),
+                InsertDeleteMove(
+                    elements, min_n=min_n, max_n=max_n, z_bounds=z_bounds
+                ),
             ]
         super().__init__(
             atoms,
