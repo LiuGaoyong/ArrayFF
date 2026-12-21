@@ -1,5 +1,5 @@
 [build-system]
-requires = ["uv_build>=0.11.15,<0.12"]
+requires = ["uv_build>=0.11.15,<0.15"]
 build-backend = "uv_build"
 
 [project.urls]
@@ -143,6 +143,9 @@ convention = "google"
 
 [tool.pixi.package.build]
 backend = { name = "pixi-build-python", version = "*" }
+
+[tool.pixi.package.host-dependencies]
+uv-build = ">=0.11.15,<0.15"
 
 [tool.pixi.workspace]
 preview = ["pixi-build"]
