@@ -121,6 +121,35 @@ _QUERIES: dict[str, _QueryBallPoint] = {
 }
 
 
+def _mixed_pbc_aux_cell(
+    p1: np.ndarray,
+    p2: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    cutoff: float,
+) -> np.ndarray:
+    """Pad non-periodic axes with orthogonal vacuum > ``span + 2 * cutoff``."""
+    per_axes = np.flatnonzero(pbc)
+    open_axes = np.flatnonzero(~pbc)
+    basis = cell[per_axes]
+    if np.linalg.matrix_rank(basis) < len(per_axes):
+        raise ValueError("The periodic cell vectors are linearly dependent.")
+    _, _, vt = np.linalg.svd(basis, full_matrices=True)
+    perp = vt[len(per_axes) :]
+    aux_cell = np.array(cell, dtype=float, copy=True)
+    if len(p1) > 0 and len(p2) > 0:
+        all_pos = np.vstack([p1, p2])
+    elif len(p1) > 0:
+        all_pos = p1
+    else:
+        all_pos = p2
+    for axis, unit in zip(open_axes, perp, strict=True):
+        proj = all_pos @ unit
+        span = float(proj.max() - proj.min()) if len(all_pos) > 0 else 0.0
+        aux_cell[axis] = (span + 2.0 * float(cutoff) + 1.0) * unit
+    return aux_cell
+
+
 def _tree_get_distance_pairs(
     p1: np.ndarray,
     p2: np.ndarray | None = None,
@@ -132,101 +161,100 @@ def _tree_get_distance_pairs(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     if not isinstance(cell, Cell):
         cell = Cell.new(cell=cell)
+    cell_arr = np.asarray(cell, dtype=float)
     if pbc is None:
-        pbc = np.linalg.norm(np.asarray(cell, dtype=float), axis=1) > 0.0
+        pbc = np.linalg.norm(cell_arr, axis=1) > 0.0
     pbc = np.asarray(pbc, dtype=bool)
+    p1 = np.asarray(p1, dtype=float)
+    p2_arr = p1 if p2 is None else np.asarray(p2, dtype=float)
     if not pbc.any():
         source, target, dist = query(
             p1, p2, max_distance, bool(return_distance)
         )
         shift = np.zeros((len(source), 3), int)
         return source, target, shift, dist
+    if not np.isfinite(max_distance):
+        raise ValueError("max_distance must be finite for periodic cell.")
     if not pbc.all():
-        raise NotImplementedError(
-            "mixed periodic boundary conditions are not supported by the "
-            "scipy/sklearn neighbour backends; use backend='ase_3loop'"
+        work_cell = Cell.new(
+            _mixed_pbc_aux_cell(p1, p2_arr, cell_arr, pbc, float(max_distance))
         )
     else:
-        if not np.isfinite(max_distance):
-            raise ValueError("max_distance must be finite for periodic cell.")
-        # The Minkowski-reduced cell is used for the periodic expansion,
-        # while the returned shift vectors are expressed in the original cell.
-        rcell, op = minkowski_reduce(cell)
-        rcell = np.asarray(rcell, dtype=float)
-        op = np.asarray(op, dtype=int)
-        p1 = np.asarray(p1, dtype=float)
-        if p2 is None:
-            p2 = p1
-        else:
-            p2 = np.asarray(p2, dtype=float)
-        l1 = p1.shape[0]
-        # Wrap the points into the reduced cell and record the integer cell
-        # offsets, i.e. p_wrapped = p + offset @ rcell.
-        inv_rcell = np.linalg.pinv(rcell)
-        offset1 = -np.floor(p1 @ inv_rcell).astype(int)
-        offset2 = -np.floor(p2 @ inv_rcell).astype(int)
-        p1_wrapped = p1 + offset1 @ rcell
-        p2_wrapped = p2 + offset2 @ rcell
-        # Enumerate periodic images of p1, keeping only atoms whose fractional
-        # coordinates lie within the ghost-layer margin of [0, 1)^3.
-        pbc = np.asarray([True, True, True])
-        n = __ase_calc_expansion(rcell, pbc, max_distance / 2)
-        nrange3 = [range(-i, i + 1) for i in n]
-        shift_vectors = np.array(list(itertools.product(*nrange3)), dtype=int)
-        frac1 = p1_wrapped @ inv_rcell
-        margin = max_distance * np.linalg.norm(inv_rcell, axis=0) + 1e-9
-        pts_list: list[np.ndarray] = []
-        idx_list: list[np.ndarray] = []
-        sv_list: list[np.ndarray] = []
-        all_idx = np.arange(l1, dtype=int)
-        for sv in shift_vectors:
-            if sv[0] == 0 and sv[1] == 0 and sv[2] == 0:
-                pts_list.append(p1_wrapped)
-                idx_list.append(all_idx)
-                sv_list.append(np.zeros((l1, 3), dtype=int))
-                continue
-            keep = np.ones(l1, dtype=bool)
-            for axis in range(3):
-                s_a = int(sv[axis])
-                if s_a > 0:
-                    keep &= frac1[:, axis] <= 1.0 + margin[axis] - s_a
-                elif s_a < 0:
-                    keep &= frac1[:, axis] >= -margin[axis] - s_a
-            kept = np.flatnonzero(keep)
-            if len(kept) == 0:
-                continue
-            pts_list.append(p1_wrapped[kept] + sv @ rcell)
-            idx_list.append(kept)
-            sv_list.append(np.broadcast_to(sv, (len(kept), 3)))
-        if not pts_list:
-            empty_i = np.empty(0, dtype=int)
-            return (
-                empty_i,
-                empty_i,
-                np.empty((0, 3), dtype=int),
-                np.empty(0, dtype=float) if return_distance else None,
-            )
-        arr_p1 = np.concatenate(pts_list, axis=0)
-        orig_idx = np.concatenate(idx_list, axis=0)
-        orig_sv = np.concatenate(sv_list, axis=0)
-        source, target, dist = query(
-            arr_p1, p2_wrapped, max_distance, bool(return_distance)
-        )
-        src_sv = orig_sv[source]
-        source = orig_idx[source]
-        # The distance vector in the reduced cell is
-        #     D = p2[target] - p1[source] + shift_rcell @ rcell,
-        # and it is converted to the original cell by `rcell = op @ cell`,
-        # i.e. shift = shift_rcell @ op, so that
-        #     D = p2[target] - p1[source] + shift @ cell
-        shift_rcell = offset2[target] - offset1[source] - src_sv
-        shift = shift_rcell @ op
+        work_cell = cell
+    # The Minkowski-reduced cell is used for the periodic expansion,
+    # while the returned shift vectors are expressed in the original cell.
+    rcell, op = minkowski_reduce(work_cell)
+    rcell = np.asarray(rcell, dtype=float)
+    op = np.asarray(op, dtype=int)
+    p2 = p2_arr
+    l1 = p1.shape[0]
+    # Wrap the points into the reduced cell and record the integer cell
+    # offsets, i.e. p_wrapped = p + offset @ rcell.
+    inv_rcell = np.linalg.pinv(rcell)
+    offset1 = -np.floor(p1 @ inv_rcell).astype(int)
+    offset2 = -np.floor(p2 @ inv_rcell).astype(int)
+    p1_wrapped = p1 + offset1 @ rcell
+    p2_wrapped = p2 + offset2 @ rcell
+    # Enumerate periodic images of p1, keeping only atoms whose fractional
+    # coordinates lie within the ghost-layer margin of [0, 1)^3.
+    pbc_full = np.asarray([True, True, True])
+    n = __ase_calc_expansion(rcell, pbc_full, max_distance / 2)
+    nrange3 = [range(-i, i + 1) for i in n]
+    shift_vectors = np.array(list(itertools.product(*nrange3)), dtype=int)
+    frac1 = p1_wrapped @ inv_rcell
+    margin = max_distance * np.linalg.norm(inv_rcell, axis=0) + 1e-9
+    pts_list: list[np.ndarray] = []
+    idx_list: list[np.ndarray] = []
+    sv_list: list[np.ndarray] = []
+    all_idx = np.arange(l1, dtype=int)
+    for sv in shift_vectors:
+        if sv[0] == 0 and sv[1] == 0 and sv[2] == 0:
+            pts_list.append(p1_wrapped)
+            idx_list.append(all_idx)
+            sv_list.append(np.zeros((l1, 3), dtype=int))
+            continue
+        keep = np.ones(l1, dtype=bool)
+        for axis in range(3):
+            s_a = int(sv[axis])
+            if s_a > 0:
+                keep &= frac1[:, axis] <= 1.0 + margin[axis] - s_a
+            elif s_a < 0:
+                keep &= frac1[:, axis] >= -margin[axis] - s_a
+        kept = np.flatnonzero(keep)
+        if len(kept) == 0:
+            continue
+        pts_list.append(p1_wrapped[kept] + sv @ rcell)
+        idx_list.append(kept)
+        sv_list.append(np.broadcast_to(sv, (len(kept), 3)))
+    if not pts_list:
+        empty_i = np.empty(0, dtype=int)
         return (
-            source.astype(int),
-            target.astype(int),
-            shift.astype(int),
-            dist,
+            empty_i,
+            empty_i,
+            np.empty((0, 3), dtype=int),
+            np.empty(0, dtype=float) if return_distance else None,
         )
+    arr_p1 = np.concatenate(pts_list, axis=0)
+    orig_idx = np.concatenate(idx_list, axis=0)
+    orig_sv = np.concatenate(sv_list, axis=0)
+    source, target, dist = query(
+        arr_p1, p2_wrapped, max_distance, bool(return_distance)
+    )
+    src_sv = orig_sv[source]
+    source = orig_idx[source]
+    # The distance vector in the reduced cell is
+    #     D = p2[target] - p1[source] + shift_rcell @ rcell,
+    # and it is converted to the original cell by `rcell = op @ work_cell`,
+    # i.e. shift = shift_rcell @ op, so that
+    #     D = p2[target] - p1[source] + shift @ cell
+    shift_rcell = offset2[target] - offset1[source] - src_sv
+    shift = shift_rcell @ op
+    return (
+        source.astype(int),
+        target.astype(int),
+        shift.astype(int),
+        dist,
+    )
 
 
 #############################################################
@@ -269,60 +297,62 @@ def _pymatgen_get_distance_pairs(
             pbc=pbc,
         )
     if not pbc.all():
-        raise NotImplementedError(
-            "mixed periodic boundary conditions are not supported by the "
-            "pymatgen neighbour backend; use backend='ase_3loop'"
+        work_lattice = _mixed_pbc_aux_cell(
+            p1, p2, np.asarray(cell, dtype=float), pbc, max_distance
         )
+        work_pbc = np.array([1, 1, 1], dtype=np.int64)
     else:
-        try:
-            import pymatgen  # type: ignore  # noqa: F401
-        except ImportError as exc:
-            raise ImportError(
-                "Cannot import `pymatgen` module. Please install it first."
-            ) from exc
-        try:
-            from pymatgen.optimization.neighbors import (  # type: ignore
-                find_points_in_spheres,
-            )
-        except ImportError as exc:
-            raise ImportError(
-                "Cannot import `find_points_in_spheres` from "
-                "`pymatgen.optimization.neighbors` module. Please "
-                "upgrade your pymatgen to 2022.0.10 or later."
-            ) from exc
-        target, source, shift, distance = find_points_in_spheres(
-            np.ascontiguousarray(p1, dtype=float),
-            np.ascontiguousarray(p2, dtype=float),
-            r=max_distance,
-            pbc=np.ascontiguousarray(pbc, dtype=np.int64),
-            lattice=np.ascontiguousarray(np.asarray(cell, dtype=float)),
-            tol=1e-8,
+        work_lattice = np.asarray(cell, dtype=float)
+        work_pbc = np.ascontiguousarray(pbc, dtype=np.int64)
+    try:
+        import pymatgen  # type: ignore  # noqa: F401
+    except ImportError as exc:
+        raise ImportError(
+            "Cannot import `pymatgen` module. Please install it first."
+        ) from exc
+    try:
+        from pymatgen.optimization.neighbors import (  # type: ignore
+            find_points_in_spheres,
         )
-        shift = np.asarray(shift, int)
-        target = np.asarray(target, int)
-        source = np.asarray(source, int)
-        distance = np.asarray(distance, float)
-        assert distance.shape == (len(source),), "Impossible"
-        assert source.shape == (len(source),), "Impossible"
-        assert target.shape == (len(target),), "Impossible"
-        assert shift.shape == (len(source), 3), "Impossible"
-        if len(source) > 0:
-            assert source.max() < l1 and target.max() < l2
-        if self_interaction:
-            return (
-                source,
-                target,
-                shift if cell.rank != 0 else None,  # type: ignore
-                distance if return_distance else None,
-            )
-        self_pair = (source == target) & (distance <= 1e-5)
-        cond = np.logical_not(self_pair)  # exclude self pair
+    except ImportError as exc:
+        raise ImportError(
+            "Cannot import `find_points_in_spheres` from "
+            "`pymatgen.optimization.neighbors` module. Please "
+            "upgrade your pymatgen to 2022.0.10 or later."
+        ) from exc
+    target, source, shift, distance = find_points_in_spheres(
+        np.ascontiguousarray(p1, dtype=float),
+        np.ascontiguousarray(p2, dtype=float),
+        r=max_distance,
+        pbc=work_pbc,
+        lattice=np.ascontiguousarray(work_lattice, dtype=float),
+        tol=1e-8,
+    )
+    shift = np.asarray(shift, int)
+    target = np.asarray(target, int)
+    source = np.asarray(source, int)
+    distance = np.asarray(distance, float)
+    assert distance.shape == (len(source),), "Impossible"
+    assert source.shape == (len(source),), "Impossible"
+    assert target.shape == (len(target),), "Impossible"
+    assert shift.shape == (len(source), 3), "Impossible"
+    if len(source) > 0:
+        assert source.max() < l1 and target.max() < l2
+    if self_interaction:
         return (
-            source[cond],
-            target[cond],
-            shift[cond] if cell.rank != 0 else None,  # type: ignore
-            distance[cond] if return_distance else None,
+            source,
+            target,
+            shift if cell.rank != 0 else None,  # type: ignore
+            distance if return_distance else None,
         )
+    self_pair = (source == target) & (distance <= 1e-5)
+    cond = np.logical_not(self_pair)  # exclude self pair
+    return (
+        source[cond],
+        target[cond],
+        shift[cond] if cell.rank != 0 else None,  # type: ignore
+        distance[cond] if return_distance else None,
+    )
 
 
 #############################################################

@@ -7,7 +7,8 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 | Version | Release Date | PyPI | GitHub Tag | Status |
 | --- | --- | --- | --- | --- |
-| `0.3.0` | TBD | [arrayff 0.3.0](https://pypi.org/project/arrayff/0.3.0/) *(planned)* | `v0.3.0` *(planned)* | Unreleased |
+| `Unreleased` | TBD | — | — | In development |
+| `0.3.0` | 2026-12-21 | [arrayff 0.3.0](https://pypi.org/project/arrayff/0.3.0/) | [`v0.3.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.3.0) | Published |
 | `0.2.0` | 2026-12-05 | [arrayff 0.2.0](https://pypi.org/project/arrayff/0.2.0/) | [`v0.2.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.2.0) | Published |
 | `0.1.0` | 2026-12-03 | [arrayff 0.1.0](https://pypi.org/project/arrayff/0.1.0/) | [`v0.1.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.1.0) | Published |
 | `0.0.2` | 2026-11-03 | [arrayff 0.0.2](https://pypi.org/project/arrayff/0.0.2/) | [`v0.0.2`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.0.2) | Published |
@@ -15,7 +16,21 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 ---
 
-## [0.3.0] - Unreleased (Planned)
+## [Unreleased]
+
+### Added
+- **Unified parallel engine (`arrayff.parallel`)**: Multi-backend Future executors (`SerialExecutor`, `ThreadExecutor`, `ProcessExecutor`, `JoblibExecutor`, optional `RayExecutor`), `parallel_map`, BLAS/OpenMP/PyTorch thread pinning (`limit_threads`, `apply_thread_budget`, `thread_limit_context`), Ray runtime helpers (`RaySession`, `ensure_ray_initialized`, `ray_wait_ready`, `create_local_actor`, `compute_worker_slots`), bounded streaming reorderers (`ReorderBuffer`, `iter_ordered_joblib`, `iter_ordered_ray_pool`), persistent `RayActorPool` / `StatelessRayPool`, and POSIX `SharedArrayBundle`. Optional extras `arrayff[parallel]` and `arrayff[ray]`.
+- **Unified mixed-PBC spatial neighbour layer (`arrayff.neighbors`)**: Added `MICKDTree` (`PeriodicImageTree`), `complete_cell`, `lattice_shifts`, `cartesian_lattice_shifts`, `displacements_mic` (orthorhombic fast path + cached Minkowski reduction), `mic_pairs_within`, `mic_self_pairs_within`, `aabb_mic_candidates`, and native mixed-PBC support in `distance_pairs`.
+
+### Changed / Improved
+- Upgraded `arrayff.optimize.call_optimization` to use `optimizer.irun` with configurable `logfile`, `trajectory`, `append_trajectory`, and `record_trajectory=False` (avoiding per-step `Atoms.copy()`).
+
+---
+
+## [0.3.0] - 2026-12-21
+
+- **PyPI**: <https://pypi.org/project/arrayff/0.3.0/>
+- **GitHub**: <https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.3.0>
 
 ### Added
 - **New potentials**: Buckingham, ZBL, EAM/FS (`eam.fs`), Stillinger–Weber (SW), Tersoff, ADP, Vashishta, 2NN-MEAM, 2D interlayer potentials (ILP & Kolmogorov–Crespi), SNAP, and external NequIP adapter (`NequIP` / `NequIPTorch`).
@@ -72,7 +87,7 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 ### Added
 - Initial multi-backend (`NumPy`, `autograd`, `PyTorch`, `JAX`) force-field framework with pairwise potentials, stress tensor calculation, Verlet neighbor skin, and GitHub Actions CI.
 
-[0.3.0]: https://github.com/LiuGaoyong/ArrayFF/compare/v0.2.0...HEAD
+[0.3.0]: https://github.com/LiuGaoyong/ArrayFF/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/LiuGaoyong/ArrayFF/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/LiuGaoyong/ArrayFF/compare/v0.0.2...v0.1.0
 [0.0.2]: https://github.com/LiuGaoyong/ArrayFF/compare/v0.0.1...v0.0.2

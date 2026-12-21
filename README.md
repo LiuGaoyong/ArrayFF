@@ -38,6 +38,8 @@ uv pip install -e ".[uf3]"       # NumPy autodiff for UF3
 uv pip install -e ".[reaxff]"    # NumPy autodiff for ReaxFF (optional)
 uv pip install -e ".[nequip]"    # Optional external NequIP adapter
 uv pip install -e ".[yaml]"      # YAML config support for `arrayff train`
+uv pip install -e ".[parallel]"  # joblib + threadpoolctl parallel helpers
+uv pip install -e ".[ray]"       # Optional Ray distributed backend
 ```
 
 The hard dependencies are NumPy, SciPy (>= 1.6) and ASE. Without autograd
@@ -1028,7 +1030,8 @@ Reference data:
 |---|---|
 | `arrayff.core` | dispatch, autodiff, jit, `System` (one structure or a batch), B-splines, switching functions |
 | `arrayff.data` | bundled potential parameter files (`adp/`, `eam/`, `interlayer/`, `meam/`, `reaxff/`, `snap/`, `sw/`, `tersoff/`, `uf3/`, `vashishta/`) and automatic lookup (`resolve_potential`, `list_potentials`) |
-| `arrayff.neighbors` | neighbour lists, triplets/quadruplets, Verlet cache |
+| `arrayff.neighbors` | neighbour lists, mixed-PBC `MICKDTree` / `displacements_mic`, triplets/quadruplets, Verlet cache |
+| `arrayff.parallel` | unified parallel engine (`serial`, `thread`, `multiprocessing`, `joblib`, optional `ray`), thread pinning, `ReorderBuffer`, `RayActorPool`, POSIX `SharedArrayBundle` |
 | `arrayff.models` | potentials, charge models, external adapters (`NequIP`, `ExternalASEPotential`), registry, composites |
 | `arrayff.engine` | derivative method, compilation, stress |
 | `arrayff.io` | file formats (EAM/EAM-FS, ADP, SW, Tersoff, Vashishta, MEAM, KC/ILP, SNAP, UF2/UF3, ReaxFF; readers and writers) and `export` |

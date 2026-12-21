@@ -1,6 +1,8 @@
 import dataclasses as dc
 from collections.abc import Callable
+from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import IO
 
 import ase.optimize
 import numpy as np
@@ -118,8 +120,12 @@ def call_optimization(
     max_steps: int = 100,
     fmax: float = 0.01,
     record_interval: int = 1,
+    logfile: IO[str] | Path | str | None = "-",
+    trajectory: str | Path | None = None,
+    append_trajectory: bool = False,
+    record_trajectory: bool = True,
 ) -> OptimizationResult:
-    """Optimize the `ase.Atoms` (or a NEB band).
+    """Optimize the ``ase.Atoms`` (or a NEB band).
 
     Parameters
     ----------
@@ -136,8 +142,18 @@ def call_optimization(
     fmax : float, optional
         The maximum force. Defaults to 0.01.
     record_interval : int, optional
-        Record every ``record_interval``-th step; the last step is always
-        recorded. Defaults to 1.
+        Record every ``record_interval``-th step when ``record_trajectory`` is
+        True; the last step is always recorded. Defaults to 1.
+    logfile : IO | Path | str | None, optional
+        ASE optimizer logfile target (``None`` disables logging). Defaults to
+        ``"-"`` (stdout) to preserve historical ASE behavior.
+    trajectory : str | Path | None, optional
+        Optional ASE trajectory file path passed to the optimizer.
+    append_trajectory : bool, optional
+        Whether to append to ``trajectory``. Defaults to False.
+    record_trajectory : bool, optional
+        When False, skip intermediate per-step copies and record only the
+        final optimized structure. Defaults to True.
 
     Returns:
     -------
@@ -148,7 +164,7 @@ def call_optimization(
         raise ValueError(f"Method {method!r} not found in `ase.optimize`.")
     if record_interval < 1:
         raise ValueError("record_interval must be a positive integer")
-    OPT_CLS: type[Optimizer] = OPTIMIZE_METHODS[method]
+    opt_cls: type[Optimizer] = OPTIMIZE_METHODS[method]
     result_lst: list[Atoms] = []
     converged = False
 
@@ -159,7 +175,13 @@ def call_optimization(
         if atoms.calc is None:
             raise ValueError("Please set calculator.")
         atoms.calc.reset()
-    optimizer: Optimizer = OPT_CLS(atoms)  # type: ignore
+    opt_kwargs: dict[str, object] = {
+        "logfile": logfile,
+        "trajectory": None if trajectory is None else str(trajectory),
+    }
+    if trajectory is not None:
+        opt_kwargs["append_trajectory"] = append_trajectory
+    optimizer: Optimizer = opt_cls(atoms, **opt_kwargs)  # type: ignore[arg-type]
     recorded_at = [-1]
 
     def record() -> None:
@@ -172,9 +194,9 @@ def call_optimization(
         if optimizer.nsteps % record_interval == 0:
             record()
 
-    optimizer.attach(record_every, interval=1)
-    for _ in range(max_steps):
-        converged = optimizer.run(steps=1, fmax=fmax)
+    if record_trajectory:
+        optimizer.attach(record_every, interval=1)
+    for converged in optimizer.irun(fmax=fmax, steps=max_steps):
         if is_band:
             positions = np.concatenate(
                 [img.positions for img in atoms.images]  # type: ignore[union-attr]
@@ -185,9 +207,12 @@ def call_optimization(
             raise RuntimeError(_ERR_MSG)
         if converged:
             break
-    record()
+    if not record_trajectory and not result_lst:
+        _trajectory_record(container=result_lst, object=optimizer)
+    else:
+        record()
     return OptimizationResult(
-        converged=converged,
+        converged=bool(converged),
         lst=result_lst,
     )
 
