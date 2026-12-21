@@ -1,9 +1,10 @@
 #  ArrayFF
 
-![Conda Version](https://img.shields.io/conda/vn/conda-forge/arrayff.svg)
-![Conda Downloads](https://img.shields.io/conda/dn/conda-forge/arrayff.svg)
-![Pypi version](https://img.shields.io/pypi/v/arrayff)
-![PyPI Downloads](https://static.pepy.tech/badge/arrayff)
+[![Conda Version](https://img.shields.io/conda/vn/conda-forge/arrayff.svg)](https://anaconda.org/conda-forge/arrayff)
+[![Conda Downloads](https://img.shields.io/conda/dn/conda-forge/arrayff.svg)](https://anaconda.org/conda-forge/arrayff)
+[![PyPI version](https://img.shields.io/pypi/v/arrayff)](https://pypi.org/project/arrayff/)
+[![PyPI Downloads](https://static.pepy.tech/badge/arrayff)](https://pepy.tech/projects/arrayff)
+
 
 The Force Field Library Based on Multiple Array Backends like NumPy, PyTorch
 and JAX.
@@ -94,9 +95,9 @@ keep `jit=False` unless `jit=True` is passed:
 ```python
 from arrayff.models import EMT
 
-calc = EMT()                             # backend="auto" (compiled when possible)
-calc = EMT(backend="numpy")              # eager NumPy, zero compile overhead
-calc = EMT(backend="jax", jit=True)      # explicit JAX + jit
+calc = EMT()  # backend="auto" (compiled when possible)
+calc = EMT(backend="numpy")  # eager NumPy, zero compile overhead
+calc = EMT(backend="jax", jit=True)  # explicit JAX + jit
 calc = EMT(backend="torch", dtype=torch.float32, device="cuda")
 ```
 
@@ -283,11 +284,16 @@ clusters. The 2N-site pair table keeps a Verlet skin (`site_skin`, default
 dropped, so the energy does not depend on the skin.
 
 ```python
-pqeq = PQEq(chi={1: 4.5, 8: 8.5}, J={1: 12.0, 8: 10.0},
-            radius={1: 0.35, 8: 0.30}, spring={1: 300.0, 8: 400.0},
-            charge={1: 1.0, 8: 6.0})
-result = pqeq.evaluate(atoms, properties=("energy", "forces", "charges",
-                                          "shell_displacements"))
+pqeq = PQEq(
+    chi={1: 4.5, 8: 8.5},
+    J={1: 12.0, 8: 10.0},
+    radius={1: 0.35, 8: 0.30},
+    spring={1: 300.0, 8: 400.0},
+    charge={1: 1.0, 8: 6.0},
+)
+result = pqeq.evaluate(
+    atoms, properties=("energy", "forces", "charges", "shell_displacements")
+)
 ```
 
 The built-in table `PQEQ_PARAMETERS` (H, C, N, O, Cu) is used when
@@ -317,15 +323,23 @@ water cell (6.2 Å cubic box) energy, forces and stress together take about
 ratios.
 
 ```python
-from arrayff.mc import NPT, NVE, NVT, ForceBiasMove, GrandCanonical, TimeStampedMove
+from arrayff.mc import (
+    NPT,
+    NVE,
+    NVT,
+    ForceBiasMove,
+    GrandCanonical,
+    TimeStampedMove,
+)
 
-mc = NVT(atoms, "emt", temperature=300.0, max_step=0.05, rng=0,
-         trajectory="mc.traj")
+mc = NVT(
+    atoms, "emt", temperature=300.0, max_step=0.05, rng=0, trajectory="mc.traj"
+)
 result = mc.run(5000, n_equil=1000)
 result.mean_energy, result.acceptance
 
-NPT(atoms, "emt", 300.0, pressure=0.0)          # displacement + volume moves
-NVE(atoms, "emt", demon_energy=0.1)             # Creutz demon
+NPT(atoms, "emt", 300.0, pressure=0.0)  # displacement + volume moves
+NVE(atoms, "emt", demon_energy=0.1)  # Creutz demon
 GrandCanonical(atoms, "emt", 300.0, chemical_potential=-3.0, elements=[29])
 
 # force-bias MC (uniform acceptance or Metropolis) and time-stamped MC
@@ -369,7 +383,9 @@ model = TorchModel(
     qeq={"chi": {8: 8.5, 1: 4.5}, "J": {8: 10.0, 1: 12.0}},
 )
 out = model([atoms_a, atoms_b])  # energy (B,), forces (N, 3)
-loss = ((out["energy"] - e_ref) ** 2).sum() + ((out["forces"] - f_ref) ** 2).sum()
+loss = ((out["energy"] - e_ref) ** 2).sum() + (
+    (out["forces"] - f_ref) ** 2
+).sum()
 loss.backward()
 
 atoms.calc = model.to_calculator()  # trained parameters back into ASE
