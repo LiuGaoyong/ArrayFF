@@ -74,8 +74,54 @@ _BUILTINS: dict[str, Entry] = {
     "morse": Entry(
         f"{_M}.pairwise.morse:Morse", torch=f"{_M}.pairwise._torch:MorseTorch"
     ),
+    "buck": Entry(
+        f"{_M}.pairwise.buck:Buckingham",
+        torch=f"{_M}.pairwise._torch:BuckinghamTorch",
+        aliases=("buckingham",),
+    ),
+    "zbl": Entry(
+        f"{_M}.pairwise.zbl:ZBL", torch=f"{_M}.pairwise._torch:ZBLTorch"
+    ),
     "emt": Entry(f"{_M}.emt.emt:EMT", torch=f"{_M}.emt._torch:EMTTorch"),
-    "eam": Entry(f"{_M}.eam.eam:EAM", torch=f"{_M}.eam._torch:EAMTorch"),
+    "eam": Entry(
+        f"{_M}.eam.eam:EAM",
+        torch=f"{_M}.eam._torch:EAMTorch",
+        aliases=("eam_fs", "eam/fs"),
+    ),
+    "adp": Entry(f"{_M}.adp.adp:ADP", torch=f"{_M}.adp._torch:ADPTorch"),
+    "sw": Entry(
+        f"{_M}.sw.sw:StillingerWeber",
+        torch=f"{_M}.sw._torch:SWTorch",
+        aliases=("stillinger-weber",),
+    ),
+    "tersoff": Entry(
+        f"{_M}.tersoff.tersoff:Tersoff",
+        torch=f"{_M}.tersoff._torch:TersoffTorch",
+        aliases=("tersoff_mod", "tersoff_zbl"),
+    ),
+    "vashishta": Entry(
+        f"{_M}.vashishta.vashishta:Vashishta",
+        torch=f"{_M}.vashishta._torch:VashishtaTorch",
+    ),
+    "kc": Entry(
+        f"{_M}.interlayer.kc:KolmogorovCrespi",
+        torch=f"{_M}.interlayer._torch:KCTorch",
+        aliases=("kolmogorov-crespi", "kolmogorov_crespi"),
+    ),
+    "ilp": Entry(
+        f"{_M}.interlayer.ilp:ILP",
+        torch=f"{_M}.interlayer._torch:ILPTorch",
+    ),
+    "snap": Entry(
+        f"{_M}.snap.snap:SNAP",
+        torch=f"{_M}.snap._torch:SNAPTorch",
+    ),
+    "coul": Entry(
+        f"{_M}.electrostatics.fixed:Coulomb",
+        torch=f"{_M}.electrostatics._torch:CoulombTorch",
+        kind="charge",
+        aliases=("coulomb",),
+    ),
     "qeq": Entry(
         f"{_M}.electrostatics.qeq:QEq",
         torch=f"{_M}.electrostatics._torch:QEqTorch",
@@ -99,6 +145,10 @@ _BUILTINS: dict[str, Entry] = {
     ),
     "uf2": Entry(f"{_M}.uf.uf3:UF2", torch=f"{_M}.uf._torch:UF2Torch"),
     "uf3": Entry(f"{_M}.uf.uf3:UF3", torch=f"{_M}.uf._torch:UF3Torch"),
+    "nequip": Entry(
+        f"{_M}.external.nequip:NequIP",
+        torch=f"{_M}.external.nequip:NequIPTorch",
+    ),
 }
 
 _REGISTRY: dict[str, Entry] = dict(_BUILTINS)

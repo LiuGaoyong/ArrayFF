@@ -204,8 +204,10 @@ def test_qeq_jit_matches_eager(backend):
 
 def test_cg_matches_dense_and_warm_starts():
     atoms = _water()
-    dense = QEq(chi=CHI, J=J, solver_method="dense").charges(atoms)
-    iterative = QEq(chi=CHI, J=J, solver_method="cg")
+    dense = QEq(
+        chi=CHI, J=J, solver_method="dense", backend="numpy"
+    ).charges(atoms)
+    iterative = QEq(chi=CHI, J=J, solver_method="cg", backend="numpy")
     first = iterative.charges(atoms)
     assert iterative._cg_warm is not None
     moved = atoms.copy()
@@ -269,3 +271,98 @@ def test_eem_periodic_gaussian_ewald():
         solver_method="cg",
     )
     np.testing.assert_allclose(iterative.charges(atoms), charges, atol=1e-6)
+
+
+def test_ewald_half_space_and_matrix_free_cg_match_dense():
+    from arrayff.models.electrostatics.solvers.ewald import reciprocal_indices
+
+    atoms = _salt()
+    kv = reciprocal_indices(atoms.cell.array, 2.5)
+    assert len(kv) > 0
+    seen = {tuple(int(x) for x in row) for row in kv}
+    for row in kv:
+        neg = tuple(-int(x) for x in row)
+        assert neg not in seen
+
+    props = ("energy", "forces", "stress", "charges")
+    dense = QEq(
+        chi=SALT["chi"],
+        J=SALT["J"],
+        shielding=1.5,
+        kernel="gaussian",
+        solver_method="dense",
+        skin=0.5,
+    ).evaluate(atoms, properties=props)
+    cg = QEq(
+        chi=SALT["chi"],
+        J=SALT["J"],
+        shielding=1.5,
+        kernel="gaussian",
+        solver_method="cg",
+        skin=0.5,
+    ).evaluate(atoms, properties=props)
+    for name in props:
+        np.testing.assert_allclose(cg[name], dense[name], atol=1e-10)
+
+
+def test_pme_and_minres_match_ewald():
+    from arrayff.models.electrostatics.solvers import EwaldSolver, PMESolver
+
+    atoms = bulk("NaCl", "rocksalt", a=5.64, cubic=True).repeat((2, 2, 2))
+    atoms.rattle(0.1, seed=3)
+    props = ("energy", "forces", "stress", "charges")
+    kw = dict(
+        chi={11: 2.8, 17: 8.3},
+        J={11: 10.0, 17: 12.0},
+        shielding=1.5,
+        kernel="gaussian",
+        backend="numpy",
+    )
+    ew = QEq(**kw, solver="ewald", solver_method="dense").evaluate(
+        atoms, properties=props
+    )
+    mr = QEq(**kw, solver="ewald", solver_method="minres").evaluate(
+        atoms, properties=props
+    )
+    pme = QEq(
+        **kw,
+        solver="pme",
+        solver_method="minres",
+        pme_grid_spacing=0.5,
+    ).evaluate(atoms, properties=props)
+
+    for name in props:
+        np.testing.assert_allclose(mr[name], ew[name], atol=1e-9)
+    np.testing.assert_allclose(pme["energy"], ew["energy"], atol=1e-3)
+    np.testing.assert_allclose(pme["forces"], ew["forces"], atol=5e-4)
+    np.testing.assert_allclose(pme["stress"], ew["stress"], atol=1e-5)
+    np.testing.assert_allclose(pme["charges"], ew["charges"], atol=1e-4)
+
+    # Indefinite H (J < Gaussian self-energy): MINRES still matches dense.
+    indef_kw = dict(
+        chi={11: 2.8, 17: 8.3},
+        J={11: 6.0, 17: 9.4},
+        shielding=1.0,
+        kernel="gaussian",
+        backend="numpy",
+    )
+    indef_dense = QEq(**indef_kw, solver_method="dense").evaluate(
+        atoms, properties=props
+    )
+    indef_mr = QEq(**indef_kw, solver_method="minres").evaluate(
+        atoms, properties=props
+    )
+    for name in props:
+        np.testing.assert_allclose(
+            indef_mr[name], indef_dense[name], atol=1e-7
+        )
+
+    # solver="auto" switches to PME when N >= pme_threshold (iterative solve).
+    auto_small = QEq(
+        **kw, solver="auto", solver_method="minres", pme_threshold=100
+    )
+    assert isinstance(auto_small._solver_for_atoms(atoms), EwaldSolver)
+    auto_large = QEq(
+        **kw, solver="auto", solver_method="minres", pme_threshold=64
+    )
+    assert isinstance(auto_large._solver_for_atoms(atoms), PMESolver)

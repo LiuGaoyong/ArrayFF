@@ -33,5 +33,9 @@ class DirectSolver(CoulombSolver):
             )
         return float(kernel.range)
 
-    def pair_terms(self, r, si, sj, kernel, params, nbrs):
-        return kernel.full(r, si, sj, params)
+    def pair_terms(
+        self, r, si, sj, kernel, params, nbrs, *, with_derivative: bool = True
+    ):
+        return kernel.full(
+            r, si, sj, params, with_derivative=with_derivative
+        )

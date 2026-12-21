@@ -6,9 +6,10 @@ build-backend = "uv_build"
 Homepage = "https://github.com/LiuGaoyong/ArrayFF"
 Repository = "https://github.com/LiuGaoyong/ArrayFF"
 Issues = "https://github.com/LiuGaoyong/ArrayFF/issues/"
+Changelog = "https://github.com/LiuGaoyong/ArrayFF/blob/main/CHANGELOG.md"
 [project]
 name = "arrayff"
-version = "0.2.0"
+version = "0.3.0"
 readme = "README.md"
 description = "The Force Field Library Based on Multiple Array Backends like NumPy, PyTorch and JAX."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]
@@ -41,6 +42,8 @@ builders = ["vesin", "matscipy", "pymatgen", "scikit-learn>=1.5"]
 # autodiff stack they need on the NumPy backend.
 uf3 = ["autograd>=1.6", "autoray>=0.6"]
 reaxff = ["autograd>=1.6", "autoray>=0.6"]
+nequip = ["nequip>=0.6", "torch>=2.3"]
+yaml = ["pyyaml>=6.0"]
 
 [dependency-groups]
 dev = [
@@ -65,6 +68,7 @@ dev = [
 
 [tool.pyright]
 include = ["src/arrayff"]
+executionEnvironments = [{ root = "src" }]
 typeCheckingMode = "basic"
 pythonVersion = "3.12"
 reportMissingImports = false
@@ -112,8 +116,26 @@ line-length = 80
 indent-width = 4
 unsafe-fixes = true
 [tool.ruff.lint]
-select = ["F", "E", "W", "UP", "TID"]
-ignore = ["F722", "D100"]
+select = [
+    "F",
+    "E",
+    "W",
+    "UP",
+    "TID",
+    "B",
+    "PERF102",
+    "RUF009",
+    "RUF012",
+    "RUF034",
+    "RUF100",
+    "PLW1510",
+    "PIE810",
+    "C401",
+    "SIM103",
+]
+ignore = ["F722", "D100", "B027"]
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["arrayff.core.tree.static_field", "static_field"]
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 

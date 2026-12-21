@@ -1,0 +1,39 @@
+# Train Lennard-Jones for Si from scratch (TOML config)
+
+[model]
+spec = "lj"
+species = [14]
+
+[data]
+train = "data/si_train.extxyz"
+valid = "data/si_valid.extxyz"
+energy_shift = "auto"
+
+[loss]
+type = "huber"
+huber_delta = 0.05
+energy = 1.0
+forces = 10.0
+stress = 0.0
+
+[train]
+optimizer = "adamw"
+lr = 5e-3
+weight_decay = 1e-4
+epochs = 1000
+batch_size = 8
+ema_decay = 0.99
+scheduler = "plateau"
+scheduler_factor = 0.6
+scheduler_patience = 5
+min_lr = 1e-6
+early_stopping_lr = 1e-6
+grad_clip = 10.0
+monitor = "loss"
+min_delta = 1e-3
+patience = 20
+seed = 42
+
+[output]
+dir = "runs/lj_scratch"
+export = "lj_si.json"

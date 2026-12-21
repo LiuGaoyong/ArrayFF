@@ -79,6 +79,14 @@ hands them to the `Evaluator`; it differentiates `total_energy` for whatever
 - Reply to the user in Chinese (简体中文) by default.
 - README.md describes only what is implemented and tested. Known limits go
   to its "Limitations" section; do not document plans.
+- Keep `CHANGELOG.md` synchronized with PyPI releases: link every release
+  entry to its PyPI page (`https://pypi.org/project/arrayff/<version>/`) and
+  GitHub tag, keep `pyproject.toml`'s `[project.urls].Changelog` pointing to
+  `CHANGELOG.md`, and mark upcoming versions (e.g. `0.3.0`) as unreleased
+  until published to PyPI.
+- Whenever the package version (or dependencies) in `pyproject.toml` is
+  updated, always run both `uv lock` and `pixi lock` from the repository root
+  to keep `uv.lock` and `pixi.lock` up to date.
 
 ## Adding a model
 

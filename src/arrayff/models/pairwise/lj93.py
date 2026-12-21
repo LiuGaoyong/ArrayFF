@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -39,14 +40,15 @@ class LennardJones93(PairwisePotential):
         shift: bool = False,
         smooth: bool = False,
         layout: str = "edges",
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         super().__init__(
             cutoff,
@@ -61,19 +63,25 @@ class LennardJones93(PairwisePotential):
             skin=skin,
             jit=jit,
             method=method,
+            element_map=element_map,
         )
         self.r0 = r0
         self.depth = depth
         self.mixing = {"r0": "arithmetic", "depth": "geometric"}
 
     def element_parameters(self, elements: np.ndarray) -> PairParameters:
-        r0 = _per_element(self.r0, elements)
-        depth = _per_element(self.depth, elements)
+        key = tuple(int(z) for z in elements)
+        cached = self._param_cache.get(key)
+        if cached is not None:
+            return cached
+        mapped = self._map_elements(elements)
+        r0 = _per_element(self.r0, mapped)
+        depth = _per_element(self.depth, mapped)
         if np.any(r0 <= 0.0):
             raise ValueError("r0 must be positive")
         if np.any(depth < 0.0):
             raise ValueError("depth must be non-negative")
-        return PairParameters(
+        params = PairParameters(
             elements=np.asarray(elements, dtype=np.int64),
             values={
                 "r0": self._to_backend(r0),
@@ -82,3 +90,5 @@ class LennardJones93(PairwisePotential):
             mixing=self.mixing,
             cutoff=None,
         )
+        self._param_cache[key] = params
+        return params

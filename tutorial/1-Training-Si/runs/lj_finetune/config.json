@@ -1,0 +1,54 @@
+{
+ "model": {
+  "spec": "lj",
+  "species": [
+   14
+  ],
+  "frozen": [],
+  "init_from": "runs/lj_scratch/best.pt"
+ },
+ "data": {
+  "train": "data/si_train.extxyz",
+  "valid": "data/si_valid.extxyz",
+  "valid_fraction": 0.0,
+  "energy_key": "energy",
+  "forces_key": "forces",
+  "stress_key": "stress",
+  "energy_shift": "auto"
+ },
+ "loss": {
+  "energy": 5.0,
+  "forces": 10.0,
+  "stress": 0.0,
+  "type": "mse",
+  "huber_delta": 0.01,
+  "per_atom_energy": true,
+  "schedule": []
+ },
+ "train": {
+  "optimizer": "adam",
+  "lr": 0.0005,
+  "weight_decay": 0.0,
+  "epochs": 1000,
+  "batch_size": 8,
+  "patience": 20,
+  "seed": 42,
+  "device": "cpu",
+  "lbfgs_max_iter": 20,
+  "grad_clip": null,
+  "ema_decay": 0.995,
+  "ema_use_num_updates": true,
+  "scheduler": "plateau",
+  "scheduler_factor": 0.6,
+  "scheduler_patience": 5,
+  "scheduler_step_size": 50,
+  "min_lr": 1e-06,
+  "monitor": "loss",
+  "min_delta": 0.001,
+  "early_stopping_lr": 1e-06
+ },
+ "output": {
+  "dir": "runs/lj_finetune",
+  "export": "lj_si_finetuned.json"
+ }
+}

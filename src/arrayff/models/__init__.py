@@ -10,16 +10,25 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from arrayff.models.adp import ADP
 from arrayff.models.base import Potential, PotentialBase
 from arrayff.models.composite import CompositePotential
 from arrayff.models.eam.eam import EAM
+from arrayff.models.electrostatics.fixed import Coulomb
 from arrayff.models.emt.emt import EMT
+from arrayff.models.interlayer import ILP, KolmogorovCrespi
+from arrayff.models.meam import MEAM
+from arrayff.models.pairwise.buck import Buckingham
 from arrayff.models.pairwise.lj import LennardJones
 from arrayff.models.pairwise.lj93 import LennardJones93 as LJ93
 from arrayff.models.pairwise.morse import Morse
-from arrayff.models.meam import MEAM
+from arrayff.models.pairwise.zbl import ZBL
 from arrayff.models.reaxff import ReaxFF
+from arrayff.models.snap import SNAP
+from arrayff.models.sw import StillingerWeber
+from arrayff.models.tersoff import Tersoff
 from arrayff.models.uf import UF2, UF3
+from arrayff.models.vashishta import Vashishta
 from arrayff.models.registry import (
     available_potentials,
     build_potential,
@@ -29,33 +38,48 @@ from arrayff.models.registry import (
 )
 
 __all__ = [
+    "ADP",
+    "ADPTorch",  # type: ignore
     "EAM",
     "EMT",
+    "ILP",
+    "ILPTorch",  # type: ignore
+    "KCTorch",  # type: ignore
+    "KolmogorovCrespi",
     "LJ93",
     "MEAM",
     "ReaxFF",
     "ReaxFFTorch",  # type: ignore
+    "SNAP",
+    "SNAPTorch",  # type: ignore
+    "StillingerWeber",
+    "SWTorch",  # type: ignore
+    "Tersoff",
+    "TersoffTorch",  # type: ignore
     "UF2",
     "UF2Torch",  # type: ignore
     "UF3",
     "UF3Torch",  # type: ignore
+    "Vashishta",
+    "VashishtaTorch",  # type: ignore
     "ArrayFFCalculator",  # type: ignore
-    "CompositePotential",  # type: ignore
-    "EAMCalculator",  # type: ignore
+    "Buckingham",
+    "BuckinghamTorch",  # type: ignore
+    "CompositePotential",
+    "Coulomb",
+    "CoulombTorch",  # type: ignore
     "EAMTorch",  # type: ignore
-    "EMTCalculator",  # type: ignore
     "EMTTorch",  # type: ignore
-    "LJ93Calculator",  # type: ignore
     "LJ93Torch",  # type: ignore
-    "LJCalculator",  # type: ignore
     "LJTorch",  # type: ignore
     "LennardJones",
     "Morse",
-    "MorseCalculator",  # type: ignore
     "MorseTorch",  # type: ignore
     "PairwiseTorch",  # type: ignore
     "Potential",
     "PotentialBase",
+    "ZBL",
+    "ZBLTorch",  # type: ignore
     "available_potentials",
     "build_potential",
     "get_potential",
@@ -64,16 +88,21 @@ __all__ = [
 ]  # type: ignore
 
 _LAZY: dict[str, str] = {
+    "ADPTorch": "arrayff.models.adp._torch",
     "ArrayFFCalculator": "arrayff.interfaces.ase",
-    "LJCalculator": "arrayff.interfaces.ase",
-    "MorseCalculator": "arrayff.interfaces.ase",
-    "LJ93Calculator": "arrayff.interfaces.ase",
-    "EMTCalculator": "arrayff.interfaces.ase",
-    "EAMCalculator": "arrayff.interfaces.ase",
+    "BuckinghamTorch": "arrayff.models.pairwise._torch",
+    "CoulombTorch": "arrayff.models.electrostatics._torch",
+    "ILPTorch": "arrayff.models.interlayer._torch",
+    "KCTorch": "arrayff.models.interlayer._torch",
     "LJTorch": "arrayff.models.pairwise._torch",
     "MorseTorch": "arrayff.models.pairwise._torch",
     "LJ93Torch": "arrayff.models.pairwise._torch",
     "PairwiseTorch": "arrayff.models.pairwise._torch",
+    "SNAPTorch": "arrayff.models.snap._torch",
+    "SWTorch": "arrayff.models.sw._torch",
+    "TersoffTorch": "arrayff.models.tersoff._torch",
+    "VashishtaTorch": "arrayff.models.vashishta._torch",
+    "ZBLTorch": "arrayff.models.pairwise._torch",
     "EMTTorch": "arrayff.models.emt._torch",
     "UF3Torch": "arrayff.models.uf._torch",
     "ReaxFFTorch": "arrayff.models.reaxff._torch",

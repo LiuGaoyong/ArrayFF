@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from arrayff.core.dispatch import do
+from arrayff.core.dispatch import active_indices, do
 from arrayff.core.system import System
 from arrayff.models.reaxff.bond_order import Adjoint, BondState
 from arrayff.models.reaxff.terms.angles import cos_gradient
@@ -30,11 +30,23 @@ def hydrogen_bonds(
     table = params["hbond"]
     species = system.species
     bond, edge = topology.hb_bond, topology.hb_edge
-    d_ji = state.vectors[bond]
-    d_jk = view.vectors[edge]
     r_jk = view.r[edge]
     bo = state.bo[bond]
-    cos = do("sum", d_ji * d_jk, axis=-1) / (state.r[bond] * r_jk)
+    active = do("logical_and", bo >= HB_THRESHOLD, r_jk <= hbond_cut)
+    rows = active_indices(active)
+    if rows is not None:
+        if len(rows) == 0:
+            return do("sum", bo * 0.0)
+        bond = bond[rows]
+        edge = edge[rows]
+        r_jk = r_jk[rows]
+        bo = bo[rows]
+        active = active[rows]
+    d_ji = state.vectors[bond]
+    d_jk = view.vectors[edge]
+    r_ji = state.r[bond]
+    dot_hb = do("sum", d_ji * d_jk, axis=-1)
+    cos = dot_hb / (r_ji * r_jk)
     cos = do("clip", cos, -1.0, 1.0)
     sin4 = (0.5 * (1.0 - cos)) ** 2
     donor = species[topology.bond_target[bond]]
@@ -45,13 +57,14 @@ def hydrogen_bonds(
         return table[name][donor, hydrogen, acceptor]
 
     r0 = parameter("r0_hb")
-    p_hb1, p_hb2, p_hb3 = parameter("p_hb1"), parameter("p_hb2"), parameter(
-        "p_hb3"
+    p_hb1, p_hb2, p_hb3 = (
+        parameter("p_hb1"),
+        parameter("p_hb2"),
+        parameter("p_hb3"),
     )
     exp_bo = do("exp", -p_hb2 * bo)
     exp_r = do("exp", -p_hb3 * (r0 / r_jk + r_jk / r0 - 2.0))
     energy = p_hb1 * (1.0 - exp_bo) * exp_r * sin4
-    active = do("logical_and", bo >= HB_THRESHOLD, r_jk <= hbond_cut)
     if adjoint is not None:
 
         def masked(value: Any) -> Any:
@@ -61,7 +74,9 @@ def hydrogen_bonds(
         adjoint.scatter("bo", g_bo, bond)
         g_r = masked(energy * (-p_hb3) * (1.0 / r0 - r0 / (r_jk * r_jk)))
         adjoint.scatter("edge_r", g_r, edge)
-        _, d_first, d_second = cos_gradient(d_ji, d_jk, limit=1.0)
+        _, d_first, d_second = cos_gradient(
+            d_ji, d_jk, limit=1.0, dot=dot_hb, n1=r_ji, n2=r_jk
+        )
         g_cos = masked(
             p_hb1 * (1.0 - exp_bo) * exp_r * (-0.5) * (1.0 - cos)
         )

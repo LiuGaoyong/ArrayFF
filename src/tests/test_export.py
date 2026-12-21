@@ -9,22 +9,22 @@ import pytest
 from ase import Atoms
 from ase.build import bulk
 
+from arrayff.data import data_dir, resolve_potential
 from arrayff.io.export import export, read_parameters_json
 
 torch = pytest.importorskip("torch")
 
 TESTS = pathlib.Path(__file__).parent
-FFIELD = TESTS / "data" / "reaxff" / "ffield.reax.cho"
-NBMO = TESTS / "data" / "uf3" / "NbMo_test.uf3"
-MEAM_DIR = TESTS / 'data' / 'meam'
+FFIELD = resolve_potential("ffield.reax.cho", "reaxff")
+NBMO = TESTS / "test_uf3.uf3"
+MEAM_DIR = data_dir("meam")
 
 
 def _nudge(module) -> None:
     """Move every trainable parameter so the export is not the input."""
     generator = torch.Generator().manual_seed(1)
     with torch.no_grad():
-        # nn.Module.parameters explicitly: UF3 shadows it with an attribute.
-        for parameter in torch.nn.Module.parameters(module):
+        for parameter in module.parameters():
             if parameter.requires_grad:
                 noise = torch.randn(
                     parameter.shape, generator=generator, dtype=parameter.dtype

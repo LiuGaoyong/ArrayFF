@@ -1,0 +1,42 @@
+# Fine-tune EAM for Si from a bundled Cu_zhou.eam.alloy file via element_map (YAML config)
+
+model:
+  spec: eam
+  species: [14]
+  eam:
+    potential: Cu_zhou.eam.alloy
+    element_map:
+      1: Si
+
+data:
+  train: data/si_train.extxyz
+  valid: data/si_valid.extxyz
+  energy_shift: auto
+
+loss:
+  type: huber
+  huber_delta: 0.05
+  energy: 1.0
+  forces: 10.0
+  stress: 0.0
+
+train:
+  optimizer: adam
+  lr: 5.0e-4
+  epochs: 1000
+  batch_size: 4
+  ema_decay: 0.995
+  scheduler: plateau
+  scheduler_factor: 0.6
+  scheduler_patience: 5
+  min_lr: 1.0e-6
+  early_stopping_lr: 1.0e-6
+  grad_clip: 5.0
+  monitor: loss
+  min_delta: 1.0e-3
+  patience: 20
+  seed: 42
+
+output:
+  dir: runs/eam_finetune
+  export: Si_finetuned.eam.alloy

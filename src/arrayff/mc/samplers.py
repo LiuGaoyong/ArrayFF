@@ -28,14 +28,6 @@ def _cell_volume(atoms: Atoms) -> float:
     return float(atoms.get_volume()) if atoms.cell.rank == 3 else 0.0
 
 
-def _prefer_conjugate_gradient(potential: Any) -> None:
-    """Charge solves inside a Monte Carlo run use the iterative solver."""
-    if getattr(potential, "solver_method", None) == "dense":
-        potential.solver_method = "cg"
-    for component in getattr(potential, "components", ()) or ():
-        _prefer_conjugate_gradient(component)
-
-
 def _resolve_potential(potential: Any) -> Any:
     """Return a :class:`PotentialBase` from a spec / calculator / potential."""
     from arrayff.models.base import PotentialBase
@@ -94,7 +86,6 @@ class MonteCarlo(Dynamics):
             loginterval=loginterval,
         )
         self._potential = _resolve_potential(potential)
-        _prefer_conjugate_gradient(self._potential)
         self.energy = float(self._potential.energy(self.atoms))
         self.rng = np.random.default_rng(rng)
         self.moves = list(moves)
@@ -172,7 +163,6 @@ class MonteCarlo(Dynamics):
             self._pending_forces = np.asarray(result["forces"], dtype=float)
             return float(result["energy"]) - self.energy
         if self._local.applies(move):
-            self._local.ensure(self.atoms)
             delta = self._local.try_delta(self.atoms, move, trial)
             if delta is not None:
                 self._used_local = True
@@ -256,10 +246,13 @@ class MonteCarlo(Dynamics):
         while self.nsteps < self.max_steps:
             self.step()
             self.nsteps += 1
-            self._sync_calc()
+            if self.observers:
+                self._sync_calc()
             self.log()
             self.call_observers()
             yield self.nsteps >= self.max_steps
+        if not self.observers:
+            self._sync_calc()
 
     def run(
         self,
@@ -396,6 +389,7 @@ class GrandCanonical(MonteCarlo):
         max_step: float = 0.1,
         min_n: int = 0,
         max_n: int | None = None,
+        z_bounds: tuple[float, float] | None = None,
         moves=None,
         rng=None,
         logfile: Any = None,
@@ -414,7 +408,9 @@ class GrandCanonical(MonteCarlo):
         if moves is None:
             moves = [
                 DisplacementMove(max_step),
-                InsertDeleteMove(elements, min_n=min_n, max_n=max_n),
+                InsertDeleteMove(
+                    elements, min_n=min_n, max_n=max_n, z_bounds=z_bounds
+                ),
             ]
         super().__init__(
             atoms,
@@ -447,6 +443,8 @@ class NVE(MonteCarlo):
         logfile: Any = None,
         trajectory: Any = None,
     ) -> None:
+        if demon_energy < 0.0:
+            raise ValueError("demon_energy must be non-negative")
         self.demon_energy = float(demon_energy)
         if moves is None:
             moves = [DisplacementMove(max_step)]

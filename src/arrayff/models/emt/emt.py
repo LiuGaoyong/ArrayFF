@@ -8,15 +8,18 @@ automatic differentiation instead of hand coded derivatives.
 
 from __future__ import annotations
 
+import dataclasses as dc
 from collections.abc import Mapping, Sequence
 from math import log, sqrt
 from typing import Any
 
 import numpy as np
+from ase import Atoms
 from ase.data import atomic_numbers, chemical_symbols
 from ase.units import Bohr
 
 from arrayff.core.dispatch import do
+from arrayff.core.exceptions import ScopeError
 from arrayff.core.system import System, graph_sum, graph_volume
 from arrayff.models.base import Potential
 from arrayff.neighbors.container import Neighbors
@@ -56,7 +59,9 @@ _CUTOFF_EPS = 1e-4
 _FCC_SHELLS = ((12.0, 1.0), (6.0, sqrt(2.0)), (24.0, sqrt(3.0)))
 
 
-def _gamma1_gamma2(s0: Any, eta2: Any, kappa: Any, rc: float, acut: float):
+def _gamma1_gamma2(
+    s0: Any, eta2: Any, kappa: Any, rc: float, acut: float
+) -> tuple[Any, Any]:
     """Return the two fcc lattice sums used by EMT (ASE convention).
 
     Element-wise in ``s0``, ``eta2`` and ``kappa`` (lengths in Angstrom) and
@@ -153,17 +158,18 @@ class EMT(Potential[dict[str, Any]]):
         cutoff: float | None = None,
         *,
         asap_cutoff: bool = False,
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
         layout: str | None = None,
         parameters: Mapping[Any, Any] | None = None,
         cutoff_s0: Mapping[Any, float] | None = None,
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         self.asap_cutoff = bool(asap_cutoff)
         self.table = _parameter_table(parameters)
@@ -189,18 +195,30 @@ class EMT(Potential[dict[str, Any]]):
             jit=jit,
             method=method,
             layout=layout,
+            element_map=element_map,
         )
+        if self.asap_cutoff:
+            self.capabilities = dc.replace(self.capabilities, batched=False)
+
+    def _batch_context(self, atoms_list: Sequence[Atoms]):
+        if self.asap_cutoff:
+            raise ScopeError(
+                "EMT with asap_cutoff=True evaluates one structure at a time"
+            )
+        return super()._batch_context(atoms_list)
 
     def _cutoff_for(self, atoms) -> float:
         if not self.asap_cutoff:
             return self.cutoff
-        return _cutoff(True, np.asarray(atoms.numbers), self.cutoff_s0)[1]
+        mapped = self._map_elements(np.asarray(atoms.numbers))
+        return _cutoff(True, mapped, self.cutoff_s0)[1]
 
     def _rows(self, elements: Sequence[int] | np.ndarray) -> np.ndarray:
         """The ``(n, 7)`` table rows of ``elements`` (table units)."""
+        arr = np.asarray(elements, dtype=np.int64)
+        symbols = self._map_symbols(arr)
         rows = []
-        for z in elements:
-            symbol = chemical_symbols[int(z)]
+        for z, symbol in zip(arr, symbols, strict=True):
             if symbol not in self.table:
                 raise NotImplementedError(
                     f"No EMT potential for {symbol} (Z={int(z)})"
@@ -216,7 +234,8 @@ class EMT(Potential[dict[str, Any]]):
         The cutoff (``rc``, ``acut``, neighbour cutoff) comes from the
         frozen ``cutoff_s0`` table, not from ``raw``.
         """
-        rc, rc_list, acut = _cutoff(self.asap_cutoff, elements, self.cutoff_s0)
+        mapped = self._map_elements(np.asarray(elements, dtype=np.int64))
+        rc, rc_list, acut = _cutoff(self.asap_cutoff, mapped, self.cutoff_s0)
         s0 = raw["s0"] * Bohr
         eta2 = raw["eta2"] / Bohr
         kappa = raw["kappa"] / Bohr
@@ -266,75 +285,113 @@ class EMT(Potential[dict[str, Any]]):
         if view.size == 0:
             return -e0, view, (view.r if with_derivatives else None)
 
-        species_i = view.gather_i(species)
-        species_j = view.gather_j(species)
-        s0_i = params["s0"][species_i]
-        s0_j = params["s0"][species_j]
-        eta2_i = params["eta2"][species_i]
-        eta2_j = params["eta2"][species_j]
-        kappa_i = params["kappa"][species_i]
-        kappa_j = params["kappa"][species_j]
-        chi = params["n0"][species_j] / params["n0"][species_i]
+        single_species = len(params["s0"]) == 1
+        if single_species:
+            s0_j = params["s0"][0]
+            eta2_j = params["eta2"][0]
+            kappa_j = params["kappa"][0]
+            s0_i = s0_j
+            eta2_i = eta2_j
+            kappa_i = kappa_j
+            chi: Any = 1.0
+        else:
+            species_i = view.gather_i(species)
+            species_j = view.gather_j(species)
+            s0_i = params["s0"][species_i]
+            s0_j = params["s0"][species_j]
+            eta2_i = params["eta2"][species_i]
+            eta2_j = params["eta2"][species_j]
+            kappa_i = params["kappa"][species_i]
+            kappa_j = params["kappa"][species_j]
+            chi = params["n0"][species_j] / params["n0"][species_i]
 
         r = view.r
-        inside = view.valid(r < params["cutoff"])
-        weight = 1.0 / (1.0 + do("exp", params["acut"] * (r - params["rc"])))
+        inside = view.valid(do("logical_and", r < params["cutoff"], r > 0.0))
+        r_safe = do("where", inside, r, params["rc"])
+        weight = 1.0 / (
+            1.0 + do("exp", params["acut"] * (r_safe - params["rc"]))
+        )
         weight = do("where", inside, weight, 0.0)
 
-        exp_eta_j = do("exp", -eta2_j * (r - beta * s0_j))
-        sigma1 = view.to_atoms(exp_eta_j * chi * weight)
-        has_neighbor = (
-            view.to_atoms(do("where", inside, r * 0.0 + 1.0, 0.0)) > 0
+        exp_eta_j = do("exp", -eta2_j * (r_safe - beta * s0_j))
+        sigma1 = view.to_atoms(
+            exp_eta_j * weight if single_species else exp_eta_j * chi * weight
         )
+        has_neighbor = sigma1 > 0.0
         sigma1_safe = do("where", has_neighbor, sigma1, 1.0)
-        eta2 = params["eta2"][species]
-        ds = -do("log", sigma1_safe * params["inv12gamma1"][species]) / (
-            beta * eta2
+        eta2 = params["eta2"][0] if single_species else params["eta2"][species]
+        inv12g1 = (
+            params["inv12gamma1"][0]
+            if single_species
+            else params["inv12gamma1"][species]
         )
+        ds = -do("log", sigma1_safe * inv12g1) / (beta * eta2)
 
-        lam = params["lambda"][species]
-        kappa = params["kappa"][species]
-        v0 = params["V0"][species]
+        lam = (
+            params["lambda"][0] if single_species else params["lambda"][species]
+        )
+        kappa = (
+            params["kappa"][0] if single_species else params["kappa"][species]
+        )
+        v0 = params["V0"][0] if single_species else params["V0"][species]
         exp_lam = do("exp", -lam * ds)
         exp_kappa = do("exp", -kappa * ds)
         e_embedding = e0 * (1.0 + lam * ds) * exp_lam + 6.0 * v0 * exp_kappa
 
-        nhalf = params["neghalfv0overgamma2"][species]
-        es = (
-            view.gather_i(nhalf)
-            * do("exp", -kappa_j * (r / beta - s0_j))
-            * chi
-            * weight
-        )
-        eo = (
-            view.gather_j(nhalf)
-            * do("exp", -kappa_i * (r / beta - s0_i))
-            / chi
-            * weight
-        )
-        e_pair = 0.5 * view.to_atoms(es + eo)
+        if single_species:
+            nhalf_0 = params["neghalfv0overgamma2"][0]
+            es = (
+                nhalf_0 * do("exp", -kappa_j * (r_safe / beta - s0_j)) * weight
+            )
+            eo = es
+            e_pair = view.to_atoms(es)
+        else:
+            nhalf = params["neghalfv0overgamma2"][species]
+            es = (
+                view.gather_i(nhalf)
+                * do("exp", -kappa_j * (r_safe / beta - s0_j))
+                * chi
+                * weight
+            )
+            eo = (
+                view.gather_j(nhalf)
+                * do("exp", -kappa_i * (r_safe / beta - s0_i))
+                / chi
+                * weight
+            )
+            e_pair = 0.5 * view.to_atoms(es + eo)
 
         energies = do("where", has_neighbor, e_embedding + e_pair - e0, -e0)
         if not with_derivatives:
             return energies, view, None
 
         dw_dr_over_w = do("where", inside, params["acut"] * (weight - 1.0), 0.0)
-        exp_eta_i = do("exp", -eta2_i * (r - beta * s0_i))
-        dsigma1s = exp_eta_j * chi * weight * (dw_dr_over_w - eta2_j)
-        dsigma1o = exp_eta_i / chi * weight * (dw_dr_over_w - eta2_i)
+        dsigma1s = (
+            exp_eta_j * weight * (dw_dr_over_w - eta2_j)
+            if single_species
+            else exp_eta_j * chi * weight * (dw_dr_over_w - eta2_j)
+        )
+        if single_species:
+            dsigma1o = dsigma1s
+        else:
+            exp_eta_i = do("exp", -eta2_i * (r_safe - beta * s0_i))
+            dsigma1o = exp_eta_i / chi * weight * (dw_dr_over_w - eta2_i)
         dE_dds = -e0 * lam * lam * ds * exp_lam - 6.0 * v0 * kappa * exp_kappa
         dE_dsigma1 = dE_dds / (-beta * eta2 * sigma1_safe)
         embedding_derivative = (
             view.gather_i(dE_dsigma1) * dsigma1s
             + view.gather_j(dE_dsigma1) * dsigma1o
         )
-        pair_derivative = es * (dw_dr_over_w - kappa_j / beta) + eo * (
-            dw_dr_over_w - kappa_i / beta
-        )
+        if single_species:
+            pair_derivative = 2.0 * es * (dw_dr_over_w - kappa_j / beta)
+        else:
+            pair_derivative = es * (dw_dr_over_w - kappa_j / beta) + eo * (
+                dw_dr_over_w - kappa_i / beta
+            )
         derivative = do(
             "where", inside, embedding_derivative + pair_derivative, 0.0
         )
-        coefficient = do("where", inside, derivative / r, 0.0)
+        coefficient = do("where", inside, derivative / r_safe, 0.0)
         return energies, view, coefficient
 
     def per_atom_energy(

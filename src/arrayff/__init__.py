@@ -9,23 +9,22 @@ concrete array library.
 
 from __future__ import annotations
 
-import importlib
 from importlib.metadata import PackageNotFoundError, version
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from arrayff import _compat
-
-_compat.install()
-
-from arrayff import core  # noqa: E402
-from arrayff.models import (  # noqa: E402
+from arrayff import core, data
+from arrayff.models import (
     CompositePotential,
     LennardJones,
     available_potentials,
     build_potential,
     get_potential,
 )
-from arrayff.models.electrostatics import QEq  # noqa: E402
+from arrayff.models.electrostatics import QEq
+
+if TYPE_CHECKING:
+    from arrayff.interfaces.ase import ArrayFFCalculator
+    from arrayff.interfaces.torch import TorchModel
 
 try:
     __version__ = version("arrayff")
@@ -42,10 +41,9 @@ __all__ = [
     "available_potentials",
     "build_potential",
     "core",
+    "data",
     "get_potential",
 ]
-
-_LEGACY_PACKAGES = ("utils", "potentials", "electrostatics")
 
 
 def __getattr__(name: str) -> Any:
@@ -57,6 +55,4 @@ def __getattr__(name: str) -> Any:
         from arrayff.interfaces.torch import TorchModel
 
         return TorchModel
-    if name in _LEGACY_PACKAGES:
-        return importlib.import_module(f"arrayff.{name}")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

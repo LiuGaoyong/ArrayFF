@@ -2,28 +2,33 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, ClassVar
 
 import numpy as np
 import torch
 from torch import nn
 
 from arrayff.models._torch import TorchPotential
+from arrayff.models.pairwise.buck import Buckingham
+from arrayff.models.pairwise.forms import PairForm, ZBL_A0, ZBL_EXP, ZBL_KE
 from arrayff.models.pairwise.lj import (
     KIM_LJ_PARAMETERS,
     SIGMA_TO_R0,
     LennardJones,
 )
 from arrayff.models.pairwise.lj93 import LennardJones93
-from arrayff.models.pairwise.forms import PairForm
 from arrayff.models.pairwise.morse import Morse
 from arrayff.models.pairwise.params import PairParameters
+from arrayff.models.pairwise.zbl import ZBL
 
 __all__ = [
+    "BuckinghamTorch",
     "LJ93Torch",
     "LJTorch",
     "MorseTorch",
     "PairwiseTorch",
+    "ZBLTorch",
 ]
 
 
@@ -36,10 +41,11 @@ class PairwiseTorch(TorchPotential):
     """
 
     potential_cls: type
-    potential_kwargs: dict[str, Any] = {}
+    potential_kwargs: ClassVar[dict[str, Any]] = {}
     # Set by ``potential_cls.__init__``; declared here because pyright
     # otherwise resolves it through ``nn.Module.__getattr__``.
     form: PairForm
+    mixing: dict[str, str]
 
     def __init__(
         self,
@@ -47,6 +53,7 @@ class PairwiseTorch(TorchPotential):
         initial: dict[int, dict[str, float]],
         *,
         cutoff: float = 10.0,
+        element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -58,9 +65,10 @@ class PairwiseTorch(TorchPotential):
             backend="torch",
             dtype=dtype,
             device=device,
+            element_map=element_map,
             **self.potential_kwargs,
         )
-        self.elements = sorted(int(z) for z in species)
+        self.elements = sorted({int(z) for z in species})
         names = self.form.param_names
         missing = [
             (z, name)
@@ -105,8 +113,9 @@ class PairwiseTorch(TorchPotential):
             )
 
     def _params(self, elements: np.ndarray) -> PairParameters:
-        self._check(elements)
-        index = [self.elements.index(int(z)) for z in elements]
+        mapped = self._map_elements(elements)  # type: ignore[attr-defined]
+        self._check(mapped)
+        index = [self.elements.index(int(z)) for z in mapped]
         full = self.parameters_for_pairs()
         return PairParameters(
             elements=np.asarray(elements, dtype=np.int64),
@@ -123,12 +132,17 @@ class PairwiseTorch(TorchPotential):
         values = {
             name: {
                 z: float(v)
-                for z, v in zip(self.elements, torch.exp(raw).tolist())
+                for z, v in zip(
+                    self.elements, torch.exp(raw).tolist(), strict=True
+                )
             }
             for name, raw in self.raw.items()
         }
         options = dict(self.potential_kwargs)
         options.update(values)
+        options.setdefault(
+            "element_map", getattr(self, "_element_map", None)
+        )
         options.update(kwargs)
         return self.potential_cls(
             **options,
@@ -137,22 +151,23 @@ class PairwiseTorch(TorchPotential):
             smooth=self.smooth,
         )
 
-    def forward(self, atoms: Any) -> torch.Tensor:
-        return self.energy_tensor(atoms)
-
 
 class MorseTorch(PairwiseTorch, Morse):
     """Trainable Morse potential."""
 
     potential_cls = Morse
-    potential_kwargs = {"r0": 1.0, "depth": 1.0, "a": 1.0}
+    potential_kwargs: ClassVar[dict[str, Any]] = {
+        "r0": 1.0,
+        "depth": 1.0,
+        "a": 1.0,
+    }
 
 
 class LJ93Torch(PairwiseTorch, LennardJones93):
     """Trainable Lennard-Jones 9-3 potential."""
 
     potential_cls = LennardJones93
-    potential_kwargs = {"r0": 1.0, "depth": 1.0}
+    potential_kwargs: ClassVar[dict[str, Any]] = {"r0": 1.0, "depth": 1.0}
 
 
 class LJTorch(LennardJones, TorchPotential):
@@ -169,6 +184,7 @@ class LJTorch(LennardJones, TorchPotential):
         species: list[int] | tuple[int, ...],
         *,
         max_neighbors: int | None = None,
+        element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -178,8 +194,9 @@ class LJTorch(LennardJones, TorchPotential):
             backend="torch",
             dtype=dtype,
             max_neighbors=max_neighbors,
+            element_map=element_map,
         )
-        self.elements = sorted(int(z) for z in species)
+        self.elements = sorted({int(z) for z in species})
         epsilon = np.array([KIM_LJ_PARAMETERS[z][1] for z in self.elements])
         sigma = np.array([KIM_LJ_PARAMETERS[z][2] for z in self.elements])
         cutoff = np.array([KIM_LJ_PARAMETERS[z][0] for z in self.elements])
@@ -195,7 +212,7 @@ class LJTorch(LennardJones, TorchPotential):
         self._init_placement(dtype, device)
 
     def element_parameters(self, elements: np.ndarray) -> PairParameters:
-        found = [int(z) for z in elements]
+        found = [int(z) for z in self._map_elements(elements)]
         if not set(found) <= set(self.elements):
             raise ValueError(
                 f"LJTorch was built for elements {self.elements}, got {found}"
@@ -211,5 +228,121 @@ class LJTorch(LennardJones, TorchPotential):
             cutoff=self.cutoff_table[index],
         )
 
-    def forward(self, atoms: Any) -> torch.Tensor:
-        return self.energy_tensor(atoms)
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> LennardJones:
+        """Plain :class:`LennardJones` holding the current trained values."""
+        eps = torch.exp(self.raw_epsilon).detach().cpu().tolist()
+        sig = torch.exp(self.raw_sigma).detach().cpu().tolist()
+        cuts = self.cutoff_table.detach().cpu().tolist()
+        return LennardJones(
+            sigma=dict(zip(self.elements, sig, strict=True)),
+            epsilon=dict(zip(self.elements, eps, strict=True)),
+            cutoff=dict(zip(self.elements, cuts, strict=True)),
+            shift=self.shift,
+            smooth=self.smooth,
+            backend=backend,
+            dtype=dtype,
+            device=device,
+            max_neighbors=self.max_neighbors,
+            builder=self.builder,
+            skin=self.skin,
+            layout=self.layout,
+            element_map=self._element_map,
+            **kwargs,
+        )
+
+
+class BuckinghamTorch(PairwiseTorch, Buckingham):
+    """Trainable Buckingham potential (per-element log-parametrised)."""
+
+    potential_cls = Buckingham
+    potential_kwargs: ClassVar[dict[str, Any]] = {
+        "A": 1000.0,
+        "rho": 0.3,
+        "C": 10.0,
+    }
+
+
+class ZBLTorch(ZBL, TorchPotential):
+    """ZBL potential with trainable per-element effective nuclear charges."""
+
+    def __init__(
+        self,
+        species: list[int] | tuple[int, ...],
+        *,
+        inner: float = 1.0,
+        cutoff: float = 2.0,
+        z: dict[int, float] | None = None,
+        ke: float = ZBL_KE,
+        max_neighbors: int | None = None,
+        element_map: Mapping[int | str, int | str] | None = None,
+        dtype: torch.dtype = torch.float64,
+        device: Any = None,
+    ) -> None:
+        nn.Module.__init__(self)
+        ZBL.__init__(
+            self,
+            inner=inner,
+            cutoff=cutoff,
+            z=z,
+            ke=ke,
+            backend="torch",
+            dtype=dtype,
+            max_neighbors=max_neighbors,
+            element_map=element_map,
+        )
+        self.elements = sorted({int(el) for el in species})
+        init_z = np.array(
+            [
+                float(z[el]) if (z is not None and el in z) else float(el)
+                for el in self.elements
+            ],
+            dtype=float,
+        )
+        self.raw_z = nn.Parameter(
+            torch.log(torch.as_tensor(init_z, dtype=dtype))
+        )
+        self._init_placement(dtype, device)
+
+    def element_parameters(self, elements: np.ndarray) -> PairParameters:
+        found = [int(el) for el in self._map_elements(elements)]
+        if not set(found) <= set(self.elements):
+            raise ValueError(
+                f"ZBLTorch was built for elements {self.elements}, got {found}"
+            )
+        index = [self.elements.index(el) for el in found]
+        charges = torch.exp(self.raw_z)[index]
+        pref = self.ke * charges[:, None] * charges[None, :]
+        z_pow = charges**ZBL_EXP
+        inv_a = (z_pow[:, None] + z_pow[None, :]) / ZBL_A0
+        return PairParameters(
+            elements=np.asarray(elements, dtype=np.int64),
+            values={"pref": pref, "inv_a": inv_a},
+            mixing={},
+            cutoff=None,
+        )
+
+    def as_potential(self, **kwargs: Any) -> ZBL:
+        z_map = {
+            el: float(val)
+            for el, val in zip(
+                self.elements,
+                torch.exp(self.raw_z).detach().tolist(),
+                strict=True,
+            )
+        }
+        options: dict[str, Any] = {"element_map": self._element_map}
+        options.update(kwargs)
+        return ZBL(
+            inner=self.inner,
+            cutoff=self.cutoff,
+            z=z_map,
+            ke=self.ke,
+            **options,
+        )

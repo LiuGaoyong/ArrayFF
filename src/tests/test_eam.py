@@ -114,3 +114,80 @@ def test_analytic_matches_autodiff_and_stress(table_file):
         calc.stress(atoms, method="autodiff"),
         atol=1e-8,
     )
+
+
+def test_all_bundled_eam_files_parse():
+    from arrayff.data import data_dir
+    from arrayff.io.eam_setfl import read_eam
+
+    eam_dir = data_dir("eam")
+    files = [
+        p
+        for p in sorted(eam_dir.iterdir())
+        if p.suffix in (".alloy", ".fs", ".setfl")
+    ]
+    assert len(files) >= 20
+    for p in files:
+        tbl = read_eam(p)
+        assert len(tbl.elements) > 0
+        assert all(z > 0 for z in tbl.elements)
+    # Cu_zhou.eam.alloy declares ``1 Cu`` in line 4 and ``1`` in line 6.
+    assert read_eam(eam_dir / "Cu_zhou.eam.alloy").elements == (29,)
+    # NiO.eam.fs omits the optional lattice name on O's header line.
+    assert read_eam(eam_dir / "NiO.eam.fs").elements == (28, 8)
+
+
+@pytest.mark.parametrize(
+    ("case", "pot_file", "e_atol", "f_atol"),
+    [
+        ("eam_cu_zhou", "Cu_zhou.eam.alloy", 1e-10, 1e-9),
+        ("eam_alcu", "AlCu.eam.alloy", 5e-2, 5e-2),
+    ],
+)
+def test_eam_alloy_matches_lammps_snapshot(
+    case: str, pot_file: str, e_atol: float, f_atol: float
+):
+    from _lammps_snapshot import (
+        assert_frames_match,
+        load_snapshot,
+        unpack_frames,
+    )
+
+    frames = unpack_frames(load_snapshot(__file__), case)
+    pot = EAM(pot_file, backend="numpy")
+    assert_frames_match(
+        pot, frames, energy_atol=e_atol, energy_rtol=1e-2, force_atol=f_atol
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "pot_file", "specs", "e_atol", "f_atol"),
+    [
+        ("eam_cu_zhou", "Cu_zhou.eam.alloy", ["Cu"], 1e-10, 1e-9),
+        ("eam_alcu", "AlCu.eam.alloy", ["Al", "Cu"], 5e-2, 5e-2),
+    ],
+)
+def test_eam_alloy_matches_lammps(
+    case: str, pot_file: str, specs: list[str], e_atol: float, f_atol: float
+):
+    from _lammps_snapshot import (
+        load_snapshot,
+        require_lammps,
+        run_lammps_single_point,
+        unpack_frames,
+    )
+    from arrayff.data import resolve_potential
+
+    cmd = require_lammps(pair_styles=("eam/alloy",))
+    atoms = unpack_frames(load_snapshot(__file__), case)[0]["atoms"]
+    pot_path = resolve_potential(pot_file, "eam")
+    pot = EAM(pot_path, backend="numpy")
+    e, f = pot.energy_and_forces(atoms)
+    e_lmp, f_lmp, _ = run_lammps_single_point(
+        cmd,
+        atoms,
+        f"pair_style eam/alloy\npair_coeff * * {pot_path} {' '.join(specs)}",
+        specorder=specs,
+    )
+    assert np.isclose(float(e), e_lmp, atol=e_atol, rtol=1e-2)
+    np.testing.assert_allclose(f, f_lmp, atol=f_atol)

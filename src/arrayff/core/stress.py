@@ -14,19 +14,9 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from arrayff.core import ad
-from arrayff.core.dispatch import (
-    device_of,
-    do,
-    dtype_of,
-    to_backend,
-    to_numpy,
-)
-
 __all__ = [
     "VOIGT_PAIRS",
     "strain_basis",
-    "stress_autodiff",
     "stress_finite_difference",
     "voigt_derivative_to_stress",
 ]
@@ -61,33 +51,6 @@ def voigt_derivative_to_stress(derivative: Any, volume: float) -> np.ndarray:
         ]
     )
     return sigma / volume
-
-
-def stress_autodiff(
-    energy: Callable[[Any, Any], Any],
-    positions: Any,
-    cell: Any,
-    volume: float,
-    backend: str,
-) -> np.ndarray:
-    """Differentiate ``energy(positions, cell)`` with respect to strain."""
-    basis = to_backend(
-        strain_basis(),
-        backend,
-        dtype=dtype_of(positions),
-        device=device_of(positions),
-    )
-    zero = do("zeros", (6,), like=positions)
-
-    def strained(strain_params: Any) -> Any:
-        strain = do("einsum", "k,kij->ij", strain_params, basis)
-        deform = do("eye", 3, like=positions) + strain
-        return energy(
-            do("matmul", positions, deform), do("matmul", cell, deform)
-        )
-
-    derivative = to_numpy(ad.jacrev(strained)(zero))
-    return voigt_derivative_to_stress(derivative, volume)
 
 
 def stress_finite_difference(

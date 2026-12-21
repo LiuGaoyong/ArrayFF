@@ -8,12 +8,13 @@ import numpy as np
 import pytest
 from ase import Atoms
 
+from arrayff.data import resolve_potential
 from arrayff.models.reaxff import TERMS, ReaxFF
 from arrayff.models.registry import build_potential
 
-DATA = pathlib.Path(__file__).parent / "data" / "reaxff"
-FFIELD = DATA / "ffield.reax.cho"
-REFERENCE = np.load(DATA / "reference.npz")
+FFIELD = resolve_potential("ffield.reax.cho", "reaxff")
+with np.load(pathlib.Path(__file__).with_suffix(".npz")) as _ref:
+    REFERENCE = {k: _ref[k] for k in _ref.files}
 LAMMPS_TERMS = list(REFERENCE["term_names"])
 CASES = (
     "ch3ch2oh",
@@ -60,7 +61,7 @@ def test_stages_cover_every_term():
 @pytest.mark.parametrize("name", CASES)
 def test_terms_match_lammps(calc, name, stage):
     components = calc.components(_atoms(name))
-    reference = dict(zip(LAMMPS_TERMS, REFERENCE[f"{name}_terms"]))
+    reference = dict(zip(LAMMPS_TERMS, REFERENCE[f"{name}_terms"], strict=True))
     for term in STAGES[stage]:
         assert components[term] == pytest.approx(reference[term], abs=1e-9), (
             term
@@ -71,7 +72,7 @@ def test_reference_exercises_every_term():
     """The fixtures are only useful if every term is non-zero somewhere."""
     for term in TERMS:
         values = [
-            dict(zip(LAMMPS_TERMS, REFERENCE[f"{n}_terms"]))[term]
+            dict(zip(LAMMPS_TERMS, REFERENCE[f"{n}_terms"], strict=True))[term]
             for n in CASES
         ]
         assert max(abs(v) for v in values) > 1e-6, term
@@ -265,7 +266,9 @@ def test_external_charge_model():
     bare = ReaxFF(FFIELD, charges="none")
     components = bare.components(atoms)
     assert components["coulomb"] == components["polarization"] == 0.0
-    reference = dict(zip(LAMMPS_TERMS, REFERENCE["water_dimer_terms"]))
+    reference = dict(
+        zip(LAMMPS_TERMS, REFERENCE["water_dimer_terms"], strict=True)
+    )
     expected = sum(
         v for k, v in reference.items() if k not in ("coulomb", "polarization")
     )
@@ -432,7 +435,7 @@ def test_reaxff_torch_parameter_gradients_match_finite_differences():
         energy(), [module.ffield_params[n] for n in names]
     )
     checked = 0
-    for name, gradient in zip(names, grads):
+    for name, gradient in zip(names, grads, strict=True):
         flat = module.ffield_params[name].view(-1)
         order = torch.argsort(gradient.view(-1).abs(), descending=True)
         for index in order[:3].tolist():
@@ -645,3 +648,72 @@ def test_reaxff_torch_cutoff_gradients_match_finite_differences():
         assert float(gradient[index]) == pytest.approx(
             numeric, rel=1e-5, abs=1e-7
         ), index
+
+
+def test_solver_method_cg_and_auto_match_dense_and_lammps():
+    """Matrix-free CG and ``solver_method='auto'`` match dense and LAMMPS."""
+    atoms = _atoms("water_dimer")
+    props = ("energy", "forces", "stress", "charges")
+    dense = ReaxFF(FFIELD, backend="numpy", solver_method="dense").evaluate(
+        atoms, properties=props
+    )
+    cg = ReaxFF(FFIELD, backend="numpy", solver_method="cg").evaluate(
+        atoms, properties=props
+    )
+    auto_cg = ReaxFF(
+        FFIELD, backend="numpy", solver_method="auto", cg_threshold=4
+    ).evaluate(atoms, properties=props)
+    for out in (cg, auto_cg):
+        assert out["energy"] == pytest.approx(dense["energy"], abs=1e-9)
+        np.testing.assert_allclose(out["forces"], dense["forces"], atol=1e-9)
+        np.testing.assert_allclose(out["stress"], dense["stress"], atol=1e-9)
+        np.testing.assert_allclose(out["charges"], dense["charges"], atol=1e-10)
+        np.testing.assert_allclose(
+            out["charges"], REFERENCE["water_dimer_charges"], atol=1e-9
+        )
+    # Also check relaxed charge_response matches between dense (Cholesky reuse)
+    # and matrix-free CG.
+    r_dense = ReaxFF(
+        FFIELD,
+        backend="numpy",
+        solver_method="dense",
+        charge_response="relaxed",
+    ).evaluate(atoms, properties=("energy", "forces", "stress"))
+    r_cg = ReaxFF(
+        FFIELD,
+        backend="numpy",
+        solver_method="cg",
+        charge_response="relaxed",
+    ).evaluate(atoms, properties=("energy", "forces", "stress"))
+    assert r_cg["energy"] == pytest.approx(r_dense["energy"], abs=1e-9)
+    np.testing.assert_allclose(r_cg["forces"], r_dense["forces"], atol=1e-9)
+    np.testing.assert_allclose(r_cg["stress"], r_dense["stress"], atol=1e-9)
+
+
+@pytest.mark.parametrize("name", ("ch3ch2oh", "water_dimer", "mixture"))
+def test_reaxff_matches_lammps_live(calc, name: str):
+    from _lammps_snapshot import require_lammps, run_lammps_single_point
+    from ase import units
+
+    cmd = require_lammps(pair_styles=("reaxff",), fix_styles=("qeq/reaxff",))
+    atoms = _atoms(name)
+    out = calc.evaluate(atoms, properties=("energy", "forces", "charges"))
+    kcal = units.kcal / units.mol
+    pe, fl, ql = run_lammps_single_point(
+        cmd,
+        atoms,
+        (
+            "pair_style reaxff NULL checkqeq yes\n"
+            f"pair_coeff * * {FFIELD} C H O\n"
+            "neighbor 2.0 bin\n"
+            "fix q all qeq/reaxff 1 0.0 10.0 1.0e-14 reaxff maxiter 4000"
+        ),
+        specorder=["C", "H", "O"],
+        atom_style="charge",
+        units="real",
+        pre_read="atom_modify map array sort 0 0.0",
+    )
+    assert ql is not None
+    assert float(out["energy"]) == pytest.approx(pe * kcal, abs=1e-8)
+    np.testing.assert_allclose(out["forces"], fl * kcal, atol=1e-8)
+    np.testing.assert_allclose(out["charges"], ql, atol=1e-9)

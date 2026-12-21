@@ -108,3 +108,90 @@ def test_registry():
     assert calc.cutoff == 8.0
     with pytest.raises(KeyError):
         get_potential("does-not-exist")
+
+
+@pytest.mark.parametrize(
+    ("case", "kwargs"),
+    [
+        (
+            "lj_shifted",
+            dict(sigma=3.405, epsilon=0.01032, cutoff=8.5, shift=True),
+        ),
+        (
+            "lj_unshifted",
+            dict(sigma=3.405, epsilon=0.01032, cutoff=8.5, shift=False),
+        ),
+        (
+            "lj_binary",
+            dict(
+                sigma={18: 3.405, 36: 3.655},
+                epsilon={18: 0.01032, 36: 0.0141},
+                cutoff=8.5,
+                shift=True,
+            ),
+        ),
+    ],
+)
+def test_lj_matches_lammps_snapshot(case: str, kwargs: dict) -> None:
+    from _lammps_snapshot import (
+        assert_frames_match,
+        load_snapshot,
+        unpack_frames,
+    )
+
+    snap = load_snapshot(__file__)
+    frames = unpack_frames(snap, case)
+    pot = LennardJones(**kwargs, backend="numpy")
+    assert_frames_match(pot, frames, energy_atol=1e-12, force_atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("case", "kwargs", "script", "specorder"),
+    [
+        (
+            "lj_shifted",
+            dict(sigma=3.405, epsilon=0.01032, cutoff=8.5, shift=True),
+            (
+                "pair_style lj/cut 8.5\n"
+                "pair_coeff 1 1 0.01032 3.405\n"
+                "pair_modify shift yes"
+            ),
+            ["Ar"],
+        ),
+        (
+            "lj_binary",
+            dict(
+                sigma={18: 3.405, 36: 3.655},
+                epsilon={18: 0.01032, 36: 0.0141},
+                cutoff=8.5,
+                shift=True,
+            ),
+            (
+                "pair_style lj/cut 8.5\n"
+                "pair_coeff 1 1 0.01032 3.405\n"
+                "pair_coeff 2 2 0.0141 3.655\n"
+                "pair_modify mix arithmetic shift yes"
+            ),
+            ["Ar", "Kr"],
+        ),
+    ],
+)
+def test_lj_matches_lammps(
+    case: str, kwargs: dict, script: str, specorder: list[str]
+) -> None:
+    from _lammps_snapshot import (
+        load_snapshot,
+        require_lammps,
+        run_lammps_single_point,
+        unpack_frames,
+    )
+
+    cmd = require_lammps(pair_styles=("lj/cut",))
+    atoms = unpack_frames(load_snapshot(__file__), case)[0]["atoms"]
+    pot = LennardJones(**kwargs, backend="numpy")
+    e, f = pot.energy_and_forces(atoms)
+    e_lmp, f_lmp, _ = run_lammps_single_point(
+        cmd, atoms, script, specorder=specorder
+    )
+    assert np.isclose(float(e), e_lmp, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(f, f_lmp, atol=1e-12)

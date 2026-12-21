@@ -95,7 +95,8 @@ def call_vib(
     """
     if calc is not None:
         atoms.calc = make_calculator(calc)
-    assert atoms.calc is not None, "Please set calculator."
+    if atoms.calc is None:
+        raise ValueError("Please set calculator.")
     atoms.calc.reset()
 
     with TemporaryDirectory() as tmpdir:
@@ -143,9 +144,8 @@ def call_optimization(
     OptimizationResult
         The optimized atoms trajectory and whether the optimization converged.
     """
-    assert method in OPTIMIZE_METHODS, (
-        f"Method {method} not found in `ase.optimize`."
-    )
+    if method not in OPTIMIZE_METHODS:
+        raise ValueError(f"Method {method!r} not found in `ase.optimize`.")
     if record_interval < 1:
         raise ValueError("record_interval must be a positive integer")
     OPT_CLS: type[Optimizer] = OPTIMIZE_METHODS[method]
@@ -156,7 +156,8 @@ def call_optimization(
     if not is_band:
         if calc is not None:
             atoms.calc = make_calculator(calc)
-        assert atoms.calc is not None, "Please set calculator."
+        if atoms.calc is None:
+            raise ValueError("Please set calculator.")
         atoms.calc.reset()
     optimizer: Optimizer = OPT_CLS(atoms)  # type: ignore
     recorded_at = [-1]

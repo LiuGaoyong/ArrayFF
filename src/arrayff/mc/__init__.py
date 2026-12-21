@@ -13,6 +13,7 @@ from arrayff.mc.moves import (
     InsertDeleteMove,
     SwapMove,
     VolumeMove,
+    thermal_de_broglie,
 )
 from arrayff.mc.observables import MCRunResult
 from arrayff.mc.samplers import (
@@ -23,9 +24,6 @@ from arrayff.mc.samplers import (
     NVT,
 )
 
-# Old name of the shared loop; kept so existing imports keep working.
-MetropolisMC = MonteCarlo
-
 __all__ = [
     "DisplacementMove",
     "ForceBiasMove",
@@ -33,7 +31,6 @@ __all__ = [
     "InsertDeleteMove",
     "LocalEnergy",
     "MCRunResult",
-    "MetropolisMC",
     "MonteCarlo",
     "NPT",
     "NVE",
@@ -41,4 +38,5 @@ __all__ = [
     "SwapMove",
     "TimeStampedMove",
     "VolumeMove",
+    "thermal_de_broglie",
 ]

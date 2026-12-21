@@ -40,20 +40,37 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     train = commands.add_parser("train", help="fit a model to reference data")
-    train.add_argument("config", nargs="?", help="TOML configuration file")
+    train.add_argument(
+        "config", nargs="?", help="TOML, YAML or JSON configuration file"
+    )
     train.add_argument("--spec", help="model spec, e.g. lj or reaxff+qeq")
     train.add_argument("--species", help="atomic numbers, e.g. 1,6,8")
     train.add_argument("--data", help="training structures (ase.io.read)")
     train.add_argument("--valid", help="validation structures")
+    train.add_argument(
+        "--energy-shift",
+        help="per-species reference energy offset ('auto' or omit)",
+    )
     train.add_argument("--epochs", type=int)
     train.add_argument("--lr", type=float)
     train.add_argument("--batch-size", type=int)
-    train.add_argument("--optimizer", choices=("adam", "lbfgs"))
+    train.add_argument("--optimizer", choices=("adam", "adamw", "lbfgs"))
+    train.add_argument("--loss-type", choices=("mse", "mae", "huber"))
+    train.add_argument("--ema-decay", type=float)
+    train.add_argument(
+        "--scheduler", choices=("none", "plateau", "cosine", "step")
+    )
+    train.add_argument("--grad-clip", type=float)
     train.add_argument("--device")
+    train.add_argument("--dtype", choices=("float64", "float32"))
     train.add_argument("--out", help="output directory (default: run)")
     train.add_argument(
         "--export",
         help="file or directory written from best.pt at the end",
+    )
+    train.add_argument(
+        "--init-from",
+        help="checkpoint whose weights initialise fine-tuning",
     )
     train.add_argument("--resume", help="checkpoint to continue from")
     train.add_argument(
@@ -68,10 +85,12 @@ def _parser() -> argparse.ArgumentParser:
     evaluate.add_argument("checkpoint")
     evaluate.add_argument("--data", required=True)
     evaluate.add_argument("--batch-size", type=int)
+    evaluate.add_argument("--device")
     evaluate.add_argument("--json", help="also write the metrics to this file")
 
     export = commands.add_parser("export", help="write trained parameters")
     export.add_argument("checkpoint")
+    export.add_argument("--device")
     export.add_argument(
         "--out",
         required=True,
@@ -91,8 +110,7 @@ def _export_path(values: list[str]) -> Any:
         return values[0]
     if not all(sep and name and path for name, sep, path in pairs):
         raise ValueError(
-            "several --out values must all be COMPONENT=FILE, got "
-            f"{values}"
+            f"several --out values must all be COMPONENT=FILE, got {values}"
         )
     return {name.strip(): path for name, _, path in pairs}
 
@@ -105,18 +123,25 @@ def _species(text: str | None) -> list[int] | None:
 
 def _train(args: argparse.Namespace) -> int:
     from arrayff.cli.config import build_config
-    from arrayff.cli.training import train
+    from arrayff.train import train
 
     flags: dict[str, Any] = {
         "model.spec": args.spec,
         "model.species": _species(args.species),
+        "model.init_from": args.init_from,
         "data.train": args.data,
         "data.valid": args.valid,
+        "data.energy_shift": args.energy_shift,
+        "loss.type": args.loss_type,
         "train.epochs": args.epochs,
         "train.lr": args.lr,
         "train.batch_size": args.batch_size,
         "train.optimizer": args.optimizer,
+        "train.ema_decay": args.ema_decay,
+        "train.scheduler": args.scheduler,
+        "train.grad_clip": args.grad_clip,
         "train.device": args.device,
+        "train.dtype": args.dtype,
         "output.dir": args.out,
         "output.export": args.export,
     }
@@ -127,16 +152,24 @@ def _train(args: argparse.Namespace) -> int:
 
 
 def _evaluate(args: argparse.Namespace) -> int:
-    from arrayff.cli.training import (
+    from arrayff.train import (
         evaluate_model,
         load_structures,
         model_from_checkpoint,
     )
 
-    model, checkpoint = model_from_checkpoint(args.checkpoint)
+    model, checkpoint = model_from_checkpoint(
+        args.checkpoint, device=args.device
+    )
     config = checkpoint["config"]
     structures = load_structures(args.data, config["data"])
-    size = args.batch_size or int(config["train"]["batch_size"])
+    size = (
+        int(config["train"]["batch_size"])
+        if args.batch_size is None
+        else int(args.batch_size)
+    )
+    if size < 1:
+        raise ValueError("batch_size must be at least 1")
     metrics = evaluate_model(model, structures, config["loss"], size)
     text = json.dumps(metrics, indent=1)
     print(text)
@@ -147,10 +180,10 @@ def _evaluate(args: argparse.Namespace) -> int:
 
 
 def _export(args: argparse.Namespace) -> int:
-    from arrayff.cli.training import model_from_checkpoint
     from arrayff.io.export import export
+    from arrayff.train import model_from_checkpoint
 
-    model, _ = model_from_checkpoint(args.checkpoint)
+    model, _ = model_from_checkpoint(args.checkpoint, device=args.device)
     for path in export(model, _export_path(args.out)):
         print(path)
     return 0
@@ -163,7 +196,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         _require_torch()
         return commands[args.command](args)
-    except (ArrayFFError, ValueError, KeyError, FileNotFoundError) as exc:
+    except (
+        ArrayFFError,
+        ValueError,
+        TypeError,
+        KeyError,
+        FileNotFoundError,
+    ) as exc:
         print(f"arrayff {args.command}: error: {exc}", file=sys.stderr)
         return 2
 

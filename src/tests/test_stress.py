@@ -8,7 +8,7 @@ from ase.build import bulk
 from ase.calculators.emt import EMT as AseEMT
 from ase.calculators.lj import LennardJones as AseLJ
 
-from arrayff.models import EMTCalculator
+from arrayff import ArrayFFCalculator
 from arrayff.models import EMT, LennardJones
 
 
@@ -51,7 +51,7 @@ def test_diagonal_stress_is_isotropic_for_cubic_crystal():
 
 def test_calculator_exposes_stress():
     atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
-    atoms.calc = EMTCalculator()
+    atoms.calc = ArrayFFCalculator("emt")
     stress = atoms.get_stress()
     assert stress.shape == (6,)
     assert abs(stress[0] - stress[1]) < 1e-9

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import copy
 import pathlib
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -47,6 +48,7 @@ from arrayff.io.reaxff_ffield import (
     OFFDIAG_FIELDS,
     TORSION_FIELDS,
     ReaxFFParameters,
+    template_ffield,
 )
 from arrayff.models._torch import TorchPotential
 from arrayff.models.reaxff.model import ReaxFF
@@ -148,19 +150,26 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
     """
 
     _override: torch.Tensor
+    _general_frozen: torch.Tensor
+    _general_initial: torch.Tensor
+    _light: torch.Tensor
+    _general_frozen: torch.Tensor
+    _general_initial: torch.Tensor
+    _light: torch.Tensor
 
     def __init__(
         self,
-        ffield: str | pathlib.Path | ReaxFFParameters,
-        species: list[int] | tuple[int, ...],
+        ffield: str | pathlib.Path | ReaxFFParameters | None = None,
+        species: list[int] | tuple[int, ...] | None = None,
         *,
         trainable: tuple[str, ...] | list[str] = SECTIONS,
         charges: str = "qeq",
         charge_response: str = "frozen",
         bond_cut: float = 5.0,
         hbond_cut: float = 7.5,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
+        element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -168,6 +177,20 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         if unknown:
             raise ValueError(
                 f"unknown ReaxFF sections {unknown}; choose from {SECTIONS}"
+            )
+        if ffield is None:
+            if not species:
+                raise ValueError(
+                    "ReaxFFTorch requires either an ffield file or species "
+                    "to initialise from scratch"
+                )
+            from ase.data import chemical_symbols
+
+            ffield = template_ffield(
+                [
+                    chemical_symbols[int(z)]
+                    for z in sorted({int(x) for x in species})
+                ]
             )
         nn.Module.__init__(self)
         ReaxFF.__init__(
@@ -181,12 +204,19 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
             dtype=dtype,
             builder=builder,
             skin=skin,
+            element_map=element_map,
         )
-        from ase.data import chemical_symbols
-
         ff = self.forcefield
-        self.elements = sorted(int(z) for z in species)
-        self.symbols = [chemical_symbols[z] for z in self.elements]
+        if not species:
+            from ase.data import atomic_numbers
+
+            species = [
+                atomic_numbers[sym]
+                for sym in ff.elements
+                if sym in atomic_numbers
+            ]
+        self.elements = sorted({int(z) for z in species})
+        self.symbols = self._map_symbols(np.asarray(self.elements))
         size = len(self.symbols)
         tables, _ = self._numpy_tables(np.asarray(self.elements))
         self.trainable_sections = tuple(trainable)
@@ -267,9 +297,9 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         # Reach of the cached tables: the bond radius of every species pair
         # (of ``self.elements``) and the upper taper radius they were built
         # with.  ``_refresh_reach`` grows them when the parameters do.
-        self._bond_reach = np.asarray(self._numpy_tables(
-            np.asarray(self.elements)
-        )[1], dtype=float).copy()
+        self._bond_reach = np.asarray(
+            self._numpy_tables(np.asarray(self.elements))[1], dtype=float
+        ).copy()
         self._taper_reach = float(self.swb)
         self._reach_key: tuple | None = None
         self._init_placement(dtype, device)
@@ -291,7 +321,7 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         """Bond radius ``(S, S)`` and ``swb`` of the current parameters."""
         with torch.no_grad():
             general = self._general().detach().cpu().numpy()
-            pair = self._full_tables()["pair"]
+            pair = self._pair_table(self._atom_table())
             names = (
                 "has_sigma",
                 "has_pi",
@@ -321,8 +351,11 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
 
     def _refresh_reach(self) -> None:
         """Grow the table reach (and drop cached tables) when needed."""
+        reach_sections = ("general", "atom", "bond", "offdiag")
         key = tuple(
-            (p.data_ptr(), p._version) for p in self.ffield_params.values()
+            (self.ffield_params[s].data_ptr(), self.ffield_params[s]._version)
+            for s in reach_sections
+            if s in self.ffield_params
         )
         if key == self._reach_key:
             return
@@ -360,20 +393,21 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         return super()._context(atoms)
 
     # -- tables ----------------------------------------------------------------
-    def _scatter(self, section: str, column: int) -> torch.Tensor:
-        """Table of field ``column`` of ``section`` (zero where absent)."""
+    def _scatter_all(self, section: str) -> tuple[torch.Tensor, ...]:
+        """Scatter every column of ``section`` in one ``index_put`` call."""
         rows = self.ffield_params[section]
+        n_cols = rows.shape[1]
         positions = getattr(self, f"_pos_{section}")
         owners = getattr(self, f"_own_{section}")
-        base = rows.new_zeros(self._shapes[section])
+        base = rows.new_zeros(self._shapes[section] + (n_cols,))
         if positions.shape[0] == 0:
-            return base
+            return base.unbind(-1)
         index = tuple(positions[:, axis] for axis in range(positions.shape[1]))
-        return base.index_put(index, rows[owners, column])
+        return base.index_put(index, rows[owners]).unbind(-1)
 
     def _atom_table(self) -> dict[str, torch.Tensor]:
         columns = self.ffield_params["atom"].unbind(-1)
-        atom = dict(zip(_ATOM_TRAINED, columns))
+        atom = dict(zip(_ATOM_TRAINED, columns, strict=True))
         atom["valency_val"] = torch.where(
             self._light, atom["valency_boc"], atom["valency_val"]
         )
@@ -398,12 +432,16 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
             "ecore": _geometric(atom["ecore2"]),
             "acore": _geometric(atom["acore2"]),
         }
+        offdiag_cols = self._scatter_all("offdiag")
         for k, (name, key, factor) in enumerate(_OVERRIDES):
             column = OFFDIAG_FIELDS.index(key)
-            value = factor * self._scatter("offdiag", column)
+            value = factor * offdiag_cols[column]
             pair[name] = torch.where(self._override[k], value, pair[name])
+        bond_cols = self._scatter_all("bond")
         for column, name in enumerate(_BOND_NAMES):
-            pair[name] = self._scatter("bond", column)
+            pair[name] = bond_cols[column]
+        for name, buffer in self._fixed.get("pair", {}).items():
+            pair.setdefault(name, getattr(self, buffer))
         return pair
 
     def _full_tables(self) -> dict[str, dict[str, Any]]:
@@ -418,10 +456,8 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
             ("torsion", "torsion"),
             ("hbond", "hbond"),
         ):
-            tables[group] = {
-                name: self._scatter(section, column)
-                for column, name in enumerate(_FIELDS[section])
-            }
+            cols = self._scatter_all(section)
+            tables[group] = dict(zip(_FIELDS[section], cols, strict=True))
         for group, names in self._fixed.items():
             for name, buffer in names.items():
                 tables[group].setdefault(name, getattr(self, buffer))
@@ -500,3 +536,32 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
                 for column, name in enumerate(fields):
                     record[name] = float(values[section][row, column])
         return ff
+
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> ReaxFF:
+        """Plain :class:`ReaxFF` holding the current trained force field."""
+        options: dict[str, Any] = {
+            "charges": self.charge_mode,
+            "bond_cut": self.bond_cut,
+            "hbond_cut": self.hbond_cut,
+            "nonb_cut": None,
+            "thb_cut": self.thb_cut,
+            "thb_cutsq": self.thb_cutsq,
+            "charge_response": self.charge_response,
+            "solver_method": self.solver_method,
+            "cg_threshold": self.cg_threshold,
+            "backend": backend,
+            "dtype": dtype,
+            "device": device,
+            "builder": self.builder,
+            "skin": self.skin,
+            "element_map": self._element_map,
+        }
+        options.update(kwargs)
+        return ReaxFF(self.as_parameters(), **options)

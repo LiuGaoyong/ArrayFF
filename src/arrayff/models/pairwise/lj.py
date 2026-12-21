@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -45,28 +46,30 @@ class LennardJones(PairwisePotential):
         self,
         sigma: float | dict[int, float] | None = None,
         epsilon: float | dict[int, float] | None = None,
-        cutoff: float | None = None,
+        cutoff: float | Mapping[int, float] | None = None,
         *,
         shift: bool | None = None,
         smooth: bool = False,
         layout: str = "edges",
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         self.kim = sigma is None and epsilon is None
+        self._element_cutoffs: dict[int, float] | None = None
         if self.kim:
             if cutoff is not None:
                 raise ValueError(
                     "The KIM universal model fixes the cutoff at 4*sigma; "
                     "pass explicit sigma/epsilon to use a global cutoff."
                 )
-            cutoff = max(c for c, _, _ in KIM_LJ_PARAMETERS.values())
+            max_cutoff = max(c for c, _, _ in KIM_LJ_PARAMETERS.values())
             shift = True if shift is None else shift
             # Lorentz-Berthelot: arithmetic r0/cutoff, geometric depth.
             mixing = {
@@ -80,10 +83,24 @@ class LennardJones(PairwisePotential):
             if cutoff is None:
                 raise ValueError("An explicit cutoff is required.")
             shift = False if shift is None else shift
-            mixing = {"r0": "arithmetic", "depth": "geometric"}
+            if isinstance(cutoff, Mapping):
+                self._element_cutoffs = {
+                    int(k): float(v) for k, v in cutoff.items()
+                }
+                if not self._element_cutoffs:
+                    raise ValueError("Per-element cutoff mapping is empty.")
+                max_cutoff = max(self._element_cutoffs.values())
+                mixing = {
+                    "r0": "arithmetic",
+                    "depth": "geometric",
+                    "cutoff": "arithmetic",
+                }
+            else:
+                max_cutoff = float(cutoff)
+                mixing = {"r0": "arithmetic", "depth": "geometric"}
 
         super().__init__(
-            cutoff,
+            max_cutoff,
             shift=shift,
             smooth=smooth,
             layout=layout,
@@ -95,6 +112,7 @@ class LennardJones(PairwisePotential):
             skin=skin,
             jit=jit,
             method=method,
+            element_map=element_map,
         )
         self.sigma = sigma
         self.epsilon = epsilon
@@ -106,18 +124,27 @@ class LennardJones(PairwisePotential):
         The KIM model mixes per element cutoffs arithmetically, so the
         largest element cutoff bounds every pair cutoff.
         """
-        if not self.kim:
+        if not self.kim and self._element_cutoffs is None:
             return self.cutoff
-        numbers = np.unique(np.asarray(atoms.numbers, dtype=np.int64))
+        numbers = self._map_elements(
+            np.unique(np.asarray(atoms.numbers, dtype=np.int64))
+        )
         try:
+            if self._element_cutoffs is not None:
+                return max(self._element_cutoffs[int(z)] for z in numbers)
             return max(KIM_LJ_PARAMETERS[int(z)][0] for z in numbers)
         except (KeyError, ValueError):
             return self.cutoff
 
     def element_parameters(self, elements: np.ndarray) -> PairParameters:
+        key = tuple(int(z) for z in elements)
+        cached = self._param_cache.get(key)
+        if cached is not None:
+            return cached
+        mapped = self._map_elements(elements)
         if self.kim:
             try:
-                rows = [KIM_LJ_PARAMETERS[int(z)] for z in elements]
+                rows = [KIM_LJ_PARAMETERS[int(z)] for z in mapped]
             except KeyError as exc:
                 raise KeyError(
                     f"No KIM Lennard-Jones parameters for Z={exc.args[0]}"
@@ -126,9 +153,13 @@ class LennardJones(PairwisePotential):
             epsilon = np.array([row[1] for row in rows])
             sigma = np.array([row[2] for row in rows])
         else:
-            sigma = _per_element(self.sigma, elements)  # type: ignore[arg-type]
-            epsilon = _per_element(self.epsilon, elements)  # type: ignore[arg-type]
-            cutoff = None
+            sigma = _per_element(self.sigma, mapped)  # type: ignore[arg-type]
+            epsilon = _per_element(self.epsilon, mapped)  # type: ignore[arg-type]
+            cutoff = (
+                None
+                if self._element_cutoffs is None
+                else _per_element(self._element_cutoffs, mapped)
+            )
 
         if np.any(sigma <= 0.0):
             raise ValueError("sigma must be positive")
@@ -136,7 +167,7 @@ class LennardJones(PairwisePotential):
             raise ValueError("epsilon must be non-negative")
 
         values = {"r0": SIGMA_TO_R0 * sigma, "depth": epsilon}
-        return PairParameters(
+        params = PairParameters(
             elements=np.asarray(elements, dtype=np.int64),
             values={
                 name: self._to_backend(value)
@@ -145,3 +176,5 @@ class LennardJones(PairwisePotential):
             mixing=self.mixing,
             cutoff=None if cutoff is None else self._to_backend(cutoff),
         )
+        self._param_cache[key] = params
+        return params

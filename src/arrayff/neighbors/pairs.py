@@ -80,14 +80,21 @@ class PairView(NamedTuple):
         v = self.vectors
         if system.n_graphs == 1:
             if self.padded:
-                total = do("einsum", "nm,nmi,nmj->ij", coefficient, v, v)
+                cv = do("reshape", coefficient[..., None] * v, (-1, 3))
+                v2 = do("reshape", v, (-1, 3))
+                total = do("matmul", do("transpose", cv), v2)
             else:
-                total = do("einsum", "e,ei,ej->ij", coefficient, v, v)
+                total = do(
+                    "matmul", do("transpose", coefficient[:, None] * v), v
+                )
             return 0.5 * do("reshape", total, (1, 3, 3))
-        outer = coefficient[..., None, None] * (
-            v[..., :, None] * v[..., None, :]
+        if self.padded:
+            per_atom = do("einsum", "nm,nmi,nmj->nij", coefficient, v, v)
+            return 0.5 * graph_sum(per_atom, system)
+        outer = coefficient[:, None, None] * (v[:, :, None] * v[:, None, :])
+        return 0.5 * segment_sum(
+            outer, system.batch[self.centre], system.n_graphs
         )
-        return 0.5 * graph_sum(self.to_atoms(outer), system)
 
 
 def pair_view(system: System, table: Any) -> PairView:
@@ -96,7 +103,7 @@ def pair_view(system: System, table: Any) -> PairView:
     n_atoms = int(positions.shape[0])
     if isinstance(table, NeighborPaddedTable):
         vectors = positions[table.index] - positions[:, None, :]
-        if table.index.shape[1] > 0:
+        if table.index.shape[1] > 0 and system.has_pbc:
             centres = None
             if system.n_graphs > 1:
                 centres = do("arange", n_atoms, like=system.species)
@@ -117,7 +124,7 @@ def pair_view(system: System, table: Any) -> PairView:
         raise TypeError(f"Unsupported neighbour table {type(table).__name__}")
     source, target = table.source, table.target
     vectors = positions[target] - positions[source]
-    if len(source) > 0:
+    if len(source) > 0 and system.has_pbc:
         vectors = vectors + lattice_shift(table.shift, system, source)
     squared = do("sum", vectors * vectors, axis=-1)
     # Padding edges (masked edge list of a jit call) have zero length; as

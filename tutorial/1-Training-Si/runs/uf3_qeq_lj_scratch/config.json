@@ -1,0 +1,70 @@
+{
+ "model": {
+  "spec": "uf3+qeq+lj",
+  "species": [
+   14
+  ],
+  "frozen": [],
+  "init_from": null,
+  "uf3": {
+   "r_min": 1.0,
+   "r_cut": 5.0,
+   "n_intervals": 12,
+   "r_cut_3b": 4.0,
+   "n_intervals_3b": 6
+  },
+  "qeq": {
+   "chi": {
+    "14": 4.5
+   },
+   "J": {
+    "14": 6.0
+   },
+   "kernel": "gaussian"
+  }
+ },
+ "data": {
+  "train": "data/si_train.extxyz",
+  "valid": "data/si_valid.extxyz",
+  "valid_fraction": 0.0,
+  "energy_key": "energy",
+  "forces_key": "forces",
+  "stress_key": "stress",
+  "energy_shift": "auto"
+ },
+ "loss": {
+  "energy": 1.0,
+  "forces": 10.0,
+  "stress": 0.0,
+  "type": "huber",
+  "huber_delta": 0.05,
+  "per_atom_energy": true,
+  "schedule": []
+ },
+ "train": {
+  "optimizer": "adamw",
+  "lr": 0.005,
+  "weight_decay": 1e-05,
+  "epochs": 1000,
+  "batch_size": 4,
+  "patience": 20,
+  "seed": 42,
+  "device": "cpu",
+  "lbfgs_max_iter": 20,
+  "grad_clip": 10.0,
+  "ema_decay": 0.99,
+  "ema_use_num_updates": true,
+  "scheduler": "plateau",
+  "scheduler_factor": 0.6,
+  "scheduler_patience": 5,
+  "scheduler_step_size": 50,
+  "min_lr": 1e-06,
+  "monitor": "loss",
+  "min_delta": 0.001,
+  "early_stopping_lr": 1e-06
+ },
+ "output": {
+  "dir": "runs/uf3_qeq_lj_scratch",
+  "export": "exported/"
+ }
+}

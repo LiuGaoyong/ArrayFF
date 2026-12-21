@@ -156,7 +156,7 @@ def test_pqeq_torch_parameter_gradient(implicit):
     analytic = [p.grad.detach().clone() for p in parameters]
     step = 1e-5
     with torch.no_grad():
-        for parameter, gradient in zip(parameters, analytic):
+        for parameter, gradient in zip(parameters, analytic, strict=True):
             assert float(gradient.abs().sum()) > 0.0
             for index in range(parameter.numel()):
                 original = float(parameter[index])
@@ -229,7 +229,7 @@ def _assert_implicit_matches(module, loss) -> None:
     explicit = _parameter_gradients(module, loss)
     module.implicit = True
     numeric = _relaxed_differences(module, loss)
-    for got, plain, reference in zip(implicit, explicit, numeric):
+    for got, plain, reference in zip(implicit, explicit, numeric, strict=True):
         expected = reference.numpy()
         assert float(np.abs(expected).max()) > 1e-3
         # Observed agreement ~1e-8 relative; limited by the finite step
@@ -307,7 +307,7 @@ def test_pqeq_torch_implicit_keeps_values():
                 module.forces_tensor(atoms).detach(),
             )
         )
-    for a, b in zip(*results):
+    for a, b in zip(*results, strict=True):
         assert torch.equal(a, b)
 
 
@@ -582,7 +582,11 @@ def test_relax_trial_matches_full_rebuild():
             assert energy == pytest.approx(ref_energy, abs=1e-11)
             np.testing.assert_allclose(charges, ref_charges, atol=1e-11)
             np.testing.assert_allclose(gradient, ref_gradient, atol=1e-10)
-            np.testing.assert_allclose(hessian, ref_hessian, rtol=1e-12)
+            np.testing.assert_allclose(
+                hessian[:, None, None] * np.eye(3)[None],
+                ref_hessian,
+                rtol=1e-12,
+            )
 
 
 def test_relax_trial_rows_follow_table_rebuild():

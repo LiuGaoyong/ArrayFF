@@ -43,7 +43,10 @@ def test_triplets_match_brute_force(table_cls):
     found = sorted(
         key(a, b, c)
         for a, b, c in zip(
-            triplets.edge_first, triplets.edge_second, triplets.center
+            triplets.edge_first,
+            triplets.edge_second,
+            triplets.center,
+            strict=True,
         )
     )
     if table_cls is NeighborPaddedTable:

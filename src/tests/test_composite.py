@@ -170,8 +170,7 @@ def test_shared_table_with_mixed_skins_stays_exact():
     from arrayff.models.meam import MEAM
     from arrayff.models.pairwise.lj import LennardJones
 
-    data = "src/tests/data/meam/"
-    lib, cu = data + "library.meam", data + "Cu.meam"
+    lib, cu = "library.meam", "Cu.meam"
     props = ("energy", "forces", "stress")
     atoms = bulk("Cu", "fcc", a=3.4, cubic=True).repeat((2, 2, 2))
     atoms.rattle(0.35, seed=1)

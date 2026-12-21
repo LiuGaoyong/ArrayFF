@@ -38,9 +38,10 @@ class EMTTorch(EMT, TorchPotential):
         parameters: Mapping[Any, Any] | None = None,
         asap_cutoff: bool = False,
         max_neighbors: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
         layout: str | None = None,
+        element_map: Mapping[int | str, int | str] | None = None,
         dtype: torch.dtype = torch.float64,
         device: Any = None,
     ) -> None:
@@ -56,15 +57,24 @@ class EMTTorch(EMT, TorchPotential):
             skin=skin,
             layout=layout,
             parameters=parameters,
+            element_map=element_map,
         )
         if species is None:
             from ase.data import atomic_numbers
 
             species = [atomic_numbers[s] for s in self.table]
-        self.elements = sorted(int(z) for z in species)
+        self.elements = sorted({int(z) for z in species})
         # np.array copies: optimizer steps must not write into the table.
-        table = np.array(self._rows(self.elements), dtype=float)
-        initial = dict(zip(EMT_PARAMETER_NAMES, table.T))
+        rows = []
+        for z in self.elements:
+            symbol = chemical_symbols[z]
+            if symbol not in self.table:
+                raise NotImplementedError(
+                    f"No EMT potential for {symbol} (Z={z})"
+                )
+            rows.append(self.table[symbol])
+        table = np.array(rows, dtype=float)
+        initial = dict(zip(EMT_PARAMETER_NAMES, table.T, strict=True))
         values = {"E0": np.log(-initial["E0"])}
         values.update({n: np.log(initial[n]) for n in _POSITIVE})
         self.raw = nn.ParameterDict(
@@ -93,13 +103,14 @@ class EMTTorch(EMT, TorchPotential):
         return out
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        found = [int(z) for z in elements]
+        found = [int(z) for z in self._map_elements(elements)]
         if not set(found) <= set(self.elements):
             raise ValueError(
                 f"EMTTorch was built for elements {self.elements}, got {found}"
             )
         index = [self.elements.index(z) for z in found]
-        raw = {name: value[index] for name, value in self.values().items()}
+        raw = {"E0": -torch.exp(self.raw["E0"][index])}
+        raw.update({n: torch.exp(self.raw[n][index]) for n in _POSITIVE})
         return self._derived(np.asarray(elements), raw)
 
     def as_parameters(self) -> dict[str, tuple[float, ...]]:
@@ -121,9 +132,7 @@ class EMTTorch(EMT, TorchPotential):
             "asap_cutoff": self.asap_cutoff,
             "parameters": self.as_parameters(),
             "cutoff_s0": dict(self.cutoff_s0),
+            "element_map": self._element_map,
         }
         options.update(kwargs)
         return EMT(self.explicit_cutoff, **options)
-
-    def forward(self, atoms: Any) -> torch.Tensor:
-        return self.energy_tensor(atoms)

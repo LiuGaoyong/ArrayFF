@@ -1,7 +1,11 @@
 test.*
 **tmp**/
+**/.DS_Store
 **/plan.md
 kim.log
+log.lammps
+tutorial/0-Diffusion-tfMC/tfMC_zh.ipynb
+tutorial/2-Adsorption-GCMC-MD/GCMC_MD_zh.ipynb
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

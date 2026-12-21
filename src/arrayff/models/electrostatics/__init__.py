@@ -13,7 +13,15 @@ imported lazily.
 from __future__ import annotations
 
 import importlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from arrayff.models.electrostatics._torch import (
+        CoulombTorch,
+        EEMTorch,
+        PQEqTorch,
+        QEqTorch,
+    )
 
 from arrayff.models.electrostatics.charges import (
     ChargeModel,
@@ -21,6 +29,7 @@ from arrayff.models.electrostatics.charges import (
     QEqCharges,
 )
 from arrayff.models.electrostatics.eem import EEM
+from arrayff.models.electrostatics.fixed import Coulomb
 from arrayff.models.electrostatics.kernels import (
     KE,
     CoulombKernel,
@@ -37,26 +46,29 @@ from arrayff.models.electrostatics.solvers import (
     CoulombSolver,
     DirectSolver,
     EwaldSolver,
+    PMESolver,
 )
 
 __all__ = [
     "KE",
     "EEM",
     "ChargeModel",
+    "Coulomb",
     "CoulombKernel",
     "CoulombSolver",
+    "CoulombTorch",
     "DirectSolver",
     "EEMCharges",
     "EEMTorch",
     "Electrostatics",
     "EwaldSolver",
     "GaussianKernel",
+    "PMESolver",
     "PQEq",
     "PQEqTorch",
     "PairGaussianKernel",
     "PointKernel",
     "QEq",
-    "QEqCalculator",
     "QEqCharges",
     "QEqTorch",
     "ReaxFFShieldedKernel",
@@ -64,7 +76,7 @@ __all__ = [
 ]
 
 _LAZY = {
-    "QEqCalculator": "arrayff.interfaces.ase",
+    "CoulombTorch": "arrayff.models.electrostatics._torch",
     "QEqTorch": "arrayff.models.electrostatics._torch",
     "EEMTorch": "arrayff.models.electrostatics._torch",
     "PQEqTorch": "arrayff.models.electrostatics._torch",

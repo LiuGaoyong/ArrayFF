@@ -86,10 +86,10 @@ def test_call_optimization_methods():
 
 
 def test_call_optimization_invalid_method():
-    """Test that invalid method raises assertion."""
+    """Test that invalid method raises ValueError."""
     atoms = _ar_cluster()
     calc = _lj_calc()
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError):
         call_optimization(atoms, calc, method="InvalidMethod", max_steps=10)
 
 

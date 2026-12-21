@@ -104,6 +104,7 @@ class CompositePotential(PotentialBase):
         )
         self._shared: NeighborCache | None = None
         self._views: dict[int, Neighbors] = {}
+        self._views_reach: dict[int, float] = {}
         self._views_version = -1
 
     def __len__(self) -> int:
@@ -134,16 +135,19 @@ class CompositePotential(PotentialBase):
                 f"Unsupported properties for composite: {sorted(unsupported)}"
             )
         component_props = tuple(
-            dict.fromkeys(("energy", *(p for p in props if p != "charges")))
+            dict.fromkeys(p for p in props if p != "charges")
         )
-        results = []
+        results: list[dict[str, Any]] = []
         shared = [c for c in self.components if _shares_neighbor_table(c)]
-        use_shared = len(shared) >= 2
+        use_shared = len(shared) >= 2 and bool(component_props)
         table = self._shared_table(atoms, shared) if use_shared else None
         for component in self.components:
             wanted = component_props
             if "charges" in props and component is self._charge_component:
                 wanted = component_props + ("charges",)
+            if not wanted:
+                results.append({})
+                continue
             if table is not None and component in shared:
                 view = self._component_view(component, atoms, table)
                 results.append(
@@ -157,9 +161,9 @@ class CompositePotential(PotentialBase):
                         atoms, properties=wanted, method=method
                     )
                 )
-        out: dict[str, Any] = {
-            "energy": float(sum(result["energy"] for result in results))
-        }
+        out: dict[str, Any] = {}
+        if "energy" in props:
+            out["energy"] = float(sum(result["energy"] for result in results))
         if "forces" in props:
             out["forces"] = np.sum(
                 [result["forces"] for result in results], axis=0
@@ -187,7 +191,9 @@ class CompositePotential(PotentialBase):
         builds from it with its own skin as margin) stays valid only that
         long.  A rebuild also drops the per-component views derived from it.
         """
-        cutoff = max(float(component.cutoff) for component in components)
+        cutoff = max(
+            float(component._cutoff_for(atoms)) for component in components
+        )
         skin = min(float(component.skin) for component in components)
         builder = components[0].builder
         if self._shared is None or self._shared.skin != skin:
@@ -203,6 +209,7 @@ class CompositePotential(PotentialBase):
         if self._views_version != self._shared.version:
             # Rebuilt, or image shifts were fixed in place after a wrap.
             self._views.clear()
+            self._views_reach.clear()
             self._views_version = self._shared.version
         return table
 
@@ -215,15 +222,18 @@ class CompositePotential(PotentialBase):
         component, the same Verlet margin its own cache would use, so a
         view stays valid for as long as the shared table is reused.
         """
+        reach = float(component._cutoff_for(atoms)) + float(component.skin)
         key = id(component)
         cached = self._views.get(key)
-        if cached is not None:
+        if cached is not None and self._views_reach.get(key) == reach:
             return cached
-        reach = float(component.cutoff) + float(component.skin)
-        view = table.within(reach, System.from_atoms(atoms))
-        view = component._extend_neighbors(System.from_atoms(atoms), view)
+        sys_np = System.from_atoms(atoms)
+        view = table.within(reach, sys_np)
         pairs = view.pairs
-        if getattr(component, "layout", "edges") == "padded":
+        if (
+            getattr(component, "layout", "edges") == "padded"
+            and isinstance(pairs, NeighborEdgeList)
+        ):
             pairs = pairs.to_padded(
                 len(atoms), max_neighbors=component.max_neighbors
             )
@@ -231,13 +241,16 @@ class CompositePotential(PotentialBase):
             component.backend, device=getattr(component, "device", None)
         )
         view = dc.replace(view, pairs=pairs)
+        view = component._extend_neighbors(sys_np, view)
         self._views[key] = view
+        self._views_reach[key] = reach
         return view
 
     def clear_cache(self) -> None:
         if self._shared is not None:
             self._shared.clear()
         self._views.clear()
+        self._views_reach.clear()
         for component in self.components:
             component.clear_cache()
 
@@ -250,24 +263,26 @@ def _shares_neighbor_table(component: PotentialBase) -> bool:
     if getattr(component, "supports_charges", False):
         return False
     name = str(getattr(component, "name", ""))
-    if name in {"reaxff", "qeq", "eem", "pqeq", "electrostatics"}:
+    if name in {"reaxff", "qeq", "eem", "pqeq", "electrostatics", "kc", "ilp"}:
         return False
     return hasattr(component, "cutoff") and hasattr(component, "skin")
 
 
 def _evaluate_with_table(component, atoms, view, properties, method):
     """Run ``component`` on its (already filtered) view of the shared table."""
+    props = tuple(properties)
+    component._check_properties([atoms], props)
+    resolved = component.method if method is None else method
+    if resolved == "finite-difference":
+        return component.evaluate(atoms, properties=props, method=resolved)
     system = System.from_atoms(
         atoms,
         component.backend,
         dtype=component.dtype,
         device=getattr(component, "device", None),
     )
-    resolved = component._resolve_method(method)
     params = component.element_parameters(system.elements)
-    result = component._evaluator.compute(
-        system, view, params, tuple(properties), resolved
-    )
+    result = component._evaluator.compute(system, view, params, props, resolved)
     from arrayff.models.base import _to_numpy_result
 
     return _to_numpy_result(result, single=True)

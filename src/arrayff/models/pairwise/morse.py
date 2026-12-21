@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -40,14 +41,15 @@ class Morse(PairwisePotential):
         shift: bool = True,
         smooth: bool = False,
         layout: str = "edges",
-        backend: str = "numpy",
+        backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
         max_neighbors: int | None = None,
-        builder: str = "scipy",
+        builder: str = "auto",
         skin: float = 0.5,
-        jit: bool = False,
+        jit: bool | None = None,
         method: str = "auto",
+        element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
         super().__init__(
             cutoff,
@@ -62,6 +64,7 @@ class Morse(PairwisePotential):
             skin=skin,
             jit=jit,
             method=method,
+            element_map=element_map,
         )
         self.r0 = r0
         self.depth = depth
@@ -73,10 +76,15 @@ class Morse(PairwisePotential):
         }
 
     def element_parameters(self, elements: np.ndarray) -> PairParameters:
+        key = tuple(int(z) for z in elements)
+        cached = self._param_cache.get(key)
+        if cached is not None:
+            return cached
+        mapped = self._map_elements(elements)
         values = {
-            "r0": _per_element(self.r0, elements),
-            "depth": _per_element(self.depth, elements),
-            "a": _per_element(self.a, elements),
+            "r0": _per_element(self.r0, mapped),
+            "depth": _per_element(self.depth, mapped),
+            "a": _per_element(self.a, mapped),
         }
         if np.any(values["r0"] <= 0.0):
             raise ValueError("r0 must be positive")
@@ -84,16 +92,14 @@ class Morse(PairwisePotential):
             raise ValueError("depth must be non-negative")
         if np.any(values["a"] <= 0.0):
             raise ValueError("a must be positive")
-        return PairParameters(
+        params = PairParameters(
             elements=np.asarray(elements, dtype=np.int64),
             values={
                 name: self._to_backend(value)
                 for name, value in values.items()
             },
-            mixing={
-                "r0": "arithmetic",
-                "depth": "geometric",
-                "a": "arithmetic",
-            },
+            mixing=self.mixing,
             cutoff=None,
         )
+        self._param_cache[key] = params
+        return params

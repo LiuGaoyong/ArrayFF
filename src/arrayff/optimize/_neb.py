@@ -4,11 +4,10 @@ from copy import deepcopy
 
 from ase import Atoms
 from ase.calculators.calculator import Calculator
+from ase.mep.neb import NEB, DyNEB
 
 from ._helper import (
-    NEB,
     CalculatorLike,
-    DyNEB,
     OptimizationResult,
     call_optimization,
     make_calculator,
@@ -221,8 +220,9 @@ def call_neb(
         The optimized images trajectory and whether the optimization converged.
     """
     images: list[Atoms] = []
-    assert nimages >= 3, "nimages must be at least 3."
-    for k, at in zip(["first", "final"], [atoms, final_atoms]):
+    if nimages < 3:
+        raise ValueError("nimages must be at least 3.")
+    for k, at in zip(["first", "final"], [atoms, final_atoms], strict=True):
         res = call_optimization(
             at,
             calc,

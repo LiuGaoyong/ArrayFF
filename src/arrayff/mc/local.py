@@ -37,7 +37,8 @@ def _within(atoms: Atoms, points: np.ndarray, radius: float) -> np.ndarray:
     for point in points:
         delta = positions - point
         if bool(periodic.any()) and float(np.abs(cell).sum()) > 0.0:
-            delta, _ = find_mic(delta, cell, periodic)
+            pbc_arg: Any = periodic
+            delta, _ = find_mic(delta, cell, pbc_arg)
         mask |= np.linalg.norm(delta, axis=1) <= radius
     return np.flatnonzero(mask)
 
@@ -78,18 +79,36 @@ class LocalEnergy:
         self._pending: tuple[np.ndarray, np.ndarray] | None = None
         # Flat, source-sorted numpy edges of the potential's current table.
         self._edges_of: Any = None
-        self._edges: tuple[np.ndarray, ...] | None = None
+        self._edges: (
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Any] | None
+        ) = None
 
     def applies(self, move: Any) -> bool:
         """Whether this move can use the incremental path on this potential."""
         if not isinstance(move, (DisplacementMove, SwapMove)):
+            return False
+        if getattr(self.potential, "_compiles", False):
+            return False
+        components = getattr(self.potential, "components", None)
+        if components and any(
+            getattr(c, "_compiles", False) for c in components
+        ):
             return False
         if getattr(self.potential, "supports_charges", False):
             return False
         if not self.potential.supports("energies"):
             return False
         name = str(getattr(self.potential, "name", ""))
-        blocked = {"reaxff", "qeq", "eem", "pqeq"}
+        blocked = {
+            "reaxff",
+            "qeq",
+            "eem",
+            "pqeq",
+            "kc",
+            "ilp",
+            "nequip",
+            "external_ase",
+        }
         return not blocked.intersection(name.split("+"))
 
     def ensure(self, atoms: Atoms) -> None:
@@ -192,8 +211,8 @@ class LocalEnergy:
         (and updates shifts in place after a wrap), so flattening runs once
         per rebuild instead of once per step.
         """
-        pairs = table.pairs.to_backend("numpy")
         if self._edges_of is not table or self._edges is None:
+            pairs = table.pairs.to_backend("numpy")
             if isinstance(pairs, NeighborPaddedTable):
                 edges = pairs.to_edgelist()
             else:
@@ -203,8 +222,14 @@ class LocalEnergy:
             order = np.argsort(source, kind="stable")
             start = np.searchsorted(source[order], np.arange(n_atoms + 1))
             self._edges_of = table
-            self._edges = (source[order], target[order], order, start)
-        source, target, order, start = self._edges
+            cached = (source[order], target[order], order, start, pairs)
+            self._edges = cached
+        else:
+            cached = self._edges
+            pairs = cached[4]
+            if table.pairs is not pairs:
+                pairs = table.pairs.to_backend("numpy")
+        source, target, order, start, _ = cached
         return source, target, order, start, pairs
 
     def _from_table(
@@ -221,22 +246,47 @@ class LocalEnergy:
         runs unless the potential's own cache rebuilds.
         """
         potential = self.potential
+        prev_ver = potential._neighbors.version
+        prev_table = potential._neighbors._value
+        prev_edges = (
+            self._edges
+            if self._edges is not None and self._edges_of is prev_table
+            else None
+        )
         # Only the pairs are read here: skip whole-system many-body tables
         # when the potential can build them lazily (MEAM).
         pairs_only = getattr(potential, "_verlet_pairs", None)
         table = (
-            pairs_only(atoms) if pairs_only is not None
+            pairs_only(atoms)
+            if pairs_only is not None
             else potential._table(atoms)
         )
+        rebuilt = potential._neighbors.version != prev_ver
+        if (
+            rebuilt
+            and isinstance(move, DisplacementMove)
+            and prev_edges is None
+        ):
+            # Table rebuilt with no pre-move edge list cached: fall back to
+            # _regions so atoms left behind by a large jump are included.
+            return None
         source, target, order, start, pairs = self._flat_edges(
             table, len(atoms)
         )
         moved = np.unique(self._moved(move, trial))
-        spans = [np.arange(start[m], start[m + 1]) for m in moved]
-        around = np.concatenate([target[s] for s in spans] + [moved])
+        spans = [np.arange(int(start[m]), int(start[m + 1])) for m in moved]
+        around_parts = [target[s] for s in spans] + [moved]
+        if rebuilt and prev_edges is not None:
+            old_target, old_start = prev_edges[1], prev_edges[3]
+            if len(old_start) == len(atoms) + 1:
+                for m in moved:
+                    around_parts.append(
+                        old_target[int(old_start[m]) : int(old_start[m + 1])]
+                    )
+        around = np.concatenate(around_parts)
         affected = np.unique(around)
         rows = np.concatenate(
-            [np.arange(start[a], start[a + 1]) for a in affected]
+            [np.arange(int(start[a]), int(start[a + 1])) for a in affected]
         )
         nodes = np.union1d(affected, target[rows])
         if len(nodes) > self.max_fraction * len(atoms):

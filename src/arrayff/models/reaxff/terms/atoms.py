@@ -39,7 +39,8 @@ def lone_pair(
     if adjoint is not None:
         inv = 1.0 / (1.0 + exp_lp)
         adjoint.add(
-            "delta_lp", p_lp2 * (inv + 75.0 * delta_lp * exp_lp * inv * inv)
+            "delta_lp",
+            p_lp2 * (inv + 75.0 * delta_lp * inv * (1.0 - inv)),
         )
         d_vov3 = do(
             "where",
@@ -84,12 +85,12 @@ def coordination(
 
     exp_ovun6 = do("exp", gp[GP.p_ovun6] * delta_lpcorr)
     exp_ovun8 = gp[GP.p_ovun7] * do("exp", gp[GP.p_ovun8] * sum_ovun2)
-    inv_exp_ovun2n = 1.0 / (1.0 + 1.0 / exp_ovun2)
+    inv_exp_ovun2n = 1.0 - inv_exp_ovun2
     inv_exp_ovun8 = 1.0 / (1.0 + exp_ovun8)
     p_ovun5 = atom["p_ovun5"][species]
     under = -p_ovun5 * (1.0 - exp_ovun6) * inv_exp_ovun2n * inv_exp_ovun8
     if adjoint is not None:
-        dinv2 = -inv_exp_ovun2 * inv_exp_ovun2 * exp_ovun2 * p_ovun2
+        dinv2 = -inv_exp_ovun2 * (1.0 - inv_exp_ovun2) * p_ovun2
         d_over = sum_ovun1 * (
             dlpvi * inv_exp_ovun2
             - delta_lpcorr * dlpvi * dlpvi * inv_exp_ovun2
@@ -102,8 +103,8 @@ def coordination(
         )
         g_corr = d_over + d_under
         g_s1 = delta_lpcorr * dlpvi * inv_exp_ovun2
-        dinv8 = -inv_exp_ovun8 * inv_exp_ovun8 * exp_ovun8 * gp[GP.p_ovun8]
-        dinv1 = -inv_exp_ovun1 * inv_exp_ovun1 * exp_ovun1 * gp[GP.p_ovun4]
+        dinv8 = -inv_exp_ovun8 * (1.0 - inv_exp_ovun8) * gp[GP.p_ovun8]
+        dinv1 = -inv_exp_ovun1 * (1.0 - inv_exp_ovun1) * gp[GP.p_ovun4]
         g_s2 = (
             g_corr * (-dfvl * state.delta_lp_temp * dinv1)
             - p_ovun5 * (1.0 - exp_ovun6) * inv_exp_ovun2n * dinv8
