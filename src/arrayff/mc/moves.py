@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 from ase import Atom, Atoms, units
 from ase.constraints import FixAtoms
-from ase.data import chemical_symbols
+from ase.data import chemical_symbols, covalent_radii
 
 __all__ = [
     "DisplacementMove",
@@ -93,13 +93,47 @@ class Move(abc.ABC):
 
 
 class DisplacementMove(Move):
-    """Translate one randomly chosen atom by up to ``max_step`` per axis."""
+    """Translate one randomly chosen atom by up to ``max_step``.
 
-    def __init__(self, max_step: float, *, weight: float = 1.0) -> None:
+    Parameters
+    ----------
+    max_step:
+        Half-edge length (``shape="cube"``) or radius (``shape="sphere"``)
+        of the trial displacement volume in Angstrom.
+    shape:
+        ``"cube"`` (default) draws uniformly in ``[-max_step, max_step]^3``;
+        ``"sphere"`` draws uniformly by volume inside the ball of radius
+        ``max_step``.  Both distributions are symmetric (``log_bias == 0``).
+    weight:
+        Relative move selection weight.
+    """
+
+    def __init__(
+        self,
+        max_step: float,
+        *,
+        shape: str = "cube",
+        weight: float = 1.0,
+    ) -> None:
         super().__init__(weight=weight)
         if max_step <= 0.0:
             raise ValueError("max_step must be positive")
+        if shape not in ("cube", "sphere"):
+            raise ValueError(
+                f"shape must be 'cube' or 'sphere', got {shape!r}"
+            )
         self.max_step = float(max_step)
+        self.shape = shape
+
+    def _draw_delta(self, rng: np.random.Generator) -> np.ndarray:
+        if self.shape == "cube":
+            return rng.uniform(-self.max_step, self.max_step, size=3)
+        while True:
+            direction = rng.standard_normal(3)
+            norm = float(np.linalg.norm(direction))
+            if norm > 1e-12:
+                radius = self.max_step * float(rng.random() ** (1.0 / 3.0))
+                return direction * (radius / norm)
 
     def propose(
         self, atoms: Atoms, rng: np.random.Generator, ensemble: Any = None
@@ -115,7 +149,7 @@ class DisplacementMove(Move):
         else:
             index = int(rng.integers(0, len(atoms)))
         previous = atoms.positions[index].copy()
-        pos = previous + rng.uniform(-self.max_step, self.max_step, size=3)
+        pos = previous + self._draw_delta(rng)
         if atoms.pbc.any() and atoms.cell.rank > 0:
             pbc = np.asarray(atoms.pbc, dtype=bool)
             cell = np.asarray(atoms.cell.array, dtype=float)
@@ -139,27 +173,176 @@ class SwapMove(Move):
     """Swap the chemical identity of two atoms (alchemical / species swap).
 
     The geometry is unchanged, so a geometry-keyed neighbour cache (as used by
-    :mod:`arrayff.neighbors`) is reused across the trial.
+    :mod:`arrayff.neighbors`) is reused across the trial.  Atoms pinned by ASE
+    ``FixAtoms`` constraints are never swapped.
+
+    Parameters
+    ----------
+    distinct_species:
+        When ``True``, propose only heteronuclear pairs (``Z_i != Z_j``).
+    cutoff:
+        Optional maximum minimum-image pair distance (Angstrom).
+    bonded_only:
+        When ``True``, restrict swaps to pairs within
+        ``r_cov(Z_i) + r_cov(Z_j) + bond_skin`` (minimum-image distance).
+    bond_skin:
+        Additive tolerance (Angstrom) used when ``bonded_only=True``.
+    weight:
+        Relative move selection weight.
     """
+
+    def __init__(
+        self,
+        *,
+        distinct_species: bool = False,
+        cutoff: float | None = None,
+        bonded_only: bool = False,
+        bond_skin: float = 0.3,
+        weight: float = 1.0,
+    ) -> None:
+        super().__init__(weight=weight)
+        if cutoff is not None and float(cutoff) <= 0.0:
+            raise ValueError("cutoff must be positive")
+        if not np.isfinite(bond_skin):
+            raise ValueError("bond_skin must be finite")
+        self.distinct_species = bool(distinct_species)
+        self.cutoff = None if cutoff is None else float(cutoff)
+        self.bonded_only = bool(bonded_only)
+        self.bond_skin = float(bond_skin)
+        self._last_log_bias: float = 0.0
+
+    def _free_indices(self, atoms: Atoms) -> np.ndarray:
+        fixed = _fixed_mask(atoms)
+        if fixed is None:
+            return np.arange(len(atoms), dtype=int)
+        return np.flatnonzero(~fixed)
+
+    def _local_pairs(
+        self, atoms: Atoms, free: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Unordered candidate pairs ``(i, j)`` with ``i < j`` inside cutoff."""
+        from arrayff.neighbors import mic_self_pairs_within
+
+        numbers = np.asarray(atoms.numbers, dtype=int)
+        radii = np.asarray(covalent_radii, dtype=float)
+        max_r: float
+        if self.bonded_only:
+            max_cov = float(radii[numbers[free]].max())
+            bonded_cap = 2.0 * max_cov + self.bond_skin
+            max_r = (
+                bonded_cap
+                if self.cutoff is None
+                else min(self.cutoff, bonded_cap)
+            )
+        else:
+            assert self.cutoff is not None
+            max_r = self.cutoff
+        if max_r <= 0.0:
+            empty = np.zeros(0, dtype=int)
+            return empty, empty
+
+        pos = np.asarray(atoms.positions, dtype=float)
+        cell = np.asarray(atoms.cell.array, dtype=float)
+        pbc = np.asarray(atoms.pbc, dtype=bool)
+        if not bool(pbc.any()) or float(np.abs(cell).sum()) == 0.0:
+            cell = np.zeros((3, 3), dtype=float)
+            pbc = np.zeros(3, dtype=bool)
+        ii, jj, dd = mic_self_pairs_within(pos, cell, pbc, max_r)
+        if ii.size == 0:
+            return ii, jj
+
+        mask = np.ones(ii.size, dtype=bool)
+        if len(free) < len(atoms):
+            is_free = np.zeros(len(atoms), dtype=bool)
+            is_free[free] = True
+            mask &= is_free[ii] & is_free[jj]
+        if self.cutoff is not None:
+            mask &= dd < self.cutoff
+        if self.bonded_only:
+            r_lim = radii[numbers[ii]] + radii[numbers[jj]] + self.bond_skin
+            mask &= dd < r_lim
+        if self.distinct_species:
+            mask &= numbers[ii] != numbers[jj]
+        return ii[mask], jj[mask]
+
+    def _propose_distinct_global(
+        self, numbers: np.ndarray, free: np.ndarray, rng: np.random.Generator
+    ) -> tuple[int, int] | None:
+        """Sample uniformly over all unordered free pairs with Z_i != Z_j."""
+        free_z = numbers[free]
+        uniq, inv, counts = np.unique(
+            free_z, return_inverse=True, return_counts=True
+        )
+        if uniq.size < 2:
+            return None
+        n_free = int(free.size)
+        weights = (n_free - counts[inv]).astype(float)
+        probs = weights / weights.sum()
+        pos_i = int(rng.choice(n_free, p=probs))
+        i = int(free[pos_i])
+        others = free[free_z != numbers[i]]
+        j = int(rng.choice(others))
+        return i, j
 
     def propose(
         self, atoms: Atoms, rng: np.random.Generator, ensemble: Any = None
     ) -> Any:
+        self._last_log_bias = 0.0
         n = len(atoms)
         if n < 2:
             return None
-        i = int(rng.integers(0, n))
-        j = int(rng.integers(0, n - 1))
-        if j >= i:
-            j += 1
+        free = self._free_indices(atoms)
+        if free.size < 2:
+            return None
+
         numbers = atoms.numbers
+        if self.cutoff is None and not self.bonded_only:
+            if not self.distinct_species:
+                if free.size == n:
+                    i = int(rng.integers(0, n))
+                    j = int(rng.integers(0, n - 1))
+                    if j >= i:
+                        j += 1
+                else:
+                    a = int(rng.integers(0, free.size))
+                    b = int(rng.integers(0, free.size - 1))
+                    if b >= a:
+                        b += 1
+                    i, j = int(free[a]), int(free[b])
+            else:
+                pair = self._propose_distinct_global(
+                    np.asarray(numbers, dtype=int), free, rng
+                )
+                if pair is None:
+                    return None
+                i, j = pair
+            numbers[i], numbers[j] = numbers[j], numbers[i]
+            return i, j
+
+        ii, jj = self._local_pairs(atoms, free)
+        n_old = int(ii.size)
+        if n_old == 0:
+            return None
+        pick = int(rng.integers(0, n_old))
+        i, j = int(ii[pick]), int(jj[pick])
         numbers[i], numbers[j] = numbers[j], numbers[i]
+        if self.distinct_species or self.bonded_only:
+            # Proposal cardinality can change when species-dependent filters
+            # (Z_i != Z_j or covalent radii) are active; add Hastings bias.
+            ii_new, _ = self._local_pairs(atoms, free)
+            n_new = int(ii_new.size)
+            if n_new > 0 and n_new != n_old:
+                self._last_log_bias = float(np.log(n_old / n_new))
         return i, j
 
     def revert(self, atoms: Atoms, trial: Any) -> None:
         i, j = trial
         numbers = atoms.numbers
         numbers[i], numbers[j] = numbers[j], numbers[i]
+        self._last_log_bias = 0.0
+
+    def log_bias(self, trial: Any, ensemble: Any) -> float:
+        return self._last_log_bias
 
 
 class VolumeMove(Move):

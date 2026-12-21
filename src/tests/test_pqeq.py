@@ -865,3 +865,30 @@ def test_pqeq_torch_implicit_solver_selection(monkeypatch):
         assert used == [name], (solver, limit)
     with pytest.raises(ValueError):
         module_file.PQEqTorch([1, 8], **_OH, implicit_solver="cg")
+
+
+def test_pqeq_universal_preset_cu_cluster_and_coverage() -> None:
+    """Ported from MetropolisMC/calculator/_jaxpqeq.py: 103-element preset."""
+    from ase.cluster import Octahedron
+
+    from arrayff.models.electrostatics.pqeq import (
+        PQEQ_UNIVERSAL_LAM,
+        PQEQ_UNIVERSAL_PARAMETERS,
+    )
+
+    assert len(PQEQ_UNIVERSAL_PARAMETERS) == 103
+    atoms = Octahedron("Cu", 3, 1)
+    atoms.rattle(0.05, seed=4)
+    model = PQEq(preset="universal", solver_method="dense", backend="numpy")
+    assert model.lam == pytest.approx(PQEQ_UNIVERSAL_LAM)
+    out = model.evaluate(atoms, properties=("energy", "forces", "charges"))
+    assert float(np.sum(out["charges"])) == pytest.approx(0.0, abs=1e-8)
+    assert np.isfinite(out["energy"])
+    f_fd = model.energy_and_forces(atoms, method="finite-difference")[1]
+    np.testing.assert_allclose(out["forces"], f_fd, rtol=1e-5, atol=1e-5)
+
+    # Also covers heavy elements outside the 5-element default table (Ag, Pt).
+    dimer = Atoms("PtAg", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]])
+    res = model.evaluate(dimer, properties=("energy", "charges"))
+    assert np.isfinite(res["energy"])
+    assert float(np.sum(res["charges"])) == pytest.approx(0.0, abs=1e-8)

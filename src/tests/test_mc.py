@@ -699,3 +699,153 @@ def test_padded_rows_match_to_padded():
     np.testing.assert_array_equal(got.index, expected.index)
     np.testing.assert_array_equal(got.shift, expected.shift)
     np.testing.assert_array_equal(got.mask, expected.mask)
+
+
+# -- ported MetropolisMC coverage (SwapMove, sphere, ASE calc, CLI) -----------
+def _cu_ag_janus_cluster() -> Atoms:
+    """Ported from MetropolisMC/runner/test_mmc.py: Cu/Ag Janus octahedron."""
+    from ase.cluster import Octahedron
+
+    atoms = Octahedron("Cu", 5)
+    atoms.positions -= atoms.get_center_of_mass()
+    atoms.numbers[atoms.positions[:, 2] > 0.0] = 47
+    return atoms
+
+
+def test_displacement_move_sphere_equipartition():
+    from arrayff.mc import DisplacementMove
+
+    atoms = _trap_atoms(1)
+    temperature = 300.0
+    mc = NVT(
+        atoms,
+        Harmonic(k=1.0),
+        temperature,
+        moves=[DisplacementMove(0.4, shape="sphere")],
+        rng=12,
+    )
+    result = mc.run(4000, n_equil=1000)
+    expected = 1.5 * kB * temperature
+    assert np.isclose(result.mean_energy, expected, rtol=0.15)
+
+
+def test_swap_move_distinct_bonded_and_fixatoms():
+    from ase.constraints import FixAtoms
+
+    atoms = _cu_ag_janus_cluster()
+    n_cu = int(np.sum(atoms.numbers == 29))
+    n_ag = int(np.sum(atoms.numbers == 47))
+    pinned = [0, 1]
+    pinned_numbers = atoms.numbers[pinned].copy()
+    atoms.set_constraint(FixAtoms(indices=pinned))
+
+    for move in (
+        SwapMove(distinct_species=True),
+        SwapMove(distinct_species=True, bonded_only=True, bond_skin=0.3),
+        SwapMove(distinct_species=True, cutoff=3.2),
+    ):
+        mc = NVT(atoms, "emt", 600.0, moves=[move], rng=5)
+        res = mc.run(50)
+        assert np.all(np.isfinite(res.energies))
+        assert int(np.sum(res.current_atoms.numbers == 29)) == n_cu
+        assert int(np.sum(res.current_atoms.numbers == 47)) == n_ag
+        np.testing.assert_array_equal(
+            res.current_atoms.numbers[pinned], pinned_numbers
+        )
+        assert res.attempted["SwapMove"] == 50
+
+
+def test_swap_move_bonded_detailed_balance_hastings_bias():
+    """Heteronuclear local swap keeps uniform flat-PES distribution."""
+    # Asymmetric 3-atom chain (Cu-Ag-Cu, only 0-1 and 1-2 within cutoff):
+    # State A: [Cu, Ag, Cu] has 2 heteronuclear bonded pairs (0-1, 1-2).
+    # State B: [Ag, Cu, Cu] or [Cu, Cu, Ag] has 1 heteronuclear bonded pair.
+    # On a zero-energy PES, all 3 labelings have equal Boltzmann weight, so
+    # without the log(n_old / n_new) Hastings correction state A would be
+    # under-sampled (1/4 instead of 1/3).
+    atoms = Atoms(
+        "CuAgCu", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [5.0, 0.0, 0.0]]
+    )
+    move = SwapMove(distinct_species=True, cutoff=3.0)
+    mc = NVT(atoms, Zero(), 300.0, moves=[move], rng=99)
+    n_center_ag = 0
+    steps = 3000
+    for _ in range(steps):
+        mc.step()
+        if int(mc.atoms.numbers[1]) == 47:
+            n_center_ag += 1
+    assert n_center_ag / steps == pytest.approx(1.0 / 3.0, abs=0.05)
+
+
+def test_nvt_accepts_plain_ase_calculator():
+    """Ported from MetropolisMC: NVT wraps arbitrary ASE calculators."""
+    from ase.calculators.emt import EMT as ASEEMT
+
+    atoms = _cu_ag_janus_cluster()
+    mc = NVT(
+        atoms,
+        ASEEMT(),
+        600.0,
+        moves=[
+            SwapMove(distinct_species=True, bonded_only=True, weight=1.0),
+        ],
+        rng=3,
+    )
+    res = mc.run(20)
+    assert res.energies.shape == (20,)
+    assert np.all(np.isfinite(res.energies))
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        [],
+        ["--swap-interval", "2", "--swap-bonded"],
+    ],
+)
+def test_cli_mc_cu_ag_nvt(tmp_path, capsys, extra_args):
+    """Ported from MetropolisMC/runner/test_mmc.py:test_cli_mmc."""
+    import json
+
+    from ase.io import read, write
+
+    from arrayff.cli import main
+
+    atoms = _cu_ag_janus_cluster()
+    n_cu = int(np.sum(atoms.numbers == 29))
+    n_ag = int(np.sum(atoms.numbers == 47))
+    write(tmp_path / "structure.xyz", atoms)
+
+    argv = [
+        "mc",
+        "--workdir",
+        str(tmp_path),
+        "--potential",
+        "emt",
+        "--backend",
+        "numpy",
+        "--steps",
+        "30",
+        "--max-step",
+        "0.1",
+        "--temperature",
+        "600",
+        "--trajectory",
+        "mc.traj",
+        "--logfile",
+        "mc.log",
+        "--seed",
+        "42",
+        *extra_args,
+    ]
+    status = main(argv)
+    out, err = capsys.readouterr()
+    assert status == 0, err
+    summary = json.loads(out)
+    assert summary["steps"] == 30
+    assert np.isfinite(summary["current_energy"])
+    assert (tmp_path / "mc.log").is_file()
+    traj = read(str(tmp_path / "mc.traj"), index=":")
+    assert isinstance(traj, list) and len(traj) >= 2
+    assert int(np.sum(traj[-1].numbers == 29)) == n_cu
+    assert int(np.sum(traj[-1].numbers == 47)) == n_ag

@@ -40,13 +40,22 @@ from arrayff.models.electrostatics._pqeq_relax import (
     shell_pairs,
     strain_difference,
 )
+from arrayff.models.electrostatics._pqeq_universal import (
+    PQEQ_UNIVERSAL_LAM,
+    PQEQ_UNIVERSAL_PARAMETERS,
+)
 from arrayff.models.electrostatics.kernels import KE, PairGaussianKernel
 from arrayff.models.electrostatics.solvers import DirectSolver, EwaldSolver
 from arrayff.neighbors._table import NeighborEdgeList
 from arrayff.neighbors.cache import NeighborCache
 from arrayff.neighbors.container import Neighbors
 
-__all__ = ["PQEQ_PARAMETERS", "PQEq"]
+__all__ = [
+    "PQEQ_PARAMETERS",
+    "PQEQ_UNIVERSAL_LAM",
+    "PQEQ_UNIVERSAL_PARAMETERS",
+    "PQEq",
+]
 
 # Keep re-exported private helpers referenced by tests.
 _ = (_kernel_derivatives, _pair_beta)
@@ -100,7 +109,8 @@ class PQEq(Potential[dict[str, Any]]):
         spring: float | dict[int, float] | None = None,
         charge: float | dict[int, float] | None = None,
         *,
-        lam: float = 0.5,
+        preset: str = "default",
+        lam: float | None = None,
         q_total: float = 0.0,
         field: tuple[float, float, float] | None = None,
         solver_method: str = "cg",
@@ -120,7 +130,16 @@ class PQEq(Potential[dict[str, Any]]):
             raise ValueError(
                 f"solver_method must be 'dense' or 'cg', got {solver_method!r}"
             )
-        if lam <= 0.0:
+        if preset not in ("default", "universal"):
+            raise ValueError(
+                f"preset must be 'default' or 'universal', got {preset!r}"
+            )
+        resolved_lam = (
+            (PQEQ_UNIVERSAL_LAM if preset == "universal" else 0.5)
+            if lam is None
+            else float(lam)
+        )
+        if resolved_lam <= 0.0:
             raise ValueError("lam must be positive")
         super().__init__(
             ewald_cutoff,
@@ -133,12 +152,18 @@ class PQEq(Potential[dict[str, Any]]):
             layout="edges",
             element_map=element_map,
         )
+        self.preset = preset
+        self._preset_table = (
+            PQEQ_UNIVERSAL_PARAMETERS
+            if preset == "universal"
+            else PQEQ_PARAMETERS
+        )
         self._chi = chi
         self._J = J
         self._radius = radius
         self._spring = spring
         self._core_charge = charge
-        self.lam = float(lam)
+        self.lam = resolved_lam
         self.q_total = float(q_total)
         self.field = None if field is None else np.asarray(field, dtype=float)
         self.solver_method = solver_method
@@ -212,15 +237,18 @@ class PQEq(Potential[dict[str, Any]]):
         def values(override, column: int, name: str) -> np.ndarray:
             if override is None:
                 missing = [
-                    int(z) for z in mapped if int(z) not in PQEQ_PARAMETERS
+                    int(z)
+                    for z in mapped
+                    if int(z) not in self._preset_table
                 ]
                 if missing:
                     raise KeyError(
-                        f"PQEq has no published parameters for Z={missing}; "
-                        "pass them explicitly."
+                        f"PQEq (preset={self.preset!r}) has no published "
+                        f"parameters for Z={missing}; pass them explicitly or "
+                        "use preset='universal'."
                     )
                 table = {
-                    int(z): PQEQ_PARAMETERS[int(z)][column] for z in mapped
+                    int(z): self._preset_table[int(z)][column] for z in mapped
                 }
                 return _column(table, mapped, name)
             return _column(override, mapped, name)
@@ -465,7 +493,7 @@ class PQEq(Potential[dict[str, Any]]):
         mapped = self._map_elements(numbers)
         if self._radius is None:
             radii = {
-                int(z): PQEQ_PARAMETERS[int(mz)][2]
+                int(z): self._preset_table[int(mz)][2]
                 for z, mz in zip(numbers, mapped, strict=True)
             }
         elif isinstance(self._radius, dict):

@@ -717,3 +717,40 @@ def test_reaxff_matches_lammps_live(calc, name: str):
     assert float(out["energy"]) == pytest.approx(pe * kcal, abs=1e-8)
     np.testing.assert_allclose(out["forces"], fl * kcal, atol=1e-8)
     np.testing.assert_allclose(out["charges"], ql, atol=1e-9)
+
+
+@pytest.mark.parametrize(
+    "ffield_name",
+    [
+        "AgZnO.ff",
+        "AuCSOH.ff",
+        "CuCHO.ff",
+        "CuSCHO.ff",
+        "PtO.ff",
+        "ffield.CHOSMoNiLiBFPN",
+        "ffield.CeO",
+        "ffield.reax.CH.ci",
+        "ffield.reax.NiYSZCHO",
+    ],
+)
+def test_bundled_catalysis_reaxff_files_parse(ffield_name: str) -> None:
+    """Ported from MetropolisMC: all 9 extra ReaxFF force fields load."""
+    from arrayff.data import resolve_potential
+    from arrayff.io.reaxff_ffield import read_ffield
+
+    path = resolve_potential(ffield_name, "reaxff")
+    params = read_ffield(path)
+    assert len(params.elements) >= 2
+
+
+def test_reaxff_cucho_cu_octahedron_matches_reference() -> None:
+    """Ported from MetropolisMC/calculator/_gulp.py & _jaxmd.py: CuCHO.ff."""
+    from ase.cluster import Octahedron
+
+    atoms = Octahedron("Cu", 3, 1)
+    pot = ReaxFF("CuCHO.ff", backend="numpy")
+    e, f = pot.energy_and_forces(atoms)
+    # Reference recorded in MetropolisMC (_gulp.py / _jaxmd.py): ~ -36.132 eV
+    assert e == pytest.approx(-36.132, abs=0.05)
+    f_fd = pot.energy_and_forces(atoms, method="finite-difference")[1]
+    np.testing.assert_allclose(f, f_fd, rtol=1e-5, atol=1e-5)

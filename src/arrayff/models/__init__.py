@@ -13,6 +13,7 @@ from typing import Any
 from arrayff.models.adp import ADP
 from arrayff.models.base import Potential, PotentialBase
 from arrayff.models.composite import CompositePotential
+from arrayff.models.dispersion import DFTD3
 from arrayff.models.eam.eam import EAM
 from arrayff.models.electrostatics.fixed import Coulomb
 from arrayff.models.emt.emt import EMT
@@ -68,6 +69,8 @@ __all__ = [
     "CompositePotential",
     "Coulomb",
     "CoulombTorch",  # type: ignore
+    "DFTD3",
+    "DFTD3Torch",  # type: ignore
     "EAMTorch",  # type: ignore
     "EMTTorch",  # type: ignore
     "LJ93Torch",  # type: ignore
@@ -92,6 +95,7 @@ _LAZY: dict[str, str] = {
     "ArrayFFCalculator": "arrayff.interfaces.ase",
     "BuckinghamTorch": "arrayff.models.pairwise._torch",
     "CoulombTorch": "arrayff.models.electrostatics._torch",
+    "DFTD3Torch": "arrayff.models.dispersion._torch",
     "ILPTorch": "arrayff.models.interlayer._torch",
     "KCTorch": "arrayff.models.interlayer._torch",
     "LJTorch": "arrayff.models.pairwise._torch",

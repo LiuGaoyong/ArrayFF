@@ -101,6 +101,7 @@ class LocalEnergy:
         name = str(getattr(self.potential, "name", ""))
         blocked = {
             "reaxff",
+            "dftd3",
             "qeq",
             "eem",
             "pqeq",

@@ -106,6 +106,7 @@ KERNEL_FUNCTIONS = {
     "bispectrum_and_adjoint",
     "compute_yi",
     "_snap_terms",
+    "_dftd3_terms",
 }
 #: Kernels must exist in each of these modules (guards against renames).
 EXPECTED = {
@@ -193,6 +194,11 @@ EXPECTED = {
         "_screening_gradient",
     },
     "models/meam/meam.py": {"_meam_terms", "per_atom_energy", "analytic"},
+    "models/dispersion/dftd3.py": {
+        "_dftd3_terms",
+        "per_atom_energy",
+        "analytic",
+    },
     "models/electrostatics/kernels.py": {"full", "remainder", "_beta"},
 }
 ROOT = pathlib.Path(__file__).parents[1] / "arrayff"

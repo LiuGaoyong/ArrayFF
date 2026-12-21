@@ -1,4 +1,4 @@
-"""``arrayff`` command line: ``train``, ``eval`` and ``export``.
+"""``arrayff`` command line: ``train``, ``eval``, ``export`` and ``mc``.
 
 ::
 
@@ -6,9 +6,11 @@
     arrayff train --spec lj --data train.extxyz --epochs 50
     arrayff eval  run/best.pt --data test.extxyz
     arrayff export run/best.pt --out trained.json
+    arrayff mc --structure structure.xyz --potential emt --steps 100
 
-PyTorch is imported only when a command runs; without it the commands
-raise :class:`~arrayff.core.exceptions.MissingBackendError`.
+PyTorch is imported only when ``train`` / ``eval`` / ``export`` runs; without
+it those commands raise :class:`~arrayff.core.exceptions.MissingBackendError`.
+``arrayff mc`` runs with NumPy alone.
 """
 
 from __future__ import annotations
@@ -100,6 +102,138 @@ def _parser() -> argparse.ArgumentParser:
             "trainable component), or COMPONENT=FILE (repeatable)"
         ),
     )
+
+    mc = commands.add_parser("mc", help="run Metropolis Monte Carlo sampling")
+    mc.add_argument(
+        "--structure",
+        "-s",
+        help=(
+            "input structure file (ase.io.read); defaults to "
+            "'structure.xyz' or 'POSCAR' in --workdir"
+        ),
+    )
+    mc.add_argument(
+        "--potential",
+        "-p",
+        default="emt",
+        help="potential spec (e.g. 'emt', 'lj', 'reaxff+d3') or 'ase:emt'",
+    )
+    mc.add_argument(
+        "--ensemble",
+        choices=("nvt", "npt", "nve", "gcmc"),
+        default="nvt",
+        help="thermodynamic ensemble (default: nvt)",
+    )
+    mc.add_argument(
+        "--temperature",
+        "-T",
+        type=float,
+        default=300.0,
+        help="temperature in K (default: 300.0)",
+    )
+    mc.add_argument(
+        "--pressure",
+        type=float,
+        default=0.0,
+        help="pressure in eV/A^3 for NPT (default: 0.0)",
+    )
+    mc.add_argument(
+        "--chemical-potential",
+        type=float,
+        default=-3.0,
+        help="chemical potential in eV for GCMC (default: -3.0)",
+    )
+    mc.add_argument(
+        "--elements",
+        help="comma-separated atomic numbers for GCMC, e.g. 29 or 1,8",
+    )
+    mc.add_argument(
+        "--demon-energy",
+        type=float,
+        default=0.1,
+        help="initial Creutz demon energy in eV for NVE (default: 0.1)",
+    )
+    mc.add_argument(
+        "--steps",
+        type=int,
+        default=100,
+        help="number of production MC moves (default: 100)",
+    )
+    mc.add_argument(
+        "--n-equil",
+        type=int,
+        default=0,
+        help="number of equilibration moves before recording (default: 0)",
+    )
+    mc.add_argument(
+        "--max-step",
+        type=float,
+        default=0.1,
+        help="maximum displacement step in Angstrom (default: 0.1)",
+    )
+    mc.add_argument(
+        "--disp-shape",
+        choices=("cube", "sphere"),
+        default="cube",
+        help="displacement volume shape (default: cube)",
+    )
+    mc.add_argument(
+        "--max-dv",
+        type=float,
+        default=1.0,
+        help="maximum volume change in A^3 for NPT (default: 1.0)",
+    )
+    mc.add_argument(
+        "--swap-weight",
+        type=float,
+        default=0.0,
+        help="relative weight of SwapMove (>0 enables swaps, default: 0)",
+    )
+    mc.add_argument(
+        "--swap-interval",
+        type=int,
+        default=0,
+        help="shorthand for swap weight 1/(swap_interval-1) when >0",
+    )
+    mc.add_argument(
+        "--swap-distinct",
+        action="store_true",
+        help="restrict SwapMove to distinct chemical species",
+    )
+    mc.add_argument(
+        "--swap-bonded",
+        action="store_true",
+        help="restrict SwapMove to bonded neighbour pairs",
+    )
+    mc.add_argument(
+        "--swap-cutoff",
+        type=float,
+        help="optional pair distance cutoff (Angstrom) for SwapMove",
+    )
+    mc.add_argument(
+        "--trajectory",
+        help="ASE trajectory output file (relative to --workdir if not abs)",
+    )
+    mc.add_argument(
+        "--logfile",
+        help="log file path ('-' for stdout; relative to --workdir)",
+    )
+    mc.add_argument(
+        "--workdir",
+        default=".",
+        help="working directory for relative input/output paths (default: .)",
+    )
+    mc.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="random seed for reproducible sampling",
+    )
+    mc.add_argument(
+        "--backend",
+        default="auto",
+        help="array backend for built-in potentials (default: auto)",
+    )
     return parser
 
 
@@ -122,6 +256,7 @@ def _species(text: str | None) -> list[int] | None:
 
 
 def _train(args: argparse.Namespace) -> int:
+    _require_torch()
     from arrayff.cli.config import build_config
     from arrayff.train import train
 
@@ -152,6 +287,7 @@ def _train(args: argparse.Namespace) -> int:
 
 
 def _evaluate(args: argparse.Namespace) -> int:
+    _require_torch()
     from arrayff.train import (
         evaluate_model,
         load_structures,
@@ -180,6 +316,7 @@ def _evaluate(args: argparse.Namespace) -> int:
 
 
 def _export(args: argparse.Namespace) -> int:
+    _require_torch()
     from arrayff.io.export import export
     from arrayff.train import model_from_checkpoint
 
@@ -189,12 +326,158 @@ def _export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_mc_path(path: str, workdir: Any) -> str:
+    import pathlib
+
+    if path == "-":
+        return path
+    p = pathlib.Path(path)
+    return str(p if p.is_absolute() else pathlib.Path(workdir) / p)
+
+
+def _mc(args: argparse.Namespace) -> int:
+    import pathlib
+
+    from ase.io import read
+
+    from arrayff.mc import (
+        DisplacementMove,
+        GrandCanonical,
+        InsertDeleteMove,
+        NPT,
+        NVE,
+        NVT,
+        SwapMove,
+        VolumeMove,
+    )
+    from arrayff.models.registry import build_potential
+
+    workdir = pathlib.Path(args.workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    if args.structure is not None:
+        struct_path = pathlib.Path(args.structure)
+        if not struct_path.is_absolute() and not struct_path.exists():
+            struct_path = workdir / struct_path
+    else:
+        struct_path = workdir / "structure.xyz"
+        if not struct_path.exists():
+            struct_path = workdir / "POSCAR"
+    if not struct_path.exists():
+        raise FileNotFoundError(f"structure file not found: {struct_path}")
+    atoms = read(str(struct_path))
+    if isinstance(atoms, list):
+        atoms = atoms[-1]
+
+    pot_spec = str(args.potential)
+    if pot_spec.lower() == "ase:emt":
+        from ase.calculators.emt import EMT as ASEEMT
+
+        potential: Any = ASEEMT()
+    else:
+        potential = build_potential(pot_spec, backend=args.backend)
+
+    moves: list[Any] = [
+        DisplacementMove(args.max_step, shape=args.disp_shape, weight=1.0)
+    ]
+    swap_weight = float(args.swap_weight)
+    if swap_weight <= 0.0 and int(args.swap_interval) > 0:
+        interval = max(2, int(args.swap_interval))
+        swap_weight = 1.0 / float(interval - 1)
+    if swap_weight > 0.0:
+        distinct = bool(args.swap_distinct or args.swap_bonded)
+        moves.append(
+            SwapMove(
+                distinct_species=distinct,
+                cutoff=args.swap_cutoff,
+                bonded_only=bool(args.swap_bonded),
+                weight=swap_weight,
+            )
+        )
+
+    traj = (
+        None
+        if args.trajectory is None
+        else _resolve_mc_path(args.trajectory, workdir)
+    )
+    log = (
+        None
+        if args.logfile is None
+        else _resolve_mc_path(args.logfile, workdir)
+    )
+    if args.ensemble == "nvt":
+        sampler: Any = NVT(
+            atoms,
+            potential,
+            args.temperature,
+            moves=moves,
+            rng=args.seed,
+            logfile=log,
+            trajectory=traj,
+        )
+    elif args.ensemble == "npt":
+        moves.append(VolumeMove(args.max_dv))
+        sampler = NPT(
+            atoms,
+            potential,
+            args.temperature,
+            args.pressure,
+            moves=moves,
+            rng=args.seed,
+            logfile=log,
+            trajectory=traj,
+        )
+    elif args.ensemble == "nve":
+        sampler = NVE(
+            atoms,
+            potential,
+            demon_energy=args.demon_energy,
+            moves=moves,
+            rng=args.seed,
+            logfile=log,
+            trajectory=traj,
+        )
+    else:
+        elements = _species(args.elements)
+        if not elements:
+            raise ValueError("--elements is required for ensemble='gcmc'")
+        moves.append(InsertDeleteMove(elements))
+        sampler = GrandCanonical(
+            atoms,
+            potential,
+            args.temperature,
+            args.chemical_potential,
+            elements=elements,
+            moves=moves,
+            rng=args.seed,
+            logfile=log,
+            trajectory=traj,
+        )
+
+    result = sampler.run(args.steps, n_equil=args.n_equil)
+    summary = {
+        "ensemble": args.ensemble,
+        "steps": int(args.steps),
+        "n_equil": int(args.n_equil),
+        "mean_energy": float(result.mean_energy),
+        "current_energy": float(result.current_energy),
+        "accepted": dict(result.accepted),
+        "attempted": dict(result.attempted),
+        "acceptance": dict(result.acceptance),
+    }
+    print(json.dumps(summary, indent=1))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line; returns the exit status."""
     args = _parser().parse_args(argv)
-    commands = {"train": _train, "eval": _evaluate, "export": _export}
+    commands = {
+        "train": _train,
+        "eval": _evaluate,
+        "export": _export,
+        "mc": _mc,
+    }
     try:
-        _require_torch()
         return commands[args.command](args)
     except (
         ArrayFFError,

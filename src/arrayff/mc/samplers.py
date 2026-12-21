@@ -30,6 +30,8 @@ def _cell_volume(atoms: Atoms) -> float:
 
 def _resolve_potential(potential: Any) -> Any:
     """Return a :class:`PotentialBase` from a spec / calculator / potential."""
+    from ase.calculators.calculator import Calculator
+
     from arrayff.models.base import PotentialBase
     from arrayff.models.registry import build_potential
 
@@ -40,9 +42,13 @@ def _resolve_potential(potential: Any) -> Any:
     inner = getattr(potential, "potential", None)
     if isinstance(inner, PotentialBase):
         return inner
+    if isinstance(potential, Calculator):
+        from arrayff.models.external.base import ExternalASEPotential
+
+        return ExternalASEPotential(potential)
     raise TypeError(
-        "potential must be a spec string, a PotentialBase or an "
-        f"ArrayFFCalculator, got {type(potential).__name__}"
+        "potential must be a spec string, a PotentialBase or an ASE "
+        f"Calculator, got {type(potential).__name__}"
     )
 
 

@@ -69,7 +69,7 @@ per_atom = atoms.calc.get_property("energies", atoms)
 `build_potential` and `ArrayFFCalculator` take a name or a sum of names
 (`lj`, `lj93`, `morse`, `buck`, `zbl`, `emt`, `eam`, `adp`,
 `sw`, `tersoff`, `vashishta`, `meam`, `kc`, `ilp`, `snap`, `uf2`, `uf3`,
-`reaxff`, `coul`, `qeq`, `eem`, `pqeq`, `nequip`). Options
+`reaxff`, `dftd3`/`d3`, `coul`, `qeq`, `eem`, `pqeq`, `nequip`). Options
 shared by every component (`backend`,
 `dtype`, `device`, `jit`, `method`, `builder`, `skin`, `max_neighbors`) are
 passed directly; options of one component go in a dict named after it:
@@ -1037,6 +1037,6 @@ Reference data:
 | `arrayff.io` | file formats (EAM/EAM-FS, ADP, SW, Tersoff, Vashishta, MEAM, KC/ILP, SNAP, UF2/UF3, ReaxFF; readers and writers) and `export` |
 | `arrayff.interfaces` | `ArrayFFCalculator` (ASE), `TorchModel` (PyTorch) |
 | `arrayff.train` | training engine (`Trainer`, EMA, LR schedulers, MSE/MAE/Huber & dynamic loss schedules, fine-tuning via `init_from`) |
-| `arrayff.cli` | the `arrayff train` / `eval` / `export` command line (TOML, YAML and JSON configs) |
+| `arrayff.cli` | the `arrayff train` / `eval` / `export` / `mc` command line (TOML, YAML and JSON configs) |
 | `arrayff.mc` | Monte Carlo samplers, moves, local energy updates |
 | `arrayff.optimize` | ASE optimization, NEB and dimer helpers |
