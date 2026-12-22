@@ -13,6 +13,7 @@ __all__ = [
     "DEFAULT_THREAD_ENV",
     "apply_thread_budget",
     "get_thread_budget",
+    "isolate_ase_mpi",
     "limit_threads",
     "thread_limit_context",
 ]
@@ -237,3 +238,39 @@ def thread_limit_context(threads: int = 1) -> Iterator[None]:
         yield
     finally:
         _release_process_thread_limit(budget)
+
+
+def ASE_PARALLEL_WORLD_HOOK() -> None:
+    """Decline automatic MPI communicator binding in ASE >= 3.30.
+
+    ASE >= 3.30 imports the module named by the ``ASE_PARALLEL_WORLD_HOOK``
+    environment variable and calls ``module.ASE_PARALLEL_WORLD_HOOK()``; a
+    ``None`` return tells ASE to install ``DummyMPI()`` instead of binding
+    ``MPI.COMM_WORLD``.
+    """
+    return None
+
+
+def isolate_ase_mpi() -> None:
+    """Bind ``ase.parallel.world`` to ``DummyMPI`` for task-parallel workers.
+
+    When ``mpi4py`` is imported (e.g. under ``dask-mpi`` or ``mpi4py`` task
+    executors), ASE automatically binds ``ase.parallel.world`` to
+    ``MPI.COMM_WORLD``. Independent task-parallel workers calling
+    ``ase.io.write``, ``TrajectoryWriter``, or ASE optimizers would otherwise
+    issue mismatched MPI collectives on ``COMM_WORLD`` and deadlock or corrupt
+    scheduler handshakes. Setting ``ASE_PARALLEL_WORLD_HOOK`` to this module
+    (for freshly spawned ASE >= 3.30 subprocesses) and updating
+    ``world.comm = DummyMPI()`` (for the current process) keeps every worker's
+    ASE I/O and optimization safely local to that process.
+    """
+    os.environ.setdefault("ASE_PARALLEL_WORLD_HOOK", __name__)
+    try:
+        import ase.parallel as ase_par  # type: ignore[import]
+
+        dummy = ase_par.DummyMPI()
+        world = getattr(ase_par, "world", None)
+        if world is not None and hasattr(world, "comm"):
+            world.comm = dummy
+    except Exception:
+        pass

@@ -63,6 +63,17 @@ def test_displacements_mic_matches_ase_orthorhombic_and_oblique():
     ref_oblique, _ = find_mic(vecs, slab.cell.array, pbc=slab.pbc)
     np.testing.assert_allclose(got_oblique, ref_oblique, atol=1e-12)
 
+    # Partial PBC with an oblique non-periodic axis must match ASE find_mic.
+    large_vecs = rng.normal(scale=20.0, size=(32, 3))
+    for partial_pbc in ([True, False, False], [False, True, True]):
+        got_partial = displacements_mic(
+            large_vecs, slab.cell.array, partial_pbc
+        )
+        ref_partial, _ = find_mic(
+            large_vecs, slab.cell.array, pbc=partial_pbc
+        )
+        np.testing.assert_allclose(got_partial, ref_partial, atol=1e-12)
+
 
 def test_mickdtree_vector_conventions_and_mixed_pbc():
     slab = fcc111("Cu", size=(3, 3, 3), vacuum=8.0)

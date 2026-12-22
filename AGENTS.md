@@ -34,7 +34,9 @@ The full suite runs in well under a minute with `-n 8`. `addopts` sets
 | `arrayff.io` | file readers and writers, `export(model, path)` |
 | `arrayff.interfaces` | `ArrayFFCalculator` (ASE), `TorchModel` |
 | `arrayff.mc` | Monte Carlo samplers and moves |
-| `arrayff.cli` | `arrayff train` / `eval` / `export` |
+| `arrayff.optimize` | ASE optimization helpers (`call_optimization`) |
+| `arrayff.parallel` | Multi-backend parallel executors (`serial`, `thread`, `multiprocessing`, `joblib`, optional `ray`, `dask`, `dask-mpi`, `mpi`), persistent worker pools, broadcast handles, streaming reorderers, thread pinning and POSIX shared memory |
+| `arrayff.cli` | `arrayff train` / `eval` / `export` / `mc` |
 
 A model is a `Potential` implementing the kernel interface:
 

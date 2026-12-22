@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
-from arrayff.parallel.runtime import require_joblib, require_ray
+from arrayff.parallel.protocol import (
+    BroadcastHandle,
+    ParallelExecutor,
+    WorkerPoolProtocol,
+    resolve_broadcast,
+)
+from arrayff.parallel.registry import require_joblib, require_ray
 from arrayff.parallel.threads import limit_threads
 
 __all__ = [
     "ReorderBuffer",
+    "iter_ordered",
     "iter_ordered_joblib",
+    "iter_ordered_pool",
     "iter_ordered_ray_pool",
 ]
+
+_SCALAR_PASSTHROUGH = (int, float, bool, str, bytes, type(None))
 
 
 class ReorderBuffer[T]:
@@ -60,6 +70,281 @@ class ReorderBuffer[T]:
         return out
 
 
+def _call_with_shared_broadcasts(
+    fn: Callable[..., Any],
+    item: Any,
+    shared_args: tuple[Any, ...],
+    shared_kwargs: dict[str, Any],
+) -> Any:
+    args = (item, *(resolve_broadcast(a) for a in shared_args))
+    kw = {k: resolve_broadcast(v) for k, v in shared_kwargs.items()}
+    return fn(*args, **kw)
+
+
+def iter_ordered[T](
+    executor: ParallelExecutor,
+    fn: Callable[..., T],
+    items: Iterable[Any],
+    *,
+    inflight_limit: int | None = None,
+    buffer_limit: int | None = None,
+    shared_args: tuple[Any, ...] = (),
+    shared_kwargs: Mapping[str, Any] | None = None,
+    batch_returns: int | None = None,
+) -> Iterator[T]:
+    """Stream unordered execution across any :class:`ParallelExecutor`.
+
+    Enforces dual-window backpressure (bounded ``inflight_limit`` and bounded
+    ``buffer_limit`` in :class:`ReorderBuffer`) while yielding results strictly
+    in input ordinal order.
+
+    Args:
+        executor: Any concrete :class:`ParallelExecutor` instance.
+        fn: Callable executed per item.
+        items: Input items (may be a lazy generator).
+        inflight_limit: Maximum concurrent in-flight submissions (defaults to
+            ``max(1, 2 * executor.nworkers)``).
+        buffer_limit: Maximum out-of-order results held before pausing new
+            submissions (defaults to ``max(inflight_limit, 4 * nworkers)``).
+        shared_args: Optional read-only extra positional arguments broadcast
+            once when supported by ``executor``.
+        shared_kwargs: Optional read-only extra keyword arguments.
+        batch_returns: Maximum completed futures drained per ``wait_batch``.
+
+    Yields:
+        Results in exact input ordinal order.
+    """
+    n_workers = max(1, int(executor.nworkers))
+    window = (
+        max(1, 2 * n_workers)
+        if inflight_limit is None
+        else max(1, int(inflight_limit))
+    )
+    buf_cap = (
+        max(window, 4 * n_workers)
+        if buffer_limit is None
+        else max(1, int(buffer_limit))
+    )
+    max_ret = (
+        max(1, min(16, window))
+        if batch_returns is None
+        else max(1, int(batch_returns))
+    )
+
+    kw = dict(shared_kwargs or {})
+    caps = executor.capabilities
+    use_scatter = (
+        bool(shared_args or kw)
+        and caps.supports_dynamic_scatter
+        and (caps.is_distributed or caps.supports_shared_memory)
+    )
+    owned_handles: list[BroadcastHandle[Any]] = []
+    scatter_cache: dict[int, BroadcastHandle[Any]] = {}
+    keepalive: list[Any] = []
+
+    def _stage(val: Any) -> Any:
+        if not use_scatter or isinstance(val, _SCALAR_PASSTHROUGH):
+            return val
+        if isinstance(val, BroadcastHandle):
+            return val
+        vid = id(val)
+        handle = scatter_cache.get(vid)
+        if handle is None:
+            handle = executor.scatter(val, broadcast=True)
+            scatter_cache[vid] = handle
+            keepalive.append(val)
+            owned_handles.append(handle)
+        return handle
+
+    staged_args = tuple(_stage(a) for a in shared_args)
+    staged_kwargs = {k: _stage(v) for k, v in kw.items()}
+
+    reorder: ReorderBuffer[T] = ReorderBuffer()
+    it = enumerate(items)
+    exhausted = False
+    pending_map: dict[Any, int] = {}
+
+    def _submit_one(ordinal: int, item: Any) -> None:
+        if not staged_args and not staged_kwargs:
+            fut = executor.submit(fn, item)
+        elif use_scatter and not caps.is_distributed:
+            fut = executor.submit(
+                _call_with_shared_broadcasts,
+                fn,
+                item,
+                staged_args,
+                staged_kwargs,
+            )
+        else:
+            fut = executor.submit(fn, item, *staged_args, **staged_kwargs)
+        pending_map[fut] = ordinal
+
+    def _refill() -> None:
+        nonlocal exhausted
+        while (
+            not exhausted
+            and len(pending_map) < window
+            and len(reorder) < buf_cap
+        ):
+            try:
+                ordinal, item = next(it)
+            except StopIteration:
+                exhausted = True
+                break
+            _submit_one(ordinal, item)
+
+    _refill()
+    try:
+        while pending_map:
+            done, _ = executor.wait_batch(
+                list(pending_map.keys()),
+                max_returns=min(max_ret, len(pending_map)),
+            )
+            if not done:
+                continue
+            for fut in done:
+                ordinal = pending_map.pop(fut)
+                value = executor.get(fut)
+                reorder.push(ordinal, value)
+            yield from reorder.drain_ready()
+            _refill()
+        yield from reorder.drain_remaining()
+    finally:
+        for fut in list(pending_map):
+            try:
+                executor.cancel(fut)
+            except Exception:
+                pass
+        pending_map.clear()
+        keepalive.clear()
+        for handle in owned_handles:
+            handle.release()
+
+
+def iter_ordered_pool[T](
+    pool: WorkerPoolProtocol,
+    method: str,
+    items: Iterable[Any],
+    *,
+    args_fn: Callable[[Any], tuple[Any, ...]] | None = None,
+    kwargs_fn: Callable[[Any], Mapping[str, Any]] | None = None,
+    cache_keys_fn: Callable[[Any], Mapping[int | str, Any] | None]
+    | None = None,
+    inflight_limit: int | None = None,
+    buffer_limit: int | None = None,
+    batch_returns: int | None = None,
+    on_error: str = "raise",
+) -> Iterator[T]:
+    """Stream unordered execution across a :class:`WorkerPoolProtocol`.
+
+    Because ``pool`` is owned by the caller, multiple phases (e.g. reference
+    relaxations followed by candidate frames) can reuse the exact same warm
+    worker pool without restarting processes or reloading calculators.
+
+    Args:
+        pool: Persistent worker pool (``SerialWorkerPool``,
+            ``LocalWorkerPool``, ``RayWorkerPool``, ``DaskWorkerPool``).
+        method: Name of the worker method to invoke per item.
+        items: Input items (may be a lazy generator).
+        args_fn: Optional mapper ``item -> positional_args_tuple`` (defaults
+            to ``(item,)``).
+        kwargs_fn: Optional mapper ``item -> kwargs_mapping``.
+        cache_keys_fn: Optional mapper ``item -> cache_keys`` for affinity.
+        inflight_limit: Maximum concurrent in-flight submissions (defaults to
+            ``max(1, pool.size)`` when ``pool`` caps 1/worker or
+            ``2 * pool.size``).
+        buffer_limit: Maximum buffered out-of-order results before pausing new
+            submissions (defaults to ``max(inflight_limit, 4 * pool.size)``).
+        batch_returns: Maximum results drained per ``pool.wait_batch``.
+        on_error: ``"raise"`` (default, re-raises worker exception) or
+            ``"return"`` (yields the ``BaseException`` instance in order).
+
+    Yields:
+        Results in exact input ordinal order.
+    """
+    if on_error not in ("raise", "return"):
+        raise ValueError(
+            f"on_error must be 'raise' or 'return', got {on_error!r}."
+        )
+    pool_size = max(1, int(pool.size))
+    window = (
+        max(1, 2 * pool_size)
+        if inflight_limit is None
+        else max(1, int(inflight_limit))
+    )
+    buf_cap = (
+        max(window, 4 * pool_size)
+        if buffer_limit is None
+        else max(1, int(buffer_limit))
+    )
+    max_ret = (
+        max(1, min(16, window))
+        if batch_returns is None
+        else max(1, int(batch_returns))
+    )
+
+    reorder: ReorderBuffer[Any] = ReorderBuffer()
+    it = enumerate(items)
+    exhausted = False
+    pending = 0
+
+    def _refill() -> None:
+        nonlocal exhausted, pending
+        while (
+            not exhausted
+            and pending < window
+            and len(reorder) < buf_cap
+            and pool.has_idle
+        ):
+            try:
+                ordinal, item = next(it)
+            except StopIteration:
+                exhausted = True
+                break
+            call_args = (item,) if args_fn is None else tuple(args_fn(item))
+            call_kw = {} if kwargs_fn is None else dict(kwargs_fn(item))
+            ckeys = None if cache_keys_fn is None else cache_keys_fn(item)
+            pool.submit(
+                method,
+                *call_args,
+                meta=ordinal,
+                cache_keys=ckeys,
+                **call_kw,
+            )
+            pending += 1
+
+    _refill()
+    try:
+        while pending > 0:
+            batch = pool.wait_batch(
+                max_returns=min(max_ret, pending),
+                timeout=None,
+            )
+            if not batch:
+                continue
+            for value, ordinal, exc in batch:
+                pending -= 1
+                if exc is not None:
+                    if on_error == "raise":
+                        raise exc
+                    reorder.push(int(ordinal), exc)
+                else:
+                    reorder.push(int(ordinal), value)
+            yield from reorder.drain_ready()
+            _refill()
+        yield from reorder.drain_remaining()
+    finally:
+        # Drain any tasks still in flight so shared pools remain clean.
+        while pending > 0:
+            try:
+                drained = pool.wait_batch(max_returns=pending, timeout=None)
+                if not drained:
+                    break
+                pending -= len(drained)
+            except Exception:
+                break
+
+
 def _joblib_ordinal_call[T](
     fn: Callable[[Any], T],
     ordinal: int,
@@ -81,6 +366,9 @@ def iter_ordered_joblib[T](
     batch_size: int | str = 1,
     pre_dispatch: int | str | None = None,
     buffer_limit: int | None = None,
+    initializer: Callable[..., Any] | None = None,
+    initargs: tuple[Any, ...] = (),
+    verbose: int = 0,
 ) -> Iterator[T]:
     """Stream unordered joblib execution while yielding strictly in input order.
 
@@ -96,6 +384,9 @@ def iter_ordered_joblib[T](
         pre_dispatch: Joblib ``pre_dispatch`` (defaults to ``2 * workers``).
         buffer_limit: Optional maximum out-of-order results buffered before
             capping dispatch window (defaults to ``4 * workers``).
+        initializer: Optional joblib worker initializer callable.
+        initargs: Positional arguments for ``initializer``.
+        verbose: Joblib verbosity level.
 
     Yields:
         Results in exact input ordinal order.
@@ -115,7 +406,11 @@ def iter_ordered_joblib[T](
         "batch_size": batch_size,
         "pre_dispatch": dispatch,
         "return_as": "generator_unordered",
+        "verbose": int(verbose),
     }
+    if initializer is not None:
+        parallel_kwargs["initializer"] = initializer
+        parallel_kwargs["initargs"] = tuple(initargs)
     if prefer is not None:
         parallel_kwargs["prefer"] = prefer
     else:
@@ -204,7 +499,6 @@ def iter_ordered_ray_pool(
             _refill()
         yield from reorder.drain_remaining()
     finally:
-        # Drain remaining submitted tasks so shared actors are not left dirty.
         while pending > 0:
             try:
                 pool.get_next_unordered()

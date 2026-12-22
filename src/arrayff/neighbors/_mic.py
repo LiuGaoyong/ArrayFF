@@ -43,13 +43,18 @@ _REDUCED_LIMIT = 64
 def _is_orthorhombic_axes(
     cell: np.ndarray, axes: np.ndarray, tol: float = 1e-10
 ) -> bool:
-    """Return whether all periodic rows of ``cell`` are axis-aligned."""
-    for axis in np.flatnonzero(axes):
+    """Return whether periodic rows are axis-aligned and orthogonal to rest."""
+    per_axes = np.flatnonzero(axes)
+    non_per = np.flatnonzero(~axes)
+    for axis in per_axes:
         row = cell[axis]
         if row[axis] <= tol:
             return False
         for k in range(3):
             if k != axis and abs(row[k]) >= tol:
+                return False
+        for other in non_per:
+            if abs(cell[other, axis]) >= tol:
                 return False
     return True
 
@@ -142,7 +147,7 @@ def _reduced_cell(
     rcell = np.asarray(rcell_raw, dtype=float)
     inv_rcell = np.linalg.inv(rcell)
     ranges = [range(-int(p), int(p) + 1) for p in pbc]
-    hkls = np.array(list(itertools.product(*ranges)), dtype=float)
+    hkls = np.array([(0, 0, 0), *itertools.product(*ranges)], dtype=float)
     vrvecs = hkls @ rcell
     per_lengths = np.linalg.norm(rcell[pbc], axis=1)
     half_min_len = 0.5 * float(per_lengths.min()) if per_lengths.size else 0.0
@@ -164,9 +169,9 @@ def _general_mic(
         return v.copy()
     rcell, inv_rcell, vrvecs, half_min_len = _reduced_cell(cell, pbc)
     frac = v @ inv_rcell
-    frac[:, pbc] -= np.floor(frac[:, pbc] + 0.5)
-    vmin = frac @ rcell
     if pbc.all():
+        frac -= np.floor(frac + 0.5)
+        vmin = frac @ rcell
         # In 3D a Minkowski-reduced basis contains the shortest nonzero lattice
         # vector, so any vector inside the inscribed sphere of radius
         # 0.5 * min(||rcell||) is guaranteed to lie inside the Voronoi cell.
@@ -184,7 +189,11 @@ def _general_mic(
             out[idx_chunk] = x[best, np.arange(len(sub)), :]
         return out
 
-    # Mixed PBC: evaluate the 3^d <= 9 Voronoi translations in bounded chunks.
+    # Mixed PBC: wrap periodic fractional coordinates into [0, 1) to match
+    # ase.geometry.general_find_mic and evaluate the Voronoi translations in
+    # bounded chunks.
+    frac[:, pbc] -= np.floor(frac[:, pbc])
+    vmin = frac @ rcell
     n = len(vmin)
     if n <= _DIST_CHUNK:
         x = vmin[None, :, :] + vrvecs[:, None, :]

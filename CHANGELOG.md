@@ -7,7 +7,7 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 | Version | Release Date | PyPI | GitHub Tag | Status |
 | --- | --- | --- | --- | --- |
-| `Unreleased` | TBD | — | — | In development |
+| `0.4.0` (planned) | Unreleased | — | — | In development |
 | `0.3.0` | 2026-12-21 | [arrayff 0.3.0](https://pypi.org/project/arrayff/0.3.0/) | [`v0.3.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.3.0) | Published |
 | `0.2.0` | 2026-12-05 | [arrayff 0.2.0](https://pypi.org/project/arrayff/0.2.0/) | [`v0.2.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.2.0) | Published |
 | `0.1.0` | 2026-12-03 | [arrayff 0.1.0](https://pypi.org/project/arrayff/0.1.0/) | [`v0.1.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.1.0) | Published |
@@ -16,17 +16,28 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 ---
 
-## [Unreleased]
+## [0.4.0] - Unreleased
 
 ### Added
-- **Unified parallel engine (`arrayff.parallel`)**: Multi-backend Future executors (`SerialExecutor`, `ThreadExecutor`, `ProcessExecutor`, `JoblibExecutor`, optional `RayExecutor`), `parallel_map`, BLAS/OpenMP/PyTorch thread pinning (`limit_threads`, `apply_thread_budget`, `thread_limit_context`), Ray runtime helpers (`RaySession`, `ensure_ray_initialized`, `ray_wait_ready`, `create_local_actor`, `compute_worker_slots`), bounded streaming reorderers (`ReorderBuffer`, `iter_ordered_joblib`, `iter_ordered_ray_pool`), persistent `RayActorPool` / `StatelessRayPool`, and POSIX `SharedArrayBundle`. Optional extras `arrayff[parallel]` and `arrayff[ray]`.
+- **Unified parallel engine & multi-node HPC backends (`arrayff.parallel`)**:
+  - Added protocol and capability contracts (`ParallelExecutor`, `WorkerPoolProtocol`, `BroadcastHandle`, `ExecutorCapabilities`, `MethodCacheSpec`, `WorkerCacheMixin`, `CACHE_SENTINEL`, `in_worker_process()`, `mark_worker_process()`).
+  - Promoted `joblib>=1.3` and `threadpoolctl>=3.2` to hard dependencies (keeping `arrayff[parallel]` as a backward-compatible extra alias) and added optional extras `arrayff[ray]`, `arrayff[dask]`, `arrayff[dask-mpi]`, and `arrayff[mpi]`.
+  - Added persistent `LocalWorkerPool` (process-based slot pool with cache-affinity routing, crash respawn, parallel batch spawning, and a two-phase boot handshake with single-pickle factory broadcast to avoid OS pipe-buffer serialization on large factories) and `SerialWorkerPool`.
+  - Added distributed `DaskExecutor`, `DaskWorkerPool` (O(1) callback-driven completion queue, per-worker cache affinity, `scatter(broadcast=True)` atomic single-object wrapper), `DaskMPISession`, and `bootstrap_dask_mpi()` (defaulting spill directory to `/dev/shm` when writable and unregistering `dask_mpi.execute.send_close_signal` on graceful shutdown to prevent exit hangs).
+  - Added `MPIExecutor`, `MPISession` (SPMD communicator broadcast of read-only shared state with root-only driver dispatch), and `is_mpi_driver()`.
+  - Added `RayWorkerPool` (wrapping `RayActorPool` under `WorkerPoolProtocol`, honouring explicit `size=N` allocations) and unified factories `get_executor()` / `get_worker_pool()`, generic ordered streaming helpers `iter_ordered()` / `iter_ordered_pool()`, `state_factory` support in `ThreadExecutor` / `ProcessExecutor` / `JoblibExecutor`, and `isolate_ase_mpi()` (including `ASE_PARALLEL_WORLD_HOOK` for ASE >= 3.30 subprocesses).
 - **Unified mixed-PBC spatial neighbour layer (`arrayff.neighbors`)**: Added `MICKDTree` (`PeriodicImageTree`), `complete_cell`, `lattice_shifts`, `cartesian_lattice_shifts`, `displacements_mic` (orthorhombic fast path + cached Minkowski reduction), `mic_pairs_within`, `mic_self_pairs_within`, `aabb_mic_candidates`, and native mixed-PBC support in `distance_pairs`.
 - **Grimme DFT-D3 dispersion model (`arrayff.models.dispersion.DFTD3`, `DFTD3Torch`)**: Pure multi-backend array-API implementation (`bj`, `bjm`, `zero`, `zerom` damping, closed-form analytic forces/stress including coordination-number chain-rule terms, bundled 95-element `arrayff/data/dispersion/param_dftd3.npz`), registered as `"dftd3"` / `"d3"` for direct `CompositePotential` composition (`"reaxff+d3"`, `"nequip+d3"`, `"lj+d3"`).
 - **103-element universal PQEq preset & extra catalysis ReaxFF files**: Added `PQEQ_UNIVERSAL_PARAMETERS` (`PQEq(preset="universal")`, H–Lr, `lam=0.462770`) and 9 validated ReaxFF parameter files (`AgZnO.ff`, `AuCSOH.ff`, `CuCHO.ff`, `CuSCHO.ff`, `PtO.ff`, `ffield.CHOSMoNiLiBFPN`, `ffield.CeO`, `ffield.reax.CH.ci`, `ffield.reax.NiYSZCHO`) under `arrayff/data/reaxff/` (ReaxFF-LG format `ffield.reax.lg` deferred pending LG parser support).
 - **Monte Carlo & CLI enhancements**: Added `arrayff mc` CLI subcommand (NumPy-only, no PyTorch required), spherical `DisplacementMove(..., shape="sphere")`, enhanced `SwapMove` (`distinct_species`, `cutoff`, `bonded_only`, `FixAtoms` protection, exact Hastings `log_bias`), and automatic `ExternalASEPotential` wrapping for arbitrary ASE `Calculator`s passed to `MonteCarlo` samplers.
 
 ### Changed / Improved
+- Converted top-level `arrayff/__init__.py` exports to PEP 562 lazy `__getattr__` loading so importing lightweight submodules such as `arrayff.parallel` does not eagerly pull in potential models or heavy optional dependencies.
+- Removed hardcoded mirror index from `pyproject.toml` and pinned `uv.lock` to official PyPI (`https://pypi.org/simple`).
 - Upgraded `arrayff.optimize.call_optimization` to use `optimizer.irun` with configurable `logfile`, `trajectory`, `append_trajectory`, and `record_trajectory=False` (avoiding per-step `Atoms.copy()`).
+
+### Fixed
+- Fixed mixed-PBC minimum-image wrapping in `arrayff.neighbors._mic.displacements_mic` (checking non-periodic axis orthogonality to periodic axes, including the `(0, 0, 0)` image shift, and wrapping periodic fractional components into `[0, 1)`).
 
 ---
 

@@ -38,16 +38,18 @@ uv pip install -e ".[uf3]"       # NumPy autodiff for UF3
 uv pip install -e ".[reaxff]"    # NumPy autodiff for ReaxFF (optional)
 uv pip install -e ".[nequip]"    # Optional external NequIP adapter
 uv pip install -e ".[yaml]"      # YAML config support for `arrayff train`
-uv pip install -e ".[parallel]"  # joblib + threadpoolctl parallel helpers
 uv pip install -e ".[ray]"       # Optional Ray distributed backend
+uv pip install -e ".[dask]"      # Optional Dask distributed backend
+uv pip install -e ".[dask-mpi]"  # Optional Dask-MPI multi-node Slurm HPC backend
+uv pip install -e ".[mpi]"       # Optional mpi4py SPMD multi-node backend
 ```
 
-The hard dependencies are NumPy, SciPy (>= 1.6) and ASE. Without autograd
-every NumPy feature works except `method="autodiff"`. Torch/JAX arrays and
-`jit=True`
-on those backends need autoray (pulled in by the `torch`/`jax` extras). A
-missing optional dependency raises `MissingBackendError` with the install
-command.
+The hard dependencies are NumPy, SciPy (>= 1.6), ASE, `joblib` (>= 1.3), and
+`threadpoolctl` (>= 3.2) (`arrayff[parallel]` is kept as an empty compatibility
+extra). Without autograd every NumPy feature works except `method="autodiff"`.
+Torch/JAX arrays and `jit=True` on those backends need autoray (pulled in by
+the `torch`/`jax` extras). A missing optional dependency raises
+`MissingBackendError` with the install command.
 
 ## Quick start
 
@@ -1000,6 +1002,115 @@ For molecular dynamics, the default `backend="auto"` (JAX + `jit`, or PyTorch
 + `jit` on GPU) gives the best throughput; pass `backend="numpy"` for short
 one-off scripts where compilation latency outweighs execution time.
 
+## Parallel Execution & Slurm HPC Scaling
+
+`arrayff.parallel` provides the unified concurrency and multi-node execution
+layer shared across `ArrayFF`, `GraphAtoms`, `Adsorption`, and `RxNetGen`:
+
+- **Stateless task executors (`ParallelExecutor`)**: `SerialExecutor`,
+  `ThreadExecutor`, `ProcessExecutor`, `JoblibExecutor` (built-in via hard
+  dependencies), plus optional `RayExecutor`, `DaskExecutor`, and
+  `MPIExecutor` (`MPISession` / `is_mpi_driver`), constructed through
+  `get_executor(backend=...)` or `parallel_map(...)`.
+- **Stateful persistent worker pools (`WorkerPoolProtocol`)**:
+  `SerialWorkerPool`, `LocalWorkerPool` (dedicated multiprocessing slots with
+  parallel two-phase boot handshake and crash respawn), `RayWorkerPool`, and
+  `DaskWorkerPool` (supporting both local/TCP clusters and `DaskMPISession` /
+  `bootstrap_dask_mpi()`). All pools share `MethodCacheSpec`,
+  `WorkerCacheMixin`, `CACHE_SENTINEL` cache-affinity routing,
+  `BroadcastHandle` / `pool.scatter(value, broadcast=True)`, and bounded-memory
+  ordered streaming via `iter_ordered()` / `iter_ordered_pool()`.
+- **HPC safety & thread control**: `limit_threads()` / `thread_limit_context()`
+  pin OpenBLAS/OMP/MKL/Torch threads per worker, `in_worker_process()` guards
+  against nested pool oversubscription, and `isolate_ase_mpi()` (including the
+  `ASE_PARALLEL_WORLD_HOOK` hook for ASE >= 3.30) prevents ASE from binding
+  `MPI.COMM_WORLD` inside task-parallel `dask-mpi` or `mpi4py` workers.
+
+### Backend Selection Guide
+
+| Backend | Scope | Best For | Install Extra |
+| --- | --- | --- | --- |
+| `serial` | 1 process | Sub-second runs, debugging, inner loops inside outer parallelism | Built-in |
+| `thread` | 1 node | GIL-releasing NumPy/SciPy/I/O batches (`ThreadExecutor`) | Built-in |
+| `joblib` | 1 node | Stateless CPU batches (`loky` memmapping, low cold startup) | Built-in |
+| `multiprocessing` | 1 node | Stateful persistent workers (`LocalWorkerPool`) with warm models/caches | Built-in |
+| `ray` | 1–N nodes / GPU | Multi-GPU actors, dynamic workflows, persistent Ray clusters | `arrayff[ray]` |
+| `dask` | 1–N nodes | External Dask schedulers (`address` / `scheduler_file`) | `arrayff[dask]` |
+| `dask-mpi` | Multi-node Slurm HPC | Stateful dynamic multi-node jobs (e.g. OTF-KMC, screening, MLIP relax) launched directly with `mpirun`/`srun` | `arrayff[dask-mpi]` |
+| `mpi` | Multi-node Slurm HPC | Static/batch SPMD map workloads with minimal dispatch overhead (`MPISession`) | `arrayff[mpi]` |
+
+### Parallel Efficiency Findings & Bottleneck Analysis (Slurm HPC)
+
+Measured on dual-socket 128-core NUMA Slurm HPC compute nodes across 1, 2, and
+4 nodes (64–128 ranks, Python 3.12, OpenMPI 5, `dask-mpi`, `mpi4py`, `ray`):
+
+1. **BLAS/OpenMP thread oversubscription (up to 14.1× slowdown)**: Running 64
+   unpinned workers (`OPENBLAS_NUM_THREADS=8`) on 64 cores took `0.994 s`
+   (`128.8 tasks/s`) versus `0.070 s` (`1,818.5 tasks/s`) with `worker_threads=1`
+   — a **14.1×** degradation from cross-NUMA lock contention. Always export
+   `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1` (and pass
+   `worker_threads=1` for single-core CPU workers).
+2. **Task granularity & dispatch overhead**:
+   - **1 ms tasks**: Only in-node `LocalWorkerPool` maintains high throughput
+     (**65.6% efficiency**, `20,031 tasks/s`, `0.55 ms/task` overhead at 32
+     workers). Distributed `dask-mpi` / `mpi` are dominated by network/scheduler
+     RTT (`< 2%` efficiency) — always batch sub-10 ms work into chunks of
+     >= 50–200 ms.
+   - **10–100 ms tasks**: `LocalWorkerPool` reaches **95.7–97.6%** efficiency
+     and `RayWorkerPool` reaches **79.8–96.0%** (32w); across 2 nodes (127w),
+     `mpi` reaches **89.9%** efficiency at 100 ms (`1,096 tasks/s`), while
+     `dask-mpi` with the O(1) callback completion queue reaches **67.6–72.7%**
+     efficiency across 2–4 nodes (126w, up from `56.9–57.1%` before the O(1)
+     callback refactor).
+   - **500 ms tasks**: All backends saturate compute — `LocalWorkerPool`
+     **97.2%**, `RayWorkerPool` **97.3%**, `dask` **92.6%**, `dask-mpi`
+     **93.2%** (1n 62w) and **90.2%** (2n 126w), and `mpi` **94.6%** (2n 127w).
+3. **Repeated large-payload serialization (6×–55× speedup via broadcast +
+   cache)**: Repeatedly sending 20–80 MB state payloads per task saturates IPC
+   and network links. Combining `pool.scatter(value, broadcast=True)` with
+   `MethodCacheSpec` / `WorkerCacheMixin` (`CACHE_SENTINEL`) yielded **4.1×**
+   speedup on `LocalWorkerPool` (80 MB), **54.6×** on `RayWorkerPool` (80 MB),
+   **11.1×** on local `DaskWorkerPool` (80 MB), and **6.2×–9.0×** on 2-node and
+   4-node `dask-mpi` (20 MB, 126 workers). `MPISession` broadcasts 80 MB across
+   128 ranks on 4 nodes in ~4.0 s once via `comm.bcast`.
+4. **High-speed interconnect vs management Ethernet (>30× penalty)**: Binding
+   Dask/Dask-MPI to a management Gigabit Ethernet interface stalled for >5.5 min
+   on multi-node 20 MB transfers, whereas passing `--interface <high-speed-iface>`
+   (IPoIB/RoCE) completed the same sweep in ~9–11 s raw and `1.16–1.47 s` cached.
+5. **Process startup & OS pipe-buffer serialization (10×–28× speedup)**:
+   Spawning 32–60 local workers sequentially — or passing >64 KiB
+   `worker_factory` pickles through `Process(args=...)` under Linux
+   `forkserver` — serializes worker boot at ~1–2 s per worker. `LocalWorkerPool`
+   now spawns all slots in parallel with a tiny two-phase `"boot"` handshake and
+   single-pickle broadcast, cutting 32w microbench startup from `5.02 s` to
+   `0.33 s` (**15.2×**), 60w `Adsorption` screening from `83.91 s` to `5.83 s`
+   (**14.4×**), and 60w `RxNetGen` OTF-KMC init from `139.21 s` to `4.95 s`
+   (**28.1×**).
+6. **Shared-filesystem cold imports & local scratch**: Cold Python imports from
+   a shared parallel filesystem can take 30–60 s on a fresh node; pre-warming
+   once per node or staging environments to node-local storage avoids repeated
+   metadata storms. `DaskMPISession` automatically places worker spill files on
+   `/dev/shm` when writable and unregisters `dask_mpi`'s `atexit` hook before
+   clean shutdown to eliminate 30-second exit timeouts.
+
+### Generic Slurm HPC Launch Template (`dask-mpi` / `mpi`)
+
+```bash
+#!/bin/bash
+#SBATCH -J arrayff-hpc
+#SBATCH -p <partition>
+#SBATCH -N 4
+#SBATCH --ntasks-per-node=32
+#SBATCH -t 01:00:00
+
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+
+# Prefer high-speed fabric interface (<iface>, e.g. IPoIB/RoCE) for dask-mpi.
+mpirun -np "$SLURM_NTASKS" python my_distributed_job.py --interface <iface>
+```
+
 ## Limitations
 
 - **ReaxFF**: the triple-bond switch (an integer), masses, hydrogen-bond
@@ -1067,7 +1178,7 @@ Reference data:
 | `arrayff.core` | dispatch, autodiff, jit, `System` (one structure or a batch), B-splines, switching functions |
 | `arrayff.data` | bundled potential parameter files (`adp/`, `eam/`, `interlayer/`, `meam/`, `reaxff/`, `snap/`, `sw/`, `tersoff/`, `uf3/`, `vashishta/`) and automatic lookup (`resolve_potential`, `list_potentials`) |
 | `arrayff.neighbors` | neighbour lists, mixed-PBC `MICKDTree` / `displacements_mic`, triplets/quadruplets, Verlet cache |
-| `arrayff.parallel` | unified parallel engine (`serial`, `thread`, `multiprocessing`, `joblib`, optional `ray`), thread pinning, `ReorderBuffer`, `RayActorPool`, POSIX `SharedArrayBundle` |
+| `arrayff.parallel` | unified parallel engine (`serial`, `thread`, `multiprocessing`, `joblib`, optional `ray`, `dask`, `dask-mpi`, `mpi`), `WorkerPoolProtocol`, `BroadcastHandle`/`scatter`, `MethodCacheSpec`, `isolate_ase_mpi`, thread pinning, `ReorderBuffer`, POSIX `SharedArrayBundle` |
 | `arrayff.models` | potentials, charge models, external adapters (`NequIP`, `ExternalASEPotential`), registry, composites |
 | `arrayff.engine` | derivative method, compilation, stress |
 | `arrayff.io` | file formats (EAM/EAM-FS, ADP, SW, Tersoff, Vashishta, MEAM, KC/ILP, SNAP, UF2/UF3, ReaxFF; readers and writers) and `export` |
