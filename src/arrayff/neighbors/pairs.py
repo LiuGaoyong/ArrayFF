@@ -50,23 +50,82 @@ def half_edge_table(table: Any) -> NeighborEdgeList | None:
         | ((sx == 0) & (sy > 0))
         | ((sx == 0) & (sy == 0) & (sz > 0))
     )
-    half_mask = (src < tgt) | ((src == tgt) & pos_shift)
-    idx = np.flatnonzero(half_mask)
+    neg_shift = (
+        (sx < 0)
+        | ((sx == 0) & (sy < 0))
+        | ((sx == 0) & (sy == 0) & (sz < 0))
+    )
+    pos_mask = (src < tgt) | ((src == tgt) & pos_shift)
+    neg_mask = (src > tgt) | ((src == tgt) & neg_shift)
+    idx = np.flatnonzero(pos_mask)
+    neg_idx = np.flatnonzero(neg_mask)
     if (
         int(idx.shape[0]) * 2 != n_edges
-        or int(src.sum()) != int(tgt.sum())
-        or int(sx.sum()) != 0
-        or int(sy.sum()) != 0
-        or int(sz.sum()) != 0
+        or int(neg_idx.shape[0]) != int(idx.shape[0])
     ):
         cache_dict["_half_edge_table"] = False
         return None
+    # Exact multiset bijection check: {(u, v, S) in pos} == {(v, u, -S) in neg}.
+    p_src = src[idx]
+    p_tgt = tgt[idx]
+    p_sx = sx[idx]
+    p_sy = sy[idx]
+    p_sz = sz[idx]
+    n_src = tgt[neg_idx]
+    n_tgt = src[neg_idx]
+    n_sx = -sx[neg_idx]
+    n_sy = -sy[neg_idx]
+    n_sz = -sz[neg_idx]
+    max_atom = int(max(src.max(), tgt.max()))
+    max_shift = int(
+        max(np.abs(sx).max(), np.abs(sy).max(), np.abs(sz).max())
+    )
+    if max_atom < (1 << 19) and max_shift < 127:
+        p_key = (
+            (p_src.astype(np.int64) << 43)
+            | (p_tgt.astype(np.int64) << 24)
+            | ((p_sx.astype(np.int64) + 128) << 16)
+            | ((p_sy.astype(np.int64) + 128) << 8)
+            | (p_sz.astype(np.int64) + 128)
+        )
+        n_key = (
+            (n_src.astype(np.int64) << 43)
+            | (n_tgt.astype(np.int64) << 24)
+            | ((n_sx.astype(np.int64) + 128) << 16)
+            | ((n_sy.astype(np.int64) + 128) << 8)
+            | (n_sz.astype(np.int64) + 128)
+        )
+        p_key.sort()
+        n_key.sort()
+        is_sym = bool(np.array_equal(p_key, n_key))
+    else:
+        dt = np.dtype(
+            [
+                ("u", np.int64),
+                ("v", np.int64),
+                ("x", np.int64),
+                ("y", np.int64),
+                ("z", np.int64),
+            ]
+        )
+        p_arr = np.empty(idx.shape[0], dtype=dt)
+        p_arr["u"], p_arr["v"] = p_src, p_tgt
+        p_arr["x"], p_arr["y"], p_arr["z"] = p_sx, p_sy, p_sz
+        n_arr = np.empty(neg_idx.shape[0], dtype=dt)
+        n_arr["u"], n_arr["v"] = n_src, n_tgt
+        n_arr["x"], n_arr["y"], n_arr["z"] = n_sx, n_sy, n_sz
+        p_arr.sort()
+        n_arr.sort()
+        is_sym = bool(np.array_equal(p_arr, n_arr))
+    if not is_sym:
+        cache_dict["_half_edge_table"] = False
+        return None
     half = NeighborEdgeList(
-        source=src[idx],
-        target=tgt[idx],
-        shift_x=sx[idx],
-        shift_y=sy[idx],
-        shift_z=sz[idx],
+        source=p_src,
+        target=p_tgt,
+        shift_x=p_sx,
+        shift_y=p_sy,
+        shift_z=p_sz,
     )
     cache_dict["_half_edge_table"] = half
     return half
@@ -174,7 +233,10 @@ def _try_pair_view_numpy(system: System, table: Any) -> PairView | None:
         if type(cell) is not np.ndarray:
             return None
         cell0 = cell[0]
-        cell_key = (cell0.tobytes(), positions.dtype)
+        out_dtype = np.result_type(positions.dtype, cell0.dtype)
+        if vectors.dtype != out_dtype:
+            vectors = vectors.astype(out_dtype, copy=False)
+        cell_key = (cell0.tobytes(), out_dtype)
         cache_dict: Any = table.__dict__
         cache = cache_dict.get("_nz_shift_cache")
         if cache is None:
@@ -185,11 +247,11 @@ def _try_pair_view_numpy(system: System, table: Any) -> PairView | None:
             if nz_idx.size > 0:
                 nz_shifts = np.column_stack(
                     (sx[nz_idx], sy[nz_idx], sz[nz_idx])
-                ).astype(positions.dtype, copy=False)
-                nz_cart = nz_shifts @ cell0.astype(positions.dtype, copy=False)
+                ).astype(out_dtype, copy=False)
+                nz_cart = nz_shifts @ cell0.astype(out_dtype, copy=False)
             else:
-                nz_shifts = np.empty((0, 3), dtype=positions.dtype)
-                nz_cart = np.empty((0, 3), dtype=positions.dtype)
+                nz_shifts = np.empty((0, 3), dtype=out_dtype)
+                nz_cart = np.empty((0, 3), dtype=out_dtype)
             cache_dict["_nz_shift_cache"] = (
                 nz_idx,
                 nz_shifts,
@@ -200,8 +262,8 @@ def _try_pair_view_numpy(system: System, table: Any) -> PairView | None:
             nz_idx, nz_shifts, prev_key, nz_cart = cache
             if prev_key != cell_key and nz_idx.size > 0:
                 nz_cart = nz_shifts.astype(
-                    positions.dtype, copy=False
-                ) @ cell0.astype(positions.dtype, copy=False)
+                    out_dtype, copy=False
+                ) @ cell0.astype(out_dtype, copy=False)
                 cache_dict["_nz_shift_cache"] = (
                     nz_idx,
                     nz_shifts,

@@ -17,7 +17,7 @@ import dataclasses as dc
 
 from arrayff.core.exceptions import ScopeError
 from arrayff.core.system import System
-from arrayff.models.base import PotentialBase
+from arrayff.models.base import Capabilities, PotentialBase
 from arrayff.neighbors._table import NeighborEdgeList
 from arrayff.neighbors.cache import NeighborCache
 from arrayff.neighbors.container import Neighbors
@@ -104,6 +104,25 @@ class CompositePotential(PotentialBase):
         self.supports_charges = bool(charge_components)
         self._charge_component = (
             charge_components[0] if charge_components else None
+        )
+        self.capabilities = Capabilities(
+            analytic_forces=all(
+                c.capabilities.analytic_forces for c in self.components
+            ),
+            analytic_stress=all(
+                c.capabilities.analytic_stress for c in self.components
+            ),
+            per_atom_energy=all(
+                c.capabilities.per_atom_energy for c in self.components
+            ),
+            produces_charges=self.supports_charges,
+            consumes_charges=any(
+                c.capabilities.consumes_charges for c in self.components
+            ),
+            static_shapes=all(
+                c.capabilities.static_shapes for c in self.components
+            ),
+            batched=all(c.capabilities.batched for c in self.components),
         )
         self.name = "+".join(
             getattr(component, "name", type(component).__name__)

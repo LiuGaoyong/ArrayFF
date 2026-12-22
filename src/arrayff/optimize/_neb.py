@@ -120,6 +120,11 @@ def call_neb_raw(
         else:
             at.calc = make_calculator(calc)
         at.calc.reset()  # type: ignore
+    # Ensure fixed endpoints carry evaluated energy/forces even under
+    # spring methods such as 'aseneb' that never query endpoint calculators.
+    for endpoint in (images[0], images[-1]):
+        endpoint.get_potential_energy()
+        endpoint.get_forces()
     result = call_optimization(
         neb,  # type: ignore[arg-type]
         None,

@@ -87,7 +87,9 @@ _MONITORS = (
 
 
 def parse_value(text: str) -> Any:
-    """A TOML value (``3``, ``1e-3``, ``true``, ``[1, 8]``) or a string."""
+    """A TOML value (``3``, ``1e-3``, ``true``, ``[1, 8]``, ``null``) or str."""
+    if text.lower() in ("null", "none"):
+        return None
     try:
         return tomllib.loads(f"value = {text}")["value"]
     except tomllib.TOMLDecodeError:
@@ -225,6 +227,8 @@ def _validate(config: dict[str, Any]) -> None:
     ema_decay = float(train["ema_decay"])
     if not 0.0 <= ema_decay < 1.0:
         raise ConfigError("train.ema_decay must be in [0, 1)")
+    if train["scheduler"] is None:
+        train["scheduler"] = "none"
     if train["scheduler"] not in _SCHEDULERS:
         raise ConfigError(
             f"train.scheduler must be one of {_SCHEDULERS}, got "

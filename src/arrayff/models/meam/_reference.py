@@ -199,13 +199,23 @@ def _background_terms(
 
 
 def _embedding_terms(
-    background, reference, asub, esub, slopes=True
+    background, reference, asub, esub, slopes=True, emb_lin_neg=0
 ) -> tuple[Any, Any]:
     """Embedding energy and its derivative in ``background``."""
     ratio = background / reference
     positive = ratio > 0.0
     log = do("log", do("where", positive, ratio, ratio * 0.0 + 1.0))
     scale = asub * esub
+    if emb_lin_neg:
+        neg_val = -scale * ratio
+        value = do("where", positive, scale * ratio * log, neg_val)
+        if not slopes:
+            return value, None
+        neg_slope = -scale / reference
+        slope = do(
+            "where", positive, scale * (log + 1.0) / reference, neg_slope
+        )
+        return value, slope
     zero = ratio * 0.0
     value = do("where", positive, scale * ratio * log, zero)
     if not slopes:
@@ -318,6 +328,8 @@ def _reference_density(params, choices):
     rozero = params["rozero"]
     z1 = params["z"]
     rho0_re = z1 * rozero
+    if int(params.get("bkgd_dyn", 0)):
+        return rho0_re
     if params.get("has_nn2", False):
         a2 = params["a2"]
         beta0 = params["beta"][..., 0]
@@ -346,7 +358,12 @@ def _psi_single_terms(
     rho, drho = _shell_terms(r, species, params, choices, slopes)
     esub = params["esub"][species]
     embedding, slope = _embedding_terms(
-        rho, reference, params["asub"][species], esub, slopes
+        rho,
+        reference,
+        params["asub"][species],
+        esub,
+        slopes,
+        int(params.get("emb_lin_neg", 0)),
     )
     rose, drose = _rose_terms(
         r,
@@ -415,7 +432,12 @@ def _phi_terms(
                 )
                 rho0 = z1_s * b_cur + z2s * b_next
                 emb, demb = _embedding_terms(
-                    rho0, ref_s, asub_s, esub_s, slopes
+                    rho0,
+                    ref_s,
+                    asub_s,
+                    esub_s,
+                    slopes,
+                    int(params.get("emb_lin_neg", 0)),
                 )
                 rose, drose = _rose_terms(
                     rk, re_s, alpha_s, esub_s, att_s, rep_s, erose_form, slopes
@@ -542,12 +564,12 @@ def _alloy_shell_terms(
 
     sums = (s1_lat, s2_lat, s3_lat)
     rho = [s * (w[k + 1] ** 2) for k, s in enumerate(sums)]
-    # In AB reference crystal, ialloy==0 averages over 1NN neighbours, so the
-    # centre's effective t in the AB reference lattice is the neighbour's t;
+    # In a 1:1 AB reference crystal (all 1NN neighbours are ``neighbour``),
+    # both ialloy==0 and ialloy==1 yield effective t equal to the neighbour's t;
     # ialloy==2 uses the centre's own t.
     t_ref = (
         params["t"][neighbour]
-        if int(params.get("ialloy", 0)) == 0
+        if int(params.get("ialloy", 0)) in (0, 1)
         else params["t"][centre]
     )
     value, d0, dl = _background_terms(
@@ -568,10 +590,204 @@ def _alloy_shell_terms(
     return value, slope
 
 
-def _alloy_phi_ab(
+def _l12_phi_ab(
     r, centre, neighbour, params, reference, choices, slopes=True
 ) -> tuple[Any, Any]:
-    """Cross-species pair potential ``phi_{ab}(r)`` and optional derivative."""
+    """Cross-species pair potential ``phi_{ab}(r)`` for an L1_2 (A3B) crystal.
+
+    In L1_2 (A3B), each majority A atom has 8 A + 4 B 1NN at ``r`` and 6 A 2NN
+    at ``sqrt(2) * r`` (screened by 2 A + 2 B -> ``s2_a``); each minority B
+    atom has 12 A 1NN at ``r`` and 6 B 2NN at ``sqrt(2) * r`` (screened by
+    4 A -> ``s2_b``).  The 4 B neighbours of A lie in a single cubic plane,
+    producing a non-zero quadrupole term ``rho2_A = (8/3) * (w2_A - w2_B)^2``
+    (weighted by ``t2`` under ``ialloy == 1``).
+    """
+    maj = params["pair_l12_maj"][centre, neighbour]
+    min_s = params["pair_l12_min"][centre, neighbour]
+    s2_a = params["pair_s2_a"][centre, neighbour]
+    s2_b = params["pair_s2_b"][centre, neighbour]
+    a2 = math.sqrt(2.0)
+
+    re_a = params["re"][maj]
+    re_b = params["re"][min_s]
+    ro_a = params["rozero"][maj]
+    ro_b = params["rozero"][min_s]
+    beta_a = params["beta"][maj]
+    beta_b = params["beta"][min_s]
+    sc_a = r / re_a - 1.0
+    sc_b = r / re_b - 1.0
+
+    w0_a = ro_a * do("exp", -beta_a[..., 0] * sc_a)
+    w0_b = ro_b * do("exp", -beta_b[..., 0] * sc_b)
+    dw0_a = -(beta_a[..., 0] / re_a) * w0_a if slopes else None
+    dw0_b = -(beta_b[..., 0] / re_b) * w0_b if slopes else None
+
+    rho0_a = 8.0 * w0_a + 4.0 * w0_b
+    rho0_b = 12.0 * w0_a
+    drho0_a = 8.0 * dw0_a + 4.0 * dw0_b if slopes else None
+    drho0_b = 12.0 * dw0_a if slopes else None
+
+    has_nn2 = bool(params.get("has_nn2", False))
+    if has_nn2:
+        r2 = a2 * r
+        w0_a2 = ro_a * do("exp", -beta_a[..., 0] * (r2 / re_a - 1.0))
+        w0_b2 = ro_b * do("exp", -beta_b[..., 0] * (r2 / re_b - 1.0))
+        rho0_a = rho0_a + 6.0 * s2_a * w0_a2
+        rho0_b = rho0_b + 6.0 * s2_b * w0_b2
+        if slopes:
+            drho0_a = drho0_a - (6.0 * a2 * s2_a * beta_a[..., 0] / re_a) * (
+                w0_a2
+            )
+            drho0_b = drho0_b - (6.0 * a2 * s2_b * beta_b[..., 0] / re_b) * (
+                w0_b2
+            )
+
+    w2_a = ro_a * do("exp", -beta_a[..., 2] * sc_a)
+    w2_b = ro_b * do("exp", -beta_b[..., 2] * sc_b)
+    dw2_a = -(beta_a[..., 2] / re_a) * w2_a if slopes else None
+    dw2_b = -(beta_b[..., 2] / re_b) * w2_b if slopes else None
+
+    ialloy = int(params.get("ialloy", 0))
+    t2_a = params["t"][maj][..., 2]
+    t2_b = params["t"][min_s][..., 2]
+    dt2_eff = None
+    drho2_a: Any = None
+    if ialloy == 2:
+        diff2 = w2_a - w2_b
+        rho2_a = (8.0 / 3.0) * diff2 * diff2
+        if slopes:
+            assert dw2_a is not None and dw2_b is not None
+            drho2_a = (16.0 / 3.0) * diff2 * (dw2_a - dw2_b)
+        t2_eff = t2_a
+    elif ialloy == 0:
+        diff2 = w2_a - w2_b
+        rho2_a = (8.0 / 3.0) * diff2 * diff2
+        if slopes:
+            assert dw2_a is not None and dw2_b is not None
+            drho2_a = (16.0 / 3.0) * diff2 * (dw2_a - dw2_b)
+        wa1 = 8.0 * w0_a
+        wb1 = 4.0 * w0_b
+        den1 = wa1 + wb1
+        t2_eff = (wa1 * t2_a + wb1 * t2_b) / den1
+        if slopes:
+            assert dw0_a is not None and dw0_b is not None
+            dwa1 = 8.0 * dw0_a
+            dwb1 = 4.0 * dw0_b
+            dt2_eff = ((dwa1 * wb1 - wa1 * dwb1) * (t2_a - t2_b)) / (
+                den1 * den1
+            )
+    else:
+        diff2 = t2_a * w2_a - t2_b * w2_b
+        rho2_a = (8.0 / 3.0) * diff2 * diff2
+        if slopes:
+            assert dw2_a is not None and dw2_b is not None
+            drho2_a = (16.0 / 3.0) * diff2 * (t2_a * dw2_a - t2_b * dw2_b)
+        wa1 = 8.0 * w0_a
+        wb1 = 4.0 * w0_b
+        num1 = wa1 * t2_a + wb1 * t2_b
+        den1 = wa1 * (t2_a * t2_a) + wb1 * (t2_b * t2_b)
+        nz = den1 > 1e-30
+        sden1 = do("where", nz, den1, den1 * 0.0 + 1.0)
+        t2_eff = do("where", nz, num1 / sden1, num1 * 0.0)
+        if slopes:
+            assert dw0_a is not None and dw0_b is not None
+            dnum1 = 8.0 * dw0_a * t2_a + 4.0 * dw0_b * t2_b
+            dden1 = 8.0 * dw0_a * (t2_a * t2_a) + 4.0 * dw0_b * (t2_b * t2_b)
+            dt2_eff = do(
+                "where", nz, (dnum1 - t2_eff * dden1) / sden1, num1 * 0.0
+            )
+
+    zeros = r * 0.0
+    ones = zeros + 1.0
+    t_a_vec = do("stack", [ones, zeros, t2_eff, zeros], axis=-1)
+    rho_a, d0_a, dl_a = _background_terms(
+        rho0_a, zeros, rho2_a, zeros, t_a_vec, params["ibar"][maj], choices,
+        slopes,
+    )
+    rho_b, d0_b, _ = _background_terms(
+        rho0_b,
+        zeros,
+        zeros,
+        zeros,
+        params["t"][min_s],
+        params["ibar"][min_s],
+        choices,
+        slopes,
+    )
+    if slopes:
+        drho_a = d0_a * drho0_a + dl_a[1] * drho2_a
+        if dt2_eff is not None:
+            gamma_a = (t2_eff * rho2_a) / (rho0_a * rho0_a)
+            _, dg_a = _g_terms(gamma_a, params["ibar"][maj], choices, True)
+            drho_a = drho_a + (dg_a / rho0_a) * rho2_a * dt2_eff
+        drho_b = d0_b * drho0_b
+    else:
+        drho_a = None
+        drho_b = None
+
+    emb_a, demb_a = _embedding_terms(
+        rho_a,
+        reference[maj],
+        params["asub"][maj],
+        params["esub"][maj],
+        slopes,
+        int(params.get("emb_lin_neg", 0)),
+    )
+    emb_b, demb_b = _embedding_terms(
+        rho_b,
+        reference[min_s],
+        params["asub"][min_s],
+        params["esub"][min_s],
+        slopes,
+        int(params.get("emb_lin_neg", 0)),
+    )
+    rose_ab, drose_ab = _rose_terms(
+        r,
+        params["pair_re"][centre, neighbour],
+        params["pair_alpha"][centre, neighbour],
+        params["pair_ec"][centre, neighbour],
+        params["pair_attrac"][centre, neighbour],
+        params["pair_repuls"][centre, neighbour],
+        int(params.get("erose_form", 0)),
+        slopes,
+    )
+    phi_aa1, dphi_aa1 = _phi_terms(
+        r, maj, params, reference[maj], choices, slopes
+    )
+    phi_ab = (
+        (1.0 / 3.0) * rose_ab
+        - 0.25 * emb_a
+        - (1.0 / 12.0) * emb_b
+        - phi_aa1
+    )
+    dphi_ab = (
+        (1.0 / 3.0) * drose_ab
+        - 0.25 * demb_a * drho_a
+        - (1.0 / 12.0) * demb_b * drho_b
+        - dphi_aa1
+        if slopes
+        else None
+    )
+    if has_nn2:
+        r2 = a2 * r
+        phi_aa2, dphi_aa2 = _phi_terms(
+            r2, maj, params, reference[maj], choices, slopes
+        )
+        phi_bb2, dphi_bb2 = _phi_terms(
+            r2, min_s, params, reference[min_s], choices, slopes
+        )
+        phi_ab = phi_ab - 0.75 * s2_a * phi_aa2 - 0.25 * s2_b * phi_bb2
+        if slopes:
+            dphi_ab = dphi_ab - a2 * (
+                0.75 * s2_a * dphi_aa2 + 0.25 * s2_b * dphi_bb2
+            )
+    return phi_ab, dphi_ab
+
+
+def _ab_phi_ab(
+    r, centre, neighbour, params, reference, choices, slopes=True
+) -> tuple[Any, Any]:
+    """Cross-species pair potential ``phi_{ab}(r)`` for 1:1 AB crystals."""
     z1 = params["pair_z1"][centre, neighbour]
     z2 = params["pair_z2"][centre, neighbour]
     a2 = params["pair_a2"][centre, neighbour]
@@ -617,6 +833,7 @@ def _alloy_phi_ab(
         params["asub"][centre],
         params["esub"][centre],
         slopes,
+        int(params.get("emb_lin_neg", 0)),
     )
     emb_n, demb_n = _embedding_terms(
         rho_n,
@@ -624,6 +841,7 @@ def _alloy_phi_ab(
         params["asub"][neighbour],
         params["esub"][neighbour],
         slopes,
+        int(params.get("emb_lin_neg", 0)),
     )
     rose_ab, drose_ab = _rose_terms(
         r,
@@ -663,6 +881,71 @@ def _alloy_phi_ab(
                 s2_c * dphi_cc + s2_n * dphi_nn
             )
     return phi_ab, dphi_ab
+
+
+def _alloy_phi_ab(
+    r, centre, neighbour, params, reference, choices, slopes=True
+) -> tuple[Any, Any]:
+    """Cross-species pair potential ``phi_{ab}(r)`` for 1:1 AB and L1_2."""
+    if not params.get("has_l12_pairs", False):
+        return _ab_phi_ab(
+            r, centre, neighbour, params, reference, choices, slopes
+        )
+    is_l12 = params["pair_is_l12"][centre, neighbour] != 0
+    l12_idx = active_indices(is_l12, keep_empty=True)
+    if l12_idx is not None:
+        ab_idx = active_indices(~is_l12, keep_empty=True)
+        assert ab_idx is not None
+        n_l12 = int(l12_idx.shape[0])
+        n_ab = int(ab_idx.shape[0])
+        if n_l12 == 0:
+            return _ab_phi_ab(
+                r, centre, neighbour, params, reference, choices, slopes
+            )
+        if n_ab == 0:
+            return _l12_phi_ab(
+                r, centre, neighbour, params, reference, choices, slopes
+            )
+        n_e = int(r.shape[0])
+        phi_l, dphi_l = _l12_phi_ab(
+            r[l12_idx],
+            centre[l12_idx],
+            neighbour[l12_idx],
+            params,
+            reference,
+            choices,
+            slopes,
+        )
+        phi_a, dphi_a = _ab_phi_ab(
+            r[ab_idx],
+            centre[ab_idx],
+            neighbour[ab_idx],
+            params,
+            reference,
+            choices,
+            slopes,
+        )
+        phi = segment_sum(phi_l, l12_idx, n_e) + segment_sum(
+            phi_a, ab_idx, n_e
+        )
+        if not slopes:
+            return phi, None
+        dphi = segment_sum(dphi_l, l12_idx, n_e) + segment_sum(
+            dphi_a, ab_idx, n_e
+        )
+        return phi, dphi
+
+    phi_l, dphi_l = _l12_phi_ab(
+        r, centre, neighbour, params, reference, choices, slopes
+    )
+    phi_a, dphi_a = _ab_phi_ab(
+        r, centre, neighbour, params, reference, choices, slopes
+    )
+    phi = do("where", is_l12, phi_l, phi_a)
+    if not slopes:
+        return phi, None
+    dphi = do("where", is_l12, dphi_l, dphi_a)
+    return phi, dphi
 
 
 def _phi_pair_terms(

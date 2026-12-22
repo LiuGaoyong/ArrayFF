@@ -1175,7 +1175,7 @@ class DaskWorkerPool:
                 allow_other_workers=False,
                 pure=False,
             )
-        self._sched.acquire(slot)
+        self._sched.acquire(slot, updates)
         self._pending[fut] = (slot, self._generations[slot], meta, updates)
         if _attach_done_callback(fut, self._on_future_done):
             self._has_callbacks = True
@@ -1334,6 +1334,8 @@ class DaskWorkerPool:
             except Exception as exc:
                 if _is_dask_worker_loss(exc):
                     self._recover_slot(slot, gen)
+                elif updates and gen == self._generations[slot]:
+                    self._sched.discard_updates(slot, updates)
                 out.append((None, meta, exc))
         return out
 
@@ -1363,6 +1365,8 @@ class DaskWorkerPool:
         except Exception as exc:
             if _is_dask_worker_loss(exc):
                 self._recover_slot(slot, gen)
+            elif updates and gen == self._generations[slot]:
+                self._sched.discard_updates(slot, updates)
             raise
         finally:
             if gen == self._generations[slot]:

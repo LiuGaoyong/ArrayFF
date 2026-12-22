@@ -19,6 +19,7 @@ differentiates through the linear solve (``"relaxed"``); both agree.
 
 from __future__ import annotations
 
+import sys
 import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -458,6 +459,11 @@ def _jax_solve_krylov_with_mu(
     return sol[:n], sol[n]
 
 
+def _is_autograd_tracing() -> bool:
+    ag_tracer = sys.modules.get("autograd.tracer")
+    return ag_tracer is not None and ag_tracer.trace_stack.top >= 0
+
+
 class Electrostatics(Potential[dict[str, Any]]):
     """Equilibrated charges and their electrostatic energy.
 
@@ -683,6 +689,8 @@ class Electrostatics(Potential[dict[str, Any]]):
 
     def _solve_dense_with_mu(self, matrix: Any, chi: Any) -> tuple[Any, Any]:
         n = matrix.shape[0]
+        if n == 0:
+            return chi, do("sum", chi * 0.0)
         if (
             self.backend == "numpy"
             and type(matrix) is np.ndarray
@@ -690,13 +698,21 @@ class Electrostatics(Potential[dict[str, Any]]):
         ):
             from scipy.linalg import LinAlgError, cho_factor, cho_solve
 
+            # Lift the rank-1 uniform Ewald background along 1 1^T so
+            # H + t 1 1^T stays SPD and avoids catastrophic Schur cancellation;
+            # q is invariant and lambda = lambda_t + t * q_total.
+            mean_diag = float(np.abs(np.diag(matrix)).mean())
+            mean_all = float(matrix.mean())
+            shift_r1 = max(0.0, (max(1.0, mean_diag) - n * mean_all) / n)
+            shifted = matrix + shift_r1 if shift_r1 > 0.0 else matrix
             try:
-                fac = cho_factor(matrix, check_finite=False)
+                fac = cho_factor(shifted, check_finite=False)
                 rhs_mat = np.column_stack((-chi, np.ones(n, dtype=chi.dtype)))
                 sol = cho_solve(fac, rhs_mat, check_finite=False)
                 y, z = sol[:, 0], sol[:, 1]
-                lam = (y.sum() - self.charge_model.q_total) / z.sum()
-                return y - lam * z, lam
+                lam_t = (y.sum() - self.charge_model.q_total) / z.sum()
+                lam = lam_t + shift_r1 * self.charge_model.q_total
+                return y - lam_t * z, lam
             except LinAlgError:
                 from scipy.linalg import solve as sym_solve
 
@@ -717,14 +733,21 @@ class Electrostatics(Potential[dict[str, Any]]):
             if isinstance(matrix, torch.Tensor) and isinstance(
                 chi, torch.Tensor
             ):
-                chol, info = torch.linalg.cholesky_ex(matrix)
+                mean_diag_t = float(matrix.detach().diagonal().abs().mean())
+                mean_all_t = float(matrix.detach().mean())
+                shift_r1_t = max(
+                    0.0, (max(1.0, mean_diag_t) - n * mean_all_t) / n
+                )
+                shifted_t = matrix + shift_r1_t if shift_r1_t > 0.0 else matrix
+                chol, info = torch.linalg.cholesky_ex(shifted_t)
                 if int(info.item()) == 0:
                     ones = torch.ones_like(chi)
                     rhs_mat = torch.stack((-chi, ones), dim=1)
                     sol = torch.cholesky_solve(rhs_mat, chol)
                     y, z = sol[:, 0], sol[:, 1]
-                    lam = (y.sum() - self.charge_model.q_total) / z.sum()
-                    return y - lam * z, lam
+                    lam_t = (y.sum() - self.charge_model.q_total) / z.sum()
+                    lam = lam_t + shift_r1_t * self.charge_model.q_total
+                    return y - lam_t * z, lam
         top = do(
             "concatenate", [matrix, do("ones", (n, 1), like=matrix)], axis=1
         )
@@ -793,6 +816,7 @@ class Electrostatics(Potential[dict[str, Any]]):
             self.backend == "numpy"
             and type(chi) is np.ndarray
             and type(diag) is np.ndarray
+            and not _is_autograd_tracing()
         ):
             n = int(chi.shape[0])
             warm = self._cg_warm
@@ -812,7 +836,8 @@ class Electrostatics(Potential[dict[str, Any]]):
         if n == 0:
             return chi, do("sum", chi * 0.0)
         q_total = self.charge_model.q_total
-        can_warm_t = (
+        can_warm_t = False
+        if (
             use_warm
             and self.backend == "torch"
             and not self._compiles
@@ -821,7 +846,10 @@ class Electrostatics(Potential[dict[str, Any]]):
             and self._cg_warm_torch[0] == n
             and self._cg_warm_torch[1].dtype == chi.dtype
             and self._cg_warm_torch[1].device == chi.device
-        )
+        ):
+            import torch
+
+            can_warm_t = not torch.is_grad_enabled()
         if can_warm_t:
             assert self._cg_warm_torch is not None
             q = self._cg_warm_torch[1].clone()
@@ -892,7 +920,12 @@ class Electrostatics(Potential[dict[str, Any]]):
             return _jax_solve_krylov_with_mu(
                 matvec, diag, chi, self.charge_model.q_total, kind="minres"
             )
-        if self.backend == "numpy" and type(chi) is np.ndarray:
+        if (
+            self.backend == "numpy"
+            and type(chi) is np.ndarray
+            and (diag is None or type(diag) is np.ndarray)
+            and not _is_autograd_tracing()
+        ):
             n = int(chi.shape[0])
             warm = self._minres_warm
             q0 = warm[1] if warm is not None and warm[0] == n else None
@@ -911,7 +944,8 @@ class Electrostatics(Potential[dict[str, Any]]):
         if n == 0:
             return chi, do("sum", chi * 0.0)
         q_total = self.charge_model.q_total
-        can_warm_t = (
+        can_warm_t = False
+        if (
             self.backend == "torch"
             and not self._compiles
             and not getattr(chi, "requires_grad", False)
@@ -919,7 +953,10 @@ class Electrostatics(Potential[dict[str, Any]]):
             and self._minres_warm_torch[0] == n
             and self._minres_warm_torch[1].dtype == chi.dtype
             and self._minres_warm_torch[1].device == chi.device
-        )
+        ):
+            import torch
+
+            can_warm_t = not torch.is_grad_enabled()
         if can_warm_t:
             assert self._minres_warm_torch is not None
             q = self._minres_warm_torch[1].clone()
@@ -945,11 +982,21 @@ class Electrostatics(Potential[dict[str, Any]]):
         r = g - do("sum", g) / float(n)
         z = prec(r)
         rz0 = do("sum", r * z)
-        beta1_t = do("sqrt", do("where", rz0 > 0.0, rz0, rz0 * 0.0))
+        beta1_t = do(
+            "where",
+            rz0 > 0.0,
+            do("sqrt", do("where", rz0 > 0.0, rz0, rz0 * 0.0 + 1.0)),
+            rz0 * 0.0,
+        )
         beta1 = float(np.asarray(to_numpy(beta1_t)))
         chi_p = -chi + do("sum", chi) / float(n)
         cpz = do("sum", chi_p * prec(chi_p))
-        rhs_val = do("sqrt", do("where", cpz > 0.0, cpz, cpz * 0.0))
+        rhs_val = do(
+            "where",
+            cpz > 0.0,
+            do("sqrt", do("where", cpz > 0.0, cpz, cpz * 0.0 + 1.0)),
+            cpz * 0.0,
+        )
         rhs_norm = max(1.0, float(np.asarray(to_numpy(rhs_val))))
         rtol = _krylov_rtol(chi)
         tol = rtol * rhs_norm
@@ -978,13 +1025,24 @@ class Electrostatics(Potential[dict[str, Any]]):
             u = u - alpha * v
             z_u = prec(u)
             uz = do("sum", u * z_u)
-            beta_next = do("sqrt", do("where", uz > 0.0, uz, uz * 0.0))
+            beta_next = do(
+                "where",
+                uz > 0.0,
+                do("sqrt", do("where", uz > 0.0, uz, uz * 0.0 + 1.0)),
+                uz * 0.0,
+            )
             beta_next_f = float(np.asarray(to_numpy(beta_next)))
             eps = s_old * beta_prev
             delta_bar = c_old * beta_prev
             delta = c * delta_bar + s * alpha
             gamma_bar = -s * delta_bar + c * alpha
-            rho = do("sqrt", gamma_bar * gamma_bar + beta_next * beta_next)
+            rho2 = gamma_bar * gamma_bar + beta_next * beta_next
+            rho = do(
+                "where",
+                rho2 > 0.0,
+                do("sqrt", do("where", rho2 > 0.0, rho2, rho2 * 0.0 + 1.0)),
+                rho2 * 0.0,
+            )
             if float(np.asarray(to_numpy(rho))) < 1e-30:
                 break
             c_new = gamma_bar / rho

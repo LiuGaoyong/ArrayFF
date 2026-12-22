@@ -73,8 +73,7 @@ class System:
     has_pbc: bool | None = static_field(default=None)
 
     def __post_init__(self) -> None:
-        if self.has_pbc is None:
-            object.__setattr__(self, "has_pbc", bool(np.any(self.pbc)))
+        object.__setattr__(self, "has_pbc", bool(np.any(self.pbc)))
 
     @property
     def n_atoms(self) -> int:

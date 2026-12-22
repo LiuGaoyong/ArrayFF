@@ -12,6 +12,7 @@ from ._helper import (
     _ERR_MSG,
     CalculatorLike,
     OptimizationResult,
+    _filter_spc_results,
     _trajectory_record,
     make_calculator,
 )
@@ -112,10 +113,12 @@ def call_dimer(
     atoms.calc.reset()
     atoms.get_potential_energy()
     target = atoms.copy()
-    target.calc = SPC(target, **atoms.calc.results)
+    target.calc = SPC(target, **_filter_spc_results(atoms.calc.results))
     target.info["dimer_curvature"] = np.inf
     data: list[Atoms] = [target]
     converged = False
+    if max_steps <= 0:
+        return DimerResult(lst=data, converged=False)
 
     # run dimer (ASE's DimerControl mutates its class-level ``parameters``
     # dict in place, so snapshot and restore it around every call).
@@ -127,19 +130,14 @@ def call_dimer(
             with MinModeTranslate(
                 d_atoms, logfile=param["logfile"]
             ) as dim_rlx:
-                for _ in range(max_steps):
+                for converged in dim_rlx.irun(fmax=fmax, steps=max_steps):
+                    if np.any(np.isinf(atoms.positions)) or np.any(
+                        np.isnan(atoms.positions)
+                    ):
+                        raise RuntimeError(_ERR_MSG)
                     _trajectory_record(container=data, object=dim_rlx)
-                    converged = dim_rlx.run(fmax=fmax, steps=1)
-                    if np.any(np.isinf(atoms.positions)):
-                        raise RuntimeError(_ERR_MSG)
-                    if np.any(np.isnan(atoms.positions)):
-                        raise RuntimeError(_ERR_MSG)
                     if converged:
-                        _trajectory_record(container=data, object=dim_rlx)
                         break
-                else:
-                    if max_steps > 0:
-                        _trajectory_record(container=data, object=dim_rlx)
     finally:
         DimerControl.parameters.clear()
         DimerControl.parameters.update(saved_dimer_params)

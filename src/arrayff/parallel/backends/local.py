@@ -732,6 +732,8 @@ class SerialWorkerPool:
         )
         cid = self._next_id
         self._next_id += 1
+        if updates:
+            self._mirror.begin_updates(updates)
         self._queue.append(
             (cid, method, call_args, call_kwargs, meta, eff_keys, updates)
         )
@@ -784,6 +786,8 @@ class SerialWorkerPool:
                 self._mirror.commit_updates(updates)
             return val, None
         except Exception as exc:
+            if updates:
+                self._mirror.discard_updates(updates)
             return None, exc
 
     def wait_batch(
@@ -823,6 +827,8 @@ class SerialWorkerPool:
         call_args, call_kwargs, eff_keys, updates = self._mirror.prepare_call(
             args, kwargs, spec, cache_keys
         )
+        if updates:
+            self._mirror.begin_updates(updates)
         val, exc = self._exec_entry(
             method, call_args, call_kwargs, eff_keys, updates
         )
@@ -1262,10 +1268,13 @@ class LocalWorkerPool:
         try:
             conn.send_bytes(frame)
         except (BrokenPipeError, EOFError, OSError):
-            # Slot died while idle; respawn once and retry send.
-            self._handle_slot_crash(
+            # Slot died while idle or mid-flight; preserve failed in-flight
+            # tasks in _buffered before respawning and retrying the new send.
+            failed = self._handle_slot_crash(
                 slot, f"LocalWorkerPool slot {slot} crashed before send."
             )
+            if failed:
+                self._buffered.extend(failed)
             call_args, call_kwargs, eff_keys, updates = self._sched.mirrors[
                 slot
             ].prepare_call(
@@ -1280,7 +1289,7 @@ class LocalWorkerPool:
                 protocol=pickle.HIGHEST_PROTOCOL,
             )
             self._conns[slot].send_bytes(frame)
-        self._sched.acquire(slot)
+        self._sched.acquire(slot, updates)
         self._pending[cid] = (slot, self._generations[slot], meta, updates)
         return cid
 
@@ -1374,6 +1383,8 @@ class LocalWorkerPool:
                 self._sched.commit_updates(e_slot, updates)
             out.append((payload, meta, None))
         else:
+            if updates and e_gen == self._generations[e_slot]:
+                self._sched.discard_updates(e_slot, updates)
             out.append((None, meta, payload))
 
     def wait_batch(

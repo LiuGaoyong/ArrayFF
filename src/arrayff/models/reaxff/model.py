@@ -207,12 +207,15 @@ def _solve_charges_half_numpy(
         charges, _ = model._eem._solve_cg_operator_with_mu(matvec, diag, rhs)
         return charges, ("cg", matvec, diag)
 
-    flat = src_a * n + tgt_a
-    half_mat = np.bincount(
-        flat, weights=_QEQ_KE * phi_a, minlength=n * n
-    ).reshape(n, n)
-    matrix = half_mat + half_mat.T
-    matrix[np.diag_indices(n)] += hardness
+    if src_a.size == 0:
+        matrix = np.diag(hardness).astype(hardness.dtype, copy=True)
+    else:
+        flat = src_a * n + tgt_a
+        half_mat = np.bincount(
+            flat, weights=_QEQ_KE * phi_a, minlength=n * n
+        ).reshape(n, n)
+        matrix = half_mat + half_mat.T
+        matrix[np.diag_indices(n)] += hardness
     from scipy.linalg import LinAlgError, cho_factor, cho_solve
 
     try:

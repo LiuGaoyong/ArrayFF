@@ -10,7 +10,6 @@ from ase.build import bulk
 from arrayff.models.electrostatics import QEq
 from arrayff.models.electrostatics.pqeq import (
     PQEq,
-    _kernel_derivatives,
     _pair_beta,
 )
 
@@ -113,11 +112,9 @@ def test_induced_dipole_matches_polarizability():
     )
     atom = Atoms("H", positions=[[0.0, 0.0, 0.0]])
     _charges, displacement = model.relax(atom)
-    alpha_i = model.lam / (2.0 * 0.4**2)
-    pair = _pair_beta(alpha_i, alpha_i)
-    curvature = _kernel_derivatives(pair, 0.0)[2]
-    stiffness = 200.0 - model.ke * curvature
-    polarizability = 1.0 / stiffness
+    # Per Naserifar et al. (JCP 146, 124117, 2017), intra-atom core-shell
+    # interaction is purely harmonic: alpha = Z^2 / K_s.
+    polarizability = 1.0 / 200.0
     # p = -Z u, parallel to the field.
     dipole = -displacement[0, 0]
     assert dipole == pytest.approx(polarizability * field, rel=1e-6)
@@ -934,3 +931,88 @@ def test_pqeq_torch_universal_preset() -> None:
     plain = mod.as_potential()
     assert plain.preset == "universal"
     assert plain.energy(dimer) == pytest.approx(ref.energy(dimer), rel=1e-10)
+
+
+def test_pqeq_universal_atomic_polarizabilities_and_field_relax() -> None:
+    """Naserifar 2017 universal preset reproduces exact single-atom
+    polarizabilities (no spurious intra-atom core-shell Coulomb coupling) and
+    multi-atom molecules relax cleanly in an external electric field.
+    """
+    from arrayff.models.electrostatics.pqeq import PQEQ_UNIVERSAL_PARAMETERS
+
+    model = PQEq(preset="universal", solver_method="dense", backend="numpy")
+    # Experimental/reference polarizabilities (A^3): q_s^2 * ke / k_s.
+    expected_alpha = {1: 0.163, 6: 1.67, 8: 0.802, 29: 6.20}
+    field = np.array([0.02, 0.0, 0.0])
+    model_f = PQEq(
+        preset="universal",
+        field=tuple(field),
+        solver_method="dense",
+        backend="numpy",
+    )
+    for z, alpha_ref in expected_alpha.items():
+        atom = Atoms(numbers=[z], positions=[[0.0, 0.0, 0.0]])
+        _q, disp = model_f.relax(atom)
+        qs = PQEQ_UNIVERSAL_PARAMETERS[z][4]
+        # Induced dipole p = -q_s * u = alpha * E / ke (in e*A vs V/A).
+        alpha_num = -qs * disp[0, 0] * model.ke / field[0]
+        assert alpha_num == pytest.approx(alpha_ref, rel=2e-2)
+
+    # Multi-atom H2O in external electric field must relax without error and
+    # match manual finite-difference forces.
+    h2o = Atoms(
+        "OH2",
+        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
+    )
+    res = model_f.evaluate(h2o, properties=("energy", "forces", "charges"))
+    assert np.isfinite(res["energy"])
+    assert np.all(np.isfinite(res["forces"]))
+    h = 1e-5
+    f_fd = np.zeros_like(res["forces"])
+    for idx in range(len(h2o)):
+        for axis in range(3):
+            ap, am = h2o.copy(), h2o.copy()
+            ap.positions[idx, axis] += h
+            am.positions[idx, axis] -= h
+            f_fd[idx, axis] = -(
+                model_f.energy(ap) - model_f.energy(am)
+            ) / (2.0 * h)
+    np.testing.assert_allclose(res["forces"], f_fd, rtol=1e-5, atol=1e-5)
+
+
+def test_pqeq_periodic_single_species_rank1_and_empty_atoms() -> None:
+    """Periodic single-species FCC Cu (near-singular Ewald Hessian) and empty
+    Atoms() both evaluate cleanly without Cholesky failure or IndexError.
+    """
+    cu = bulk("Cu", "fcc", a=3.6, cubic=True)
+    cu.rattle(0.05, seed=2)
+    for method in ("dense", "cg"):
+        model = PQEq(preset="universal", solver_method=method, backend="numpy")
+        res = model.evaluate(
+            cu, properties=("energy", "forces", "stress", "charges")
+        )
+        assert np.isfinite(res["energy"])
+        assert float(np.sum(res["charges"])) == pytest.approx(0.0, abs=1e-10)
+        assert np.all(np.isfinite(res["forces"]))
+
+    empty = Atoms()
+    out = PQEq(preset="universal", backend="numpy").evaluate(
+        empty, properties=("energy", "forces", "charges")
+    )
+    assert out["energy"] == 0.0
+    assert out["forces"].shape == (0, 3)
+    assert out["charges"].shape == (0,)
+
+    # Empty periodic cell on PQEq + empty Atoms on PQEqTorch(implicit=True).
+    empty_pbc = Atoms(cell=[10.0, 10.0, 10.0], pbc=True)
+    out_p = PQEq(preset="universal", backend="numpy").evaluate(
+        empty_pbc, properties=("energy", "forces", "stress", "charges")
+    )
+    assert out_p["energy"] == 0.0
+    assert out_p["stress"].shape == (3, 3)
+    pytest.importorskip("torch")
+    from arrayff.models.electrostatics._torch import PQEqTorch
+
+    mod_e = PQEqTorch([1, 8], **_OH, implicit=True)
+    e_empty = mod_e.energy_tensor(empty)
+    assert float(e_empty.detach()) == 0.0

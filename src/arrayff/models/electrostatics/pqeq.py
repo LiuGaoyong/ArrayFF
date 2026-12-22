@@ -7,9 +7,10 @@ a charge solve alternates with a per-atom Newton step on the shell until
 both are stationary.  Forces and stress use the envelope theorem at that
 joint minimum.
 
-The on-atom core–shell coupling is ``K(r) - K(0)``.  It vanishes when the
-shell sits on the core, and the model then reduces to Gaussian QEq with the
-same ``chi``, ``J`` and pair exponent.
+The intra-atom core–shell interaction is purely harmonic
+(``1/2 K_s |r_s - r_c|^2``), with Gaussian Coulomb terms summed strictly over
+distinct atoms (``i != j``) per Naserifar et al. (2017).  When ``K_s -> inf``
+the shell collapses onto the core and the model reduces to Gaussian QEq.
 """
 
 from __future__ import annotations
@@ -26,7 +27,6 @@ from arrayff.core.exceptions import ScopeError
 from arrayff.core.system import System
 from arrayff.models.base import Capabilities, Potential
 from arrayff.models.electrostatics._pqeq_relax import (
-    _SQRT_PI,
     _cg,
     _column,
     _kernel_derivatives,
@@ -61,10 +61,9 @@ __all__ = [
 _ = (_kernel_derivatives, _pair_beta)
 
 #: ``(chi eV, J eV/e^2, R Angstrom, K_s eV/Angstrom^2, Z)``.
-#: H, C, N, O follow the PQEq column of Naserifar et al., J. Phys. Chem. A
-#: 121, 6580 (2017); Cu follows Kwon et al., J. Chem. Theory Comput. 14,
-#: 1021 (2018).  ``lam`` in :class:`PQEq` is the universal scale in
-#: ``alpha = lam / (2 R^2)``.
+#: Built-in prototype parameters (see Naserifar et al., J. Chem. Phys. 146,
+#: 124117 (2017) and Kwon et al., J. Phys. Chem. A 122, 9350 (2018); prefer
+#: ``preset="universal"`` or explicit parameters for production work).
 PQEQ_PARAMETERS: dict[int, tuple[float, float, float, float, float]] = {
     1: (2.385, 13.249, 0.354, 452.0, 1.0),
     6: (5.343, 10.126, 0.421, 380.0, 4.0),
@@ -265,7 +264,7 @@ class PQEq(Potential[dict[str, Any]]):
             return _column(override, mapped, name)
 
         index = {int(z): i for i, z in enumerate(unique)}
-        species = np.array([index[int(z)] for z in numbers])
+        species = np.array([index[int(z)] for z in numbers], dtype=np.int64)
         alpha = self.lam / (
             2.0 * values(self._radius, 2, "PQEq R") ** 2
         )
@@ -426,21 +425,20 @@ class PQEq(Potential[dict[str, Any]]):
             reciprocal = type(reciprocal)(
                 kvectors=self._to_backend(reciprocal.kvectors),
                 alpha=reciprocal.alpha,
+                cutoff=reciprocal.cutoff,
             )
         return Neighbors(pairs=pairs, reciprocal=reciprocal)
 
     def _intra(
         self, atoms: Atoms, displacement: np.ndarray, nbrs: Neighbors
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Own core–shell kernel ``f(u)`` and its first two derivatives.
+        """Own core–shell Ewald correction ``f(u)`` and its derivatives.
 
-        ``f = K(u) - K(0)``.  In a periodic cell the Ewald reciprocal sum
-        already contains ``erf(alpha u) / u`` for this pair, so it is
-        subtracted to keep the total coupling at ``K(u) - K(0)``.
-
-        Vectorized over atoms (no Python loop): the own-pair ``beta`` is
-        ``_pair_beta(a, a) == sqrt(a / 2)``, so it is derived once for the
-        whole array and the per-atom kernel derivatives are one batched call.
+        Per Naserifar et al. (J. Chem. Phys. 146, 124117, 2017), there is no
+        intra-atom Gaussian Coulomb coupling (only the harmonic spring).  In a
+        periodic cell the Ewald reciprocal sum still includes
+        ``erf(alpha_ew u) / u`` for the own core–shell pair, so it is
+        subtracted here; for clusters all three terms are identically zero.
         """
         return self._intra_terms(atoms, displacement, nbrs.reciprocal)
 
@@ -448,17 +446,14 @@ class PQEq(Potential[dict[str, Any]]):
         self, atoms: Atoms, displacement: np.ndarray, reciprocal: Any
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """:meth:`_intra` given the reciprocal lattice (or ``None``)."""
-        data = self._element_data(np.asarray(atoms.numbers))
-        alpha = data["alpha"][data["species"]]
-        beta = np.sqrt(alpha / 2.0)
+        del atoms
         distance = np.linalg.norm(displacement, axis=1)
-        value, first, second = _kernel_derivatives_array(beta, distance)
-        value = value - 2.0 * beta / _SQRT_PI
-        if reciprocal is not None:
-            ewald = np.full_like(beta, float(reciprocal.alpha))
-            w, e1, e2 = _kernel_derivatives_array(ewald, distance)
-            value, first, second = value - w, first - e1, second - e2
-        return value, first, second
+        if reciprocal is None:
+            zeros = np.zeros_like(distance)
+            return zeros, zeros, zeros
+        ewald = np.full_like(distance, float(reciprocal.alpha))
+        w, e1, e2 = _kernel_derivatives_array(ewald, distance)
+        return -w, -e1, -e2
 
     def _matrix(self, atoms: Atoms, displacement: np.ndarray) -> np.ndarray:
         """Coulomb matrix of the 2N core and shell sites, in units of ``ke``."""
@@ -527,6 +522,8 @@ class PQEq(Potential[dict[str, Any]]):
 
     def _equilibrate(self, matrix: np.ndarray, chi: np.ndarray) -> np.ndarray:
         n = matrix.shape[0]
+        if n == 0:
+            return np.zeros(0, dtype=float)
         if self.solver_method in ("auto", "dense"):
             bordered = np.zeros((n + 1, n + 1))
             bordered[:n, :n] = matrix
@@ -534,13 +531,17 @@ class PQEq(Potential[dict[str, Any]]):
             bordered[n, :n] = 1.0
             rhs = np.concatenate([-chi, [self.q_total]])
             return np.linalg.solve(bordered, rhs)[:n]
-        diag = np.maximum(np.diag(matrix), 1e-12)
+        mean_diag = float(np.abs(np.diag(matrix)).mean())
+        mean_all = float(matrix.mean())
+        shift_r1 = max(0.0, (max(1.0, mean_diag) - n * mean_all) / n)
+        shifted = matrix + shift_r1 if shift_r1 > 0.0 else matrix
+        diag = np.maximum(np.diag(shifted), 1e-12)
         ones = np.ones(n)
         guess = None
         if self._warm is not None and len(self._warm) == n:
             guess = self._warm
-        response = _cg(matrix, -chi, diag, None if guess is None else guess)
-        constraint = _cg(matrix, -ones, diag, None)
+        response = _cg(shifted, -chi, diag, None if guess is None else guess)
+        constraint = _cg(shifted, -ones, diag, None)
         scale = (response.sum() - self.q_total) / constraint.sum()
         charges = response - scale * constraint
         self._warm = charges.copy()
@@ -550,6 +551,8 @@ class PQEq(Potential[dict[str, Any]]):
         self, atoms: Atoms, displacement: np.ndarray, coulomb: np.ndarray
     ) -> np.ndarray:
         n = len(atoms)
+        if n == 0:
+            return np.zeros(0, dtype=float)
         params = self._element_data(np.asarray(atoms.numbers))
         species = params["species"]
         hardness = np.diag(params["hardness"][species])
@@ -558,6 +561,8 @@ class PQEq(Potential[dict[str, Any]]):
         # chi_eff absorbs every Coulomb term that does not depend on q.
         shift = self.ke * coulomb[:n] @ fixed
         chi = params["chi"][species] + shift
+        if self.field is not None:
+            chi = chi - np.asarray(atoms.positions, dtype=float) @ self.field
         return self._equilibrate(hardness + self.ke * coulomb[:n, :n], chi)
 
     def _gradients(
@@ -747,15 +752,12 @@ class PQEq(Potential[dict[str, Any]]):
         raise ScopeError("PQEq evaluates one structure at a time")
 
     def _own_coupling(self, system: System, nbrs: Neighbors, params) -> Any:
-        """Backend version of the ``f(|u|)`` returned by :meth:`_intra`."""
-        alpha = params["alpha"][system.species]
-        beta = do("sqrt", alpha / 2.0)
+        """Backend version of the Ewald correction returned by ``_intra``."""
         squared = do("sum", params["displacement"] ** 2, axis=1)
-        value = _smooth_erf_over_r(beta, squared) - 2.0 * beta / _SQRT_PI
-        if nbrs.reciprocal is not None:
-            ewald = beta * 0.0 + float(nbrs.reciprocal.alpha)
-            value = value - _smooth_erf_over_r(ewald, squared)
-        return value
+        if nbrs.reciprocal is None:
+            return squared * 0.0
+        ewald = squared * 0.0 + float(nbrs.reciprocal.alpha)
+        return -_smooth_erf_over_r(ewald, squared)
 
     def total_energy(
         self, system: System, nbrs: Neighbors, params: Any

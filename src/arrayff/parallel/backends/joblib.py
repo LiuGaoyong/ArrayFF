@@ -33,8 +33,9 @@ from arrayff.parallel.threads import (
 __all__ = ["JoblibExecutor"]
 
 _JOBLIB_CACHE_LOCK = threading.Lock()
-_JOBLIB_FILE_CACHE: dict[tuple[str, int], Any] = {}
+_JOBLIB_FILE_CACHE: dict[Any, Any] = {}
 _JOBLIB_INIT_DONE: set[str] = set()
+_MISSING = object()
 
 _JOBLIB_PROCESS_CAPS = ExecutorCapabilities(
     is_distributed=False,
@@ -88,15 +89,20 @@ def _joblib_run_chunk(
     worker_threads: int,
     state_handle: BroadcastHandle[Any] | None,
     state_factory: Callable[[Any], Any] | None,
+    cache_token: str | None = None,
 ) -> list[Any]:
     mark_worker_process(True)
     limit_threads(worker_threads, overwrite=True)
     if state_handle is None:
         return [fn(*row) for row in chunk]
-    cache_key = (state_handle.key, id(state_factory))
+    cache_key: Any = (
+        cache_token
+        if cache_token is not None
+        else (state_handle.key, id(state_factory))
+    )
     with _JOBLIB_CACHE_LOCK:
-        state = _JOBLIB_FILE_CACHE.get(cache_key)
-    if state is None:
+        state = _JOBLIB_FILE_CACHE.get(cache_key, _MISSING)
+    if state is _MISSING:
         loaded = resolve_broadcast(state_handle)
         if state_factory is not None:
             loaded = state_factory(loaded)
@@ -353,10 +359,16 @@ class JoblibExecutor(ParallelExecutor):
             return out
 
         handle = _scatter_local_process(shared_state)
+        cache_token = f"joblib:{handle.key}:{uuid.uuid4().hex}"
         try:
             nested = joblib.Parallel(**parallel_kwargs)(
                 joblib.delayed(_joblib_run_chunk)(
-                    fn, ch, self._worker_threads, handle, state_factory
+                    fn,
+                    ch,
+                    self._worker_threads,
+                    handle,
+                    state_factory,
+                    cache_token,
                 )
                 for ch in chunks
             )

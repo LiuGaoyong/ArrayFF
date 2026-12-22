@@ -747,7 +747,7 @@ class RayWorkerPool:
         ref = self._remote_call(
             slot, method, call_args, call_kwargs, spec, eff_keys
         )
-        self._sched.acquire(slot)
+        self._sched.acquire(slot, updates)
         self._pending[ref] = (slot, self._generations[slot], meta, updates)
         return ref
 
@@ -821,6 +821,8 @@ class RayWorkerPool:
                 self._respawn(slot, expected_gen=gen)
                 out.append((None, meta, exc))
             except Exception as exc:
+                if updates and gen == self._generations[slot]:
+                    self._sched.discard_updates(slot, updates)
                 out.append((None, meta, exc))
         return out
 
@@ -851,6 +853,10 @@ class RayWorkerPool:
             return val
         except actor_err_cls:
             self._respawn(slot, expected_gen=gen)
+            raise
+        except Exception:
+            if updates and gen == self._generations[slot]:
+                self._sched.discard_updates(slot, updates)
             raise
         finally:
             if gen == self._generations[slot]:
@@ -977,12 +983,12 @@ class RayActorPool:
             cache_keys,
             precomputed_keys=eff_preview,
         )
-        if spec is not None and cache_keys is not None:
+        if spec is not None and eff_keys:
             call_kwargs.setdefault("_cache_keys", dict(eff_keys))
         ref = getattr(self._actors[slot], method).remote(
             *call_args, **call_kwargs
         )
-        self._sched.acquire(slot)
+        self._sched.acquire(slot, updates)
         self._pending[ref] = (slot, self._generations[slot], updates)
         return ref
 
@@ -1025,6 +1031,8 @@ class RayActorPool:
                     self._respawn(slot, expected_gen=gen)
                     out.append((ref, exc))
                 except Exception as exc:
+                    if updates and gen == self._generations[slot]:
+                        self._sched.discard_updates(slot, updates)
                     out.append((ref, exc))
             return out
 
@@ -1047,6 +1055,10 @@ class RayActorPool:
             return val
         except actor_err_cls:
             self._respawn(slot, expected_gen=gen)
+            raise
+        except Exception:
+            if updates and gen == self._generations[slot]:
+                self._sched.discard_updates(slot, updates)
             raise
         finally:
             if gen == self._generations[slot]:

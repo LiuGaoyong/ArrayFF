@@ -262,6 +262,7 @@ class ForceBiasMove(Move):
             xi[fixed] = 0.0
             displacement[fixed] = 0.0
         previous = atoms.positions.copy()
+        prev_time = float(getattr(ensemble, "time", 0.0))
         atoms.set_positions(previous + displacement)
         if atoms.pbc.any():
             atoms.wrap()
@@ -274,6 +275,8 @@ class ForceBiasMove(Move):
             "gamma": gamma,
             "delta": delta,
             "fixed": fixed,
+            "ensemble": ensemble,
+            "prev_time": prev_time,
         }
 
     def _deltas_and_lightest(
@@ -292,7 +295,10 @@ class ForceBiasMove(Move):
         return None
 
     def revert(self, atoms: Atoms, trial: Any) -> None:
-        atoms.set_positions(trial["positions"])
+        atoms.set_positions(trial["positions"], apply_constraint=False)
+        ens = trial.get("ensemble")
+        if ens is not None and "prev_time" in trial:
+            ens.time = float(trial["prev_time"])
 
     def log_bias(self, trial: Any, ensemble: Any) -> float:
         if self.acceptance == "uniform":

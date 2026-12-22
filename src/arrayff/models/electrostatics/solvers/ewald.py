@@ -164,7 +164,9 @@ class EwaldSolver(CoulombSolver):
     def prepare(self, atoms: Atoms, kernel: Any) -> ReciprocalLattice:
         setup = self._setup(atoms, kernel)
         return ReciprocalLattice(
-            kvectors=setup.kvectors.astype(float), alpha=setup.alpha
+            kvectors=setup.kvectors.astype(float),
+            alpha=setup.alpha,
+            cutoff=setup.cutoff,
         )
 
     # -- kernels ---------------------------------------------------------------
@@ -177,12 +179,20 @@ class EwaldSolver(CoulombSolver):
         rest, d_rest = kernel.remainder(
             r, si, sj, params, with_derivative=with_derivative
         )
+        val = phi + rest
+        rc = getattr(nbrs.reciprocal, "cutoff", None)
+        inside = r <= rc if rc is not None else None
+        if inside is not None:
+            val = do("where", inside, val, 0.0)
         if not with_derivative:
-            return phi + rest, None
+            return val, None
         dphi = -2.0 * alpha / _SQRT_PI * do(
             "exp", -((alpha * r) ** 2)
         ) / r - erfc / (r * r)
-        return phi + rest, dphi + d_rest
+        dval = dphi + d_rest
+        if inside is not None:
+            dval = do("where", inside, dval, 0.0)
+        return val, dval
 
     @staticmethod
     def _reciprocal(

@@ -272,11 +272,7 @@ class Vashishta(Potential[dict[str, Any]]):
                 params["W"],
             )
 
-        act2 = (
-            active_indices(inside2, keep_empty=True)
-            if not view.padded
-            else None
-        )
+        act2 = active_indices(inside2) if not view.padded else None
         if act2 is not None:
             if int(act2.shape[0]) == 0:
                 zeros_n = do("zeros", (n_atoms,), like=view.r)

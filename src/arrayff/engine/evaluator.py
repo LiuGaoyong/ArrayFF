@@ -103,6 +103,27 @@ def _pads_edges(model: Any) -> bool:
     return bool(getattr(model, "pads_pairs", False))
 
 
+def _torch_grad(
+    total: Any, inputs: tuple[Any, ...], *, create_graph: bool
+) -> tuple[Any, ...]:
+    """Differentiate ``total`` wrt ``inputs``, returning zeros when unused."""
+    import torch
+
+    if not getattr(total, "requires_grad", False):
+        return tuple(torch.zeros_like(inp) for inp in inputs)
+    grads = torch.autograd.grad(
+        total,
+        inputs,
+        create_graph=create_graph,
+        retain_graph=create_graph,
+        allow_unused=True,
+    )
+    return tuple(
+        torch.zeros_like(inp) if g is None else g
+        for inp, g in zip(inputs, grads, strict=True)
+    )
+
+
 class Evaluator:
     """Evaluate a model with analytic or automatic derivatives.
 
@@ -402,11 +423,10 @@ class Evaluator:
                 per_graph = self.model.total_energy(
                     system.replace(positions=positions), nbrs, params
                 )
-                (gradient,) = torch.autograd.grad(
+                (gradient,) = _torch_grad(
                     per_graph.sum(),
-                    positions,
+                    (positions,),
                     create_graph=params_need_grad,
-                    retain_graph=params_need_grad,
                 )
             if not params_need_grad:
                 per_graph = per_graph.detach()
@@ -501,11 +521,10 @@ class Evaluator:
                             leaves[0].detach().clone().requires_grad_(True)
                         )
                         per_graph = compiled(positions, *leaves[1:])
-                        (gradient,) = torch.autograd.grad(
+                        (gradient,) = _torch_grad(
                             per_graph.sum(),
-                            positions,
+                            (positions,),
                             create_graph=params_need_grad,
-                            retain_graph=params_need_grad,
                         )
                     forces = -gradient
                 else:
@@ -598,11 +617,10 @@ class Evaluator:
                     positions = leaves[0].detach().clone().requires_grad_(True)
                     strain = zero.detach().clone().requires_grad_(True)
                     per_graph = compiled(strain, positions, *leaves[1:])
-                    g_pos, derivative = torch.autograd.grad(
+                    g_pos, derivative = _torch_grad(
                         per_graph.sum(),
                         (positions, strain),
                         create_graph=params_need_grad,
-                        retain_graph=params_need_grad,
                     )
                 forces = -g_pos
                 if not params_need_grad:
@@ -728,11 +746,10 @@ class Evaluator:
                 pos_leaf = positions.detach().clone().requires_grad_(True)
                 strain_leaf = zero_s.detach().clone().requires_grad_(True)
                 per_graph = strained_e(pos_leaf, strain_leaf)
-                g_pos, derivative = torch.autograd.grad(
+                g_pos, derivative = _torch_grad(
                     per_graph.sum(),
                     (pos_leaf, strain_leaf),
                     create_graph=params_need_grad,
-                    retain_graph=params_need_grad,
                 )
             if not params_need_grad:
                 per_graph = per_graph.detach()

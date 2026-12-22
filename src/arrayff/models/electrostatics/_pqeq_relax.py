@@ -277,6 +277,15 @@ def build_relax_frame(model: Any, atoms: Atoms) -> dict[str, Any]:
     ones = np.ones(n)
     use_dense = model.solver_method in ("auto", "dense")
     frame["use_dense"] = use_dense
+    # Lift the rank-1 uniform Ewald background along 1 1^T so H + t 1 1^T is
+    # well-conditioned without changing the sum(q) = q_total constrained solve.
+    mean_diag = float(np.abs(np.diag(matrix)).mean()) if n > 0 else 1.0
+    mean_all = float(matrix.mean()) if n > 0 else 0.0
+    shift_r1 = (
+        max(0.0, (max(1.0, mean_diag) - n * mean_all) / n) if n > 0 else 0.0
+    )
+    shifted = matrix + shift_r1 if shift_r1 > 0.0 else matrix
+    frame["shifted_matrix"] = shifted
     if use_dense:
         from scipy.linalg import (
             LinAlgError,
@@ -287,7 +296,7 @@ def build_relax_frame(model: Any, atoms: Atoms) -> dict[str, Any]:
         )
 
         try:
-            c_fac = cho_factor(matrix, check_finite=False)
+            c_fac = cho_factor(shifted, check_finite=False)
             h_inv_1 = cho_solve(c_fac, ones, check_finite=False)
             denom = float(h_inv_1.sum())
 
@@ -308,9 +317,9 @@ def build_relax_frame(model: Any, atoms: Atoms) -> dict[str, Any]:
                 factor, np.concatenate([-chi, [model.q_total]])
             )[:n]
     else:
-        diag = np.maximum(np.diag(matrix), 1e-12)
+        diag = np.maximum(np.diag(shifted), 1e-12)
         frame["diag"] = diag
-        frame["constraint"] = _cg(matrix, -ones, diag, None)
+        frame["constraint"] = _cg(shifted, -ones, diag, None)
     return frame
 
 
@@ -327,7 +336,11 @@ def shell_pairs(
     cutoff = frame["cutoff"]
     cache_key = "shell_rows_half" if half else "shell_rows"
     rows = frame.get(cache_key)
-    if rows is not None and rows[4] is not None:
+    if (
+        rows is not None
+        and rows[4] is not None
+        and rows[0][1] == model._site_neighbors.version
+    ):
         diff = positions - rows[4]
         if (
             len(diff) == 0
@@ -374,7 +387,11 @@ def shell_pairs(
             and model._site_neighbors._positions is not None
             else None
         )
-        limit2 = (0.5 * model.site_skin) ** 2
+        # Deduct cumulative wrap drift already spent in NeighborCache.
+        rem_skin = max(
+            0.0, 0.5 * model.site_skin - float(model._site_neighbors._drift)
+        )
+        limit2 = rem_skin * rem_skin
         rows = (tag, src_t, tgt_t, offset, ref_pos, limit2)
         frame[cache_key] = rows
     _, source, target, offset, _, _ = rows
@@ -444,13 +461,16 @@ def relax_trial(
         w -= background * total**2 + self_term * float(zeta @ zeta)
     coulomb = frame["coulomb"]
     chi = frame["chi"] + model.ke * (coulomb @ zeta - v)
+    if model.field is not None:
+        chi = chi - cores @ model.field
     if frame.get("use_dense", model.solver_method in ("auto", "dense")):
         charges = frame["solve"](chi)
     else:
         guess = None
         if model._warm is not None and len(model._warm) == n:
             guess = model._warm
-        response = _cg(frame["matrix"], -chi, frame["diag"], guess)
+        shifted = frame.get("shifted_matrix", frame["matrix"])
+        response = _cg(shifted, -chi, frame["diag"], guess)
         constraint = frame["constraint"]
         scale = (response.sum() - model.q_total) / constraint.sum()
         charges = response - scale * constraint
@@ -517,6 +537,13 @@ def relax_shells(model: Any, atoms: Atoms) -> tuple[np.ndarray, np.ndarray]:
     """Joint L-BFGS charge/shell minimisation returning ``(charges, u)``."""
     if model.field is not None and np.asarray(atoms.pbc).any():
         raise ValueError("an external field is only supported for clusters")
+    if len(atoms) == 0:
+        empty_q = np.zeros(0, dtype=float)
+        empty_u = np.zeros((0, 3), dtype=float)
+        model.iterations = 0
+        model.shell_displacements = empty_u.copy()
+        model._last_relaxed_energy = 0.0
+        return empty_q, empty_u
     displacement = np.zeros((len(atoms), 3))
     frame = model._relax_frame(atoms)
     energy, charges, gradient, hessian = model._relax_trial(

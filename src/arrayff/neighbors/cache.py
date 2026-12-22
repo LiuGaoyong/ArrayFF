@@ -206,20 +206,22 @@ def _displacement_and_wrap(
         return 0.0, wrap
     mic = delta
     if bool(pbc.any()) and float(np.abs(cell).sum()) > 0.0:
-        from ase.geometry import find_mic
+        from arrayff.neighbors._mic import displacements_mic
 
         try:
-            pbc_arg: Any = pbc
-            mic, _ = find_mic(delta, cell, pbc_arg)
-        except np.linalg.LinAlgError:
+            mic = displacements_mic(delta, cell, pbc)
+        except (ValueError, np.linalg.LinAlgError):
             return float(np.linalg.norm(delta, axis=1).max()), wrap
         lattice = delta - mic
         if float(np.abs(lattice).max()) > 1e-8:
-            solved = np.rint(lattice @ np.linalg.pinv(cell))
-            if np.allclose(solved @ cell, lattice, atol=1e-6) and not np.any(
-                solved[:, ~pbc] != 0.0
-            ):
-                wrap = solved.astype(np.int64)
+            per = np.asarray(pbc, dtype=bool) & np.any(cell != 0.0, axis=1)
+            cell_p = cell[per]
+            if len(cell_p) > 0:
+                solved_p = np.rint(lattice @ np.linalg.pinv(cell_p))
+                if np.allclose(solved_p @ cell_p, lattice, atol=1e-6):
+                    wrap[:, per] = solved_p.astype(np.int64)
+                else:
+                    return float(np.linalg.norm(delta, axis=1).max()), wrap
             else:
                 return float(np.linalg.norm(delta, axis=1).max()), wrap
     return float(np.linalg.norm(mic, axis=1).max()), wrap
@@ -240,10 +242,17 @@ def _can_absorb_wrap_table(table: Any) -> bool:
                     table.shift_z,
                 )
             )
-            and table.shift_x.dtype.kind in "iu"
+            and table.shift_x.dtype.kind == "i"
+            and table.shift_y.dtype.kind == "i"
+            and table.shift_z.dtype.kind == "i"
         )
     if isinstance(table, NeighborPaddedTable):
-        return isinstance(table.shift, np.ndarray)
+        return (
+            isinstance(table.index, np.ndarray)
+            and isinstance(table.mask, np.ndarray)
+            and isinstance(table.shift, np.ndarray)
+            and table.shift.dtype.kind == "i"
+        )
     return False
 
 

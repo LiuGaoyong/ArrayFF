@@ -177,7 +177,7 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
     )
     weight = screen * fc
     n_atoms = view.n_atoms
-    active = active_indices(weight > 0.0, keep_empty=True)
+    active = active_indices(weight > 0.0)
     if active is not None:
         if int(active.shape[0]) == 0:
             reference = _reference_density(params, choices)
@@ -188,6 +188,7 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
                 params["asub"][species],
                 params["esub"][species],
                 False,
+                int(params.get("emb_lin_neg", 0)),
             )
             if not derivatives:
                 return embedding, None, view
@@ -242,6 +243,17 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
     uxx, uyy, uzz = ux * ux, uy * uy, uz * uz
     uxy, uxz, uyz = ux * uy, ux * uz, uy * uz
     w0, w1, w2, w3 = w[0], w[1], w[2], w[3]
+    ialloy = int(params.get("ialloy", 0))
+    use_avg_t = params.get("has_alloy_pairs", False) and ialloy != 2
+    t_nb = params["t"][neighbour_a] if use_avg_t else None
+    scale_t_ang = use_avg_t and ialloy == 1
+    if scale_t_ang:
+        assert t_nb is not None
+        w1_use = w1 * t_nb[:, 1]
+        w2_use = w2 * t_nb[:, 2]
+        w3_use = w3 * t_nb[:, 3]
+    else:
+        w1_use, w2_use, w3_use = w1, w2, w3
     # Pack all 20 angular-density channels (rho0:1, linear:3, tensor2:6,
     # tensor3:10) into one segment_sum; trace2 and linear3 follow algebraically
     # from ux^2 + uy^2 + uz^2 == 1.
@@ -249,25 +261,25 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
         "stack",
         [
             w0,
-            w1 * ux,
-            w1 * uy,
-            w1 * uz,
-            w2 * uxx,
-            w2 * uyy,
-            w2 * uzz,
-            w2 * uxy,
-            w2 * uxz,
-            w2 * uyz,
-            w3 * (uxx * ux),
-            w3 * (uyy * uy),
-            w3 * (uzz * uz),
-            w3 * (uxx * uy),
-            w3 * (uxx * uz),
-            w3 * (ux * uyy),
-            w3 * (uyy * uz),
-            w3 * (ux * uzz),
-            w3 * (uy * uzz),
-            w3 * (uxy * uz),
+            w1_use * ux,
+            w1_use * uy,
+            w1_use * uz,
+            w2_use * uxx,
+            w2_use * uyy,
+            w2_use * uzz,
+            w2_use * uxy,
+            w2_use * uxz,
+            w2_use * uyz,
+            w3_use * (uxx * ux),
+            w3_use * (uyy * uy),
+            w3_use * (uzz * uz),
+            w3_use * (uxx * uy),
+            w3_use * (uxx * uz),
+            w3_use * (ux * uyy),
+            w3_use * (uyy * uz),
+            w3_use * (ux * uzz),
+            w3_use * (uy * uzz),
+            w3_use * (uxy * uz),
         ],
         axis=-1,
     )
@@ -313,9 +325,6 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
         - 0.6 * do("sum", linear3 * linear3, axis=-1)
     )
 
-    ialloy = int(params.get("ialloy", 0))
-    use_avg_t = params.get("has_alloy_pairs", False) and ialloy != 2
-    t_nb = params["t"][neighbour_a] if use_avg_t else None
     if use_avg_t:
         assert t_nb is not None
         occupied = rho0 > 0.0
@@ -330,14 +339,13 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
             )
             t_den_1 = None
         else:
-            # ialloy == 1: sum(t_j^2 w0) / sum(t_j w0)
-            t_den_1 = _to_atoms(w0[:, None] * t_nb)
-            t_num_1 = _to_atoms(w0[:, None] * (t_nb * t_nb))
-            nonzero_d = do("abs", t_den_1) > 1e-30
+            # ialloy == 1 (LAMMPS): angular moments carry t_j, and
+            # t_eff = sum(t_j w0) / sum(t_j^2 w0).
+            t_num_1 = _to_atoms(w0[:, None] * t_nb)
+            t_den_1 = _to_atoms(w0[:, None] * (t_nb * t_nb))
+            nonzero_d = t_den_1 > 1e-30
             safe_d = do("where", nonzero_d, t_den_1, t_den_1 * 0.0 + 1.0)
-            t_eff = do(
-                "where", nonzero_d, t_num_1 / safe_d, params["t"][species]
-            )
+            t_eff = do("where", nonzero_d, t_num_1 / safe_d, t_num_1 * 0.0)
     else:
         t_eff = params["t"][species]
         t_den_1 = None
@@ -361,6 +369,7 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
         params["asub"][species],
         params["esub"][species],
         derivatives,
+        int(params.get("emb_lin_neg", 0)),
     )
     sym = nbrs.extras if isinstance(nbrs.extras, _MEAMSymmetry) else None
     phi, dphi = _phi_pair_half_or_full(
@@ -402,9 +411,11 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
         else:
             assert t_den_1 is not None
             d_edge = _gather_i(t_den_1)
-            nz = do("abs", d_edge) > 1e-30
+            nz = d_edge > 1e-30
             sd = do("where", nz, d_edge, d_edge * 0.0 + 1.0)
-            dt_w0 = do("where", nz, t_nb * (t_nb - t_i) / sd, t_nb * 0.0)
+            dt_w0 = do(
+                "where", nz, t_nb * (1.0 - t_i * t_nb) / sd, t_nb * 0.0
+            )
         for k_ord in range(3):
             f0 = f0 + pref_edge * r_list[k_ord] * dt_w0[:, k_ord + 1]
 
@@ -450,16 +461,19 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
     ubu = do("sum", bu * unit, axis=-1)
     ucuu = do("sum", cuu * unit, axis=-1)
     du = do("sum", d * unit, axis=-1)
-    g_w = [
-        f0,
-        2.0 * f1 * au,
-        f2 * (2.0 * ubu - 2.0 * trace / 3.0),
-        f3 * (2.0 * ucuu - 1.2 * du),
-    ]
+    g_w1 = 2.0 * f1 * au
+    g_w2 = f2 * (2.0 * ubu - 2.0 * trace / 3.0)
+    g_w3 = f3 * (2.0 * ucuu - 1.2 * du)
+    if scale_t_ang:
+        assert t_nb is not None
+        g_w1 = g_w1 * t_nb[:, 1]
+        g_w2 = g_w2 * t_nb[:, 2]
+        g_w3 = g_w3 * t_nb[:, 3]
+    g_w = [f0, g_w1, g_w2, g_w3]
     g_unit = (
-        (2.0 * f1 * w1)[:, None] * a
-        + (4.0 * f2 * w2)[:, None] * bu
-        + (f3 * w3)[:, None] * (6.0 * cuu - 1.2 * d)
+        (2.0 * f1 * w1_use)[:, None] * a
+        + (4.0 * f2 * w2_use)[:, None] * bu
+        + (f3 * w3_use)[:, None] * (6.0 * cuu - 1.2 * d)
     )
     g_weight = 0.5 * phi
     g_r = 0.5 * dphi * weight_a
@@ -715,7 +729,11 @@ class MEAM(Potential[dict[str, Any]]):
         pair_s1 = np.zeros((size, size))
         pair_s2 = np.zeros((size, size))
         pair_s3 = np.zeros((size, size))
+        pair_is_l12 = np.zeros((size, size), dtype=np.int64)
+        pair_l12_maj = np.zeros((size, size), dtype=np.int64)
+        pair_l12_min = np.zeros((size, size), dtype=np.int64)
         any_pair_nn2 = bool(np.any(nn2_self > 0))
+        any_pair_l12 = False
 
         for a in range(size):
             for b in range(size):
@@ -744,6 +762,25 @@ class MEAM(Potential[dict[str, Any]]):
                     )
                 )
                 sp = _lattice_spec(lat_ab)
+                is_l12 = lat_ab == "l12"
+                if is_l12:
+                    any_pair_l12 = True
+                    if (sa, sb) in self.file.lattce:
+                        maj, min_s = a, b
+                    elif (sb, sa) in self.file.lattce:
+                        maj, min_s = b, a
+                    else:
+                        maj, min_s = (a, b) if sa <= sb else (b, a)
+                    pair_is_l12[a, b] = 1
+                    pair_l12_maj[a, b] = maj
+                    pair_l12_min[a, b] = min_s
+                    ec_base = 0.75 * ec_arr[maj] + 0.25 * ec_arr[min_s]
+                else:
+                    maj, min_s = a, b
+                    ec_base = 0.5 * (ec_arr[a] + ec_arr[b])
+                delta_ab = float(
+                    self._lookup_pair(self.file.delta, sa, sb, 0.0)
+                )
                 pair_re[a, b] = float(
                     self._lookup_pair(
                         self.file.re, sa, sb, 0.5 * (re_arr[a] + re_arr[b])
@@ -759,7 +796,7 @@ class MEAM(Potential[dict[str, Any]]):
                 )
                 pair_ec[a, b] = float(
                     self._lookup_pair(
-                        self.file.ec, sa, sb, 0.5 * (ec_arr[a] + ec_arr[b])
+                        self.file.ec, sa, sb, ec_base - delta_ab
                     )
                 )
                 pair_attrac[a, b] = float(
@@ -779,20 +816,43 @@ class MEAM(Potential[dict[str, Any]]):
                 nn2_ab = int(self._lookup_pair(self.file.nn2, sa, sb, 0))
                 if nn2_ab:
                     any_pair_nn2 = True
-                    # In B1/B2/dia, 2NN of a is a screened by b, and 2NN of b
-                    # is b screened by a.
-                    pair_s2_a[a, b] = _screen_2nn(
-                        sp.cref,
-                        sp.nscr,
-                        float(cmin[a, a, b]),
-                        float(cmax[a, a, b]),
-                    )
-                    pair_s2_b[a, b] = _screen_2nn(
-                        sp.cref,
-                        sp.nscr,
-                        float(cmin[b, b, a]),
-                        float(cmax[b, b, a]),
-                    )
+                    if is_l12:
+                        # In L1_2 (A3B), 2NN A-A is screened by 2 A + 2 B;
+                        # 2NN B-B is screened by 4 A.
+                        s_aaa = _screen_2nn(
+                            1.0,
+                            1,
+                            float(cmin[maj, maj, maj]),
+                            float(cmax[maj, maj, maj]),
+                        )
+                        s_aab = _screen_2nn(
+                            1.0,
+                            1,
+                            float(cmin[maj, maj, min_s]),
+                            float(cmax[maj, maj, min_s]),
+                        )
+                        pair_s2_a[a, b] = (s_aaa * s_aaa) * (s_aab * s_aab)
+                        pair_s2_b[a, b] = _screen_2nn(
+                            1.0,
+                            4,
+                            float(cmin[min_s, min_s, maj]),
+                            float(cmax[min_s, min_s, maj]),
+                        )
+                    else:
+                        # In B1/B2/dia, 2NN of a is a screened by b, and 2NN
+                        # of b is b screened by a.
+                        pair_s2_a[a, b] = _screen_2nn(
+                            sp.cref,
+                            sp.nscr,
+                            float(cmin[a, a, b]),
+                            float(cmax[a, a, b]),
+                        )
+                        pair_s2_b[a, b] = _screen_2nn(
+                            sp.cref,
+                            sp.nscr,
+                            float(cmin[b, b, a]),
+                            float(cmax[b, b, a]),
+                        )
 
         sums = np.array([[sp.s1, sp.s2, sp.s3] for sp in specs])
         data = {
@@ -840,10 +900,16 @@ class MEAM(Potential[dict[str, Any]]):
             np.array([int(e.ibar) for e in found], dtype=np.int64)
         )
         params["index"] = self._to_backend(np.arange(size, dtype=np.int64))
+        params["pair_is_l12"] = self._to_backend(pair_is_l12)
+        params["pair_l12_maj"] = self._to_backend(pair_l12_maj)
+        params["pair_l12_min"] = self._to_backend(pair_l12_min)
         params["zero_angular_ref"] = bool(np.all(sums == 0.0))
         params["has_nn2"] = any_pair_nn2
         params["has_alloy_pairs"] = size > 1
+        params["has_l12_pairs"] = any_pair_l12
         params["erose_form"] = int(self.file.erose_form)
+        params["emb_lin_neg"] = int(self.file.emb_lin_neg)
+        params["bkgd_dyn"] = int(self.file.bkgd_dyn)
         params["ialloy"] = int(self.file.ialloy)
         params["mix_ref_t"] = int(self.file.mix_ref_t)
         self._param_cache[key] = params

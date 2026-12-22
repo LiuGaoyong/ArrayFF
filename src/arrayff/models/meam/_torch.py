@@ -254,23 +254,56 @@ class MEAMTorch(MEAM, TorchPotential):
                                         found[i].lattice,
                                     )
                                 )
-                                sp = _lattice_spec(lat_ab)
-                                row_a.append(
-                                    _screen_2nn_torch(
-                                        sp.cref,
-                                        sp.nscr,
-                                        cmin_t[i, i, j],
-                                        cmax_t[i, i, j],
+                                if lat_ab == "l12":
+                                    if (sa, sb) in self.file.lattce:
+                                        maj, min_s = i, j
+                                    elif (sb, sa) in self.file.lattce:
+                                        maj, min_s = j, i
+                                    else:
+                                        maj, min_s = (
+                                            (i, j) if sa <= sb else (j, i)
+                                        )
+                                    s_aaa = _screen_2nn_torch(
+                                        1.0,
+                                        1,
+                                        cmin_t[maj, maj, maj],
+                                        cmax_t[maj, maj, maj],
                                     )
-                                )
-                                row_b.append(
-                                    _screen_2nn_torch(
-                                        sp.cref,
-                                        sp.nscr,
-                                        cmin_t[j, j, i],
-                                        cmax_t[j, j, i],
+                                    s_aab = _screen_2nn_torch(
+                                        1.0,
+                                        1,
+                                        cmin_t[maj, maj, min_s],
+                                        cmax_t[maj, maj, min_s],
                                     )
-                                )
+                                    row_a.append(
+                                        (s_aaa * s_aaa) * (s_aab * s_aab)
+                                    )
+                                    row_b.append(
+                                        _screen_2nn_torch(
+                                            1.0,
+                                            4,
+                                            cmin_t[min_s, min_s, maj],
+                                            cmax_t[min_s, min_s, maj],
+                                        )
+                                    )
+                                else:
+                                    sp = _lattice_spec(lat_ab)
+                                    row_a.append(
+                                        _screen_2nn_torch(
+                                            sp.cref,
+                                            sp.nscr,
+                                            cmin_t[i, i, j],
+                                            cmax_t[i, i, j],
+                                        )
+                                    )
+                                    row_b.append(
+                                        _screen_2nn_torch(
+                                            sp.cref,
+                                            sp.nscr,
+                                            cmin_t[j, j, i],
+                                            cmax_t[j, j, i],
+                                        )
+                                    )
                             else:
                                 zero = cmin_t[i, i, j] * 0.0
                                 row_a.append(zero)
@@ -287,6 +320,25 @@ class MEAMTorch(MEAM, TorchPotential):
             ):
                 base_mat = params[key]
                 avg = 0.5 * (live[:, None] + live[None, :])
+                if key == "pair_ec":
+                    l12_maj = params["pair_l12_maj"]
+                    l12_min = params["pair_l12_min"]
+                    l12_mask = params["pair_is_l12"] != 0
+                    l12_avg = 0.75 * live[l12_maj] + 0.25 * live[l12_min]
+                    avg = torch.where(l12_mask, l12_avg, avg)
+                    delta_mat = torch.zeros_like(avg)
+                    for i in range(size):
+                        for j in range(size):
+                            if i != j:
+                                delta_mat[i, j] = float(
+                                    self._lookup_pair(
+                                        self.file.delta,
+                                        slots[i],
+                                        slots[j],
+                                        0.0,
+                                    )
+                                )
+                    avg = avg - delta_mat
                 fixed = torch.zeros(
                     (size, size), dtype=torch.bool, device=live.device
                 )

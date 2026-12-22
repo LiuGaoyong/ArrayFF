@@ -659,27 +659,54 @@ class WorkerCacheMixin:
         return res_args
 
 
-# (slot_name, key, is_latest, max_size)
-_CacheUpdate = tuple[str, Any, bool, int]
+# (slot_name, key, is_latest, max_size[, is_write, seq])
+_CacheUpdate = (
+    tuple[str, Any, bool, int]
+    | tuple[str, Any, bool, int, bool, int]
+)
+
+
+def _unpack_cache_update(
+    update: _CacheUpdate,
+) -> tuple[str, Any, bool, int, bool, int]:
+    if len(update) == 4:
+        slot, key, is_latest, max_size = update
+        return slot, key, is_latest, max_size, True, 0
+    return update
 
 
 class _DriverSlotMirror:
     """Driver-side mirror of one worker slot's cached objects.
 
     Mutations are deferred until :meth:`commit_updates` is invoked after a
-    remote call succeeds, so failed or cancelled calls never corrupt the
-    driver mirror.
+    remote call succeeds. In-flight mutating writes are tracked per cache slot
+    so pipelined calls (``max_inflight_per_worker >= 2``) never emit a stale
+    ``CACHE_SENTINEL`` while a key replacement or LRU eviction is pending, and
+    :meth:`discard_updates` invalidates touched slots after task exceptions so
+    the mirror never diverges from the worker cache.
     """
 
-    __slots__ = ("latest", "lru")
+    __slots__ = (
+        "_last_committed_seq",
+        "_pending_writes",
+        "_write_seq",
+        "latest",
+        "lru",
+    )
 
     def __init__(self) -> None:
         self.latest: dict[str, Any] = {}
         self.lru: dict[str, OrderedDict[Any, None]] = {}
+        self._pending_writes: dict[str, int] = {}
+        self._write_seq: dict[str, int] = {}
+        self._last_committed_seq: dict[str, int] = {}
 
     def reset(self) -> None:
         self.latest.clear()
         self.lru.clear()
+        self._pending_writes.clear()
+        self._write_seq.clear()
+        self._last_committed_seq.clear()
 
     def has_key(
         self, spec: MethodCacheSpec, slot_key: int | str, key: Any
@@ -756,64 +783,180 @@ class _DriverSlotMirror:
         out_args = list(args)
         out_kwargs = dict(kwargs)
         updates: list[_CacheUpdate] = []
+        local_writes: set[str] = set()
+        local_seq: dict[str, int] = {}
+
+        def _next_seq(slot_name: str) -> int:
+            s = local_seq.get(slot_name, self._write_seq.get(slot_name, 0)) + 1
+            local_seq[slot_name] = s
+            return s
 
         for idx, slot in spec.latest_slots.items():
             if idx >= len(out_args) or idx not in eff:
                 continue
             key = eff[idx]
-            if self.latest.get(slot, _MISSING) == key:
+            if (
+                self.latest.get(slot, _MISSING) == key
+                and self._pending_writes.get(slot, 0) == 0
+                and slot not in local_writes
+            ):
                 out_args[idx] = CACHE_SENTINEL
             else:
-                updates.append((slot, key, True, 1))
+                local_writes.add(slot)
+                updates.append((slot, key, True, 1, True, _next_seq(slot)))
         for idx, (slot, max_size) in spec.lru_slots.items():
             if idx >= len(out_args) or idx not in eff:
                 continue
             key = eff[idx]
             lru = self.lru.get(slot)
-            if lru is not None and key in lru:
+            if (
+                lru is not None
+                and key in lru
+                and self._pending_writes.get(slot, 0) == 0
+                and slot not in local_writes
+            ):
                 out_args[idx] = CACHE_SENTINEL
-                updates.append((slot, key, False, max_size))
+                updates.append(
+                    (slot, key, False, max_size, False, _next_seq(slot))
+                )
             else:
-                updates.append((slot, key, False, max_size))
+                local_writes.add(slot)
+                updates.append(
+                    (slot, key, False, max_size, True, _next_seq(slot))
+                )
         for kw, slot in spec.kw_latest_slots.items():
             if kw not in out_kwargs or kw not in eff:
                 continue
             key = eff[kw]
-            if self.latest.get(slot, _MISSING) == key:
+            if (
+                self.latest.get(slot, _MISSING) == key
+                and self._pending_writes.get(slot, 0) == 0
+                and slot not in local_writes
+            ):
                 out_kwargs[kw] = CACHE_SENTINEL
             else:
-                updates.append((slot, key, True, 1))
+                local_writes.add(slot)
+                updates.append((slot, key, True, 1, True, _next_seq(slot)))
         for kw, (slot, max_size) in spec.kw_lru_slots.items():
             if kw not in out_kwargs or kw not in eff:
                 continue
             key = eff[kw]
             lru = self.lru.get(slot)
-            if lru is not None and key in lru:
+            if (
+                lru is not None
+                and key in lru
+                and self._pending_writes.get(slot, 0) == 0
+                and slot not in local_writes
+            ):
                 out_kwargs[kw] = CACHE_SENTINEL
-                updates.append((slot, key, False, max_size))
+                updates.append(
+                    (slot, key, False, max_size, False, _next_seq(slot))
+                )
             else:
-                updates.append((slot, key, False, max_size))
+                local_writes.add(slot)
+                updates.append(
+                    (slot, key, False, max_size, True, _next_seq(slot))
+                )
         return tuple(out_args), out_kwargs, eff, updates
+
+    def begin_updates(self, updates: Sequence[_CacheUpdate]) -> None:
+        """Record in-flight mutating writes and LRU sequence numbers."""
+        for upd in updates:
+            slot, _, _, _, is_write, seq = _unpack_cache_update(upd)
+            if seq > self._write_seq.get(slot, 0):
+                self._write_seq[slot] = seq
+            if is_write:
+                self._pending_writes[slot] = (
+                    self._pending_writes.get(slot, 0) + 1
+                )
 
     def commit_updates(
         self, updates: Sequence[_CacheUpdate]
-    ) -> list[tuple[str, Any]]:
-        """Apply deferred mirror updates and return evicted ``(slot, key)``."""
+    ) -> tuple[list[tuple[str, Any]], list[tuple[str, Any]]]:
+        """Apply deferred updates; return ``(committed, evicted)`` keys."""
+        committed: list[tuple[str, Any]] = []
         evicted: list[tuple[str, Any]] = []
-        for slot, key, is_latest, max_size in updates:
+        for upd in updates:
+            slot, key, is_latest, max_size, is_write, seq = (
+                _unpack_cache_update(upd)
+            )
+            if is_write:
+                rem = max(0, self._pending_writes.get(slot, 0) - 1)
+                if rem == 0:
+                    self._pending_writes.pop(slot, None)
+                else:
+                    self._pending_writes[slot] = rem
             if is_latest:
+                prev_seq = self._last_committed_seq.get(slot, 0)
+                if is_write and seq > 0 and seq < prev_seq:
+                    # Out-of-order completion of an older write: invalidate
+                    # mirror slot conservatively so stale sentinels cannot fire.
+                    prev = self.latest.pop(slot, _MISSING)
+                    if prev is not _MISSING:
+                        evicted.append((slot, prev))
+                    continue
+                if is_write and seq > prev_seq:
+                    self._last_committed_seq[slot] = seq
                 prev = self.latest.get(slot, _MISSING)
                 if prev is not _MISSING and prev != key:
                     evicted.append((slot, prev))
                 self.latest[slot] = key
+                committed.append((slot, key))
             else:
+                prev_seq = self._last_committed_seq.get(slot, 0)
+                if seq > 0:
+                    if seq != prev_seq + 1:
+                        # Out-of-order LRU read/write completion (or a skipped
+                        # sequence from an earlier failure): invalidate mirror
+                        # LRU conservatively so eviction order never diverges.
+                        if seq > prev_seq:
+                            self._last_committed_seq[slot] = seq
+                        old_lru = self.lru.pop(slot, None)
+                        if old_lru is not None:
+                            for old_k in old_lru:
+                                evicted.append((slot, old_k))
+                        continue
+                    self._last_committed_seq[slot] = seq
                 lru = self.lru.setdefault(slot, OrderedDict())
+                if not is_write and key not in lru:
+                    continue
                 lru[key] = None
                 lru.move_to_end(key)
+                committed.append((slot, key))
                 cap = max(1, int(max_size))
                 while len(lru) > cap:
                     ev_key, _ = lru.popitem(last=False)
                     evicted.append((slot, ev_key))
+        return committed, evicted
+
+    def discard_updates(
+        self, updates: Sequence[_CacheUpdate]
+    ) -> list[tuple[str, Any]]:
+        """Release failed/aborted updates and invalidate mutated slots."""
+        evicted: list[tuple[str, Any]] = []
+        for upd in updates:
+            slot, _, is_latest, _, is_write, seq = _unpack_cache_update(upd)
+            if not is_write and is_latest:
+                continue
+            if is_write:
+                rem = max(0, self._pending_writes.get(slot, 0) - 1)
+                if rem == 0:
+                    self._pending_writes.pop(slot, None)
+                else:
+                    self._pending_writes[slot] = rem
+            if seq > self._last_committed_seq.get(slot, 0):
+                self._last_committed_seq[slot] = seq
+            if is_latest:
+                prev = self.latest.pop(slot, _MISSING)
+                if prev is not _MISSING:
+                    evicted.append((slot, prev))
+            else:
+                # Worker LRU move_to_end() runs before the method body, so even
+                # a failed LRU read hit mutates worker eviction order.
+                old_lru = self.lru.pop(slot, None)
+                if old_lru is not None:
+                    for old_k in old_lru:
+                        evicted.append((slot, old_k))
         return evicted
 
 
@@ -914,7 +1057,9 @@ class _SlotScheduler:
                                 return s
         return next(iter(min_bucket))
 
-    def acquire(self, slot: int) -> None:
+    def acquire(
+        self, slot: int, updates: Sequence[_CacheUpdate] = ()
+    ) -> None:
         old = self.inflight[slot]
         new = old + 1
         self.inflight[slot] = new
@@ -925,6 +1070,8 @@ class _SlotScheduler:
             if not old_b and old == self._min_load:
                 self._min_load = new
         self._buckets.setdefault(new, set()).add(slot)
+        if updates:
+            self.mirrors[slot].begin_updates(updates)
 
     def release(self, slot: int) -> None:
         old = self.inflight[slot]
@@ -940,12 +1087,9 @@ class _SlotScheduler:
         if new < self._min_load:
             self._min_load = new
 
-    def commit_updates(
-        self, slot: int, updates: Sequence[_CacheUpdate]
+    def _evict_affinity(
+        self, slot: int, evicted: Sequence[tuple[str, Any]]
     ) -> None:
-        if not updates:
-            return
-        evicted = self.mirrors[slot].commit_updates(updates)
         for ev_slot_name, ev_key in evicted:
             try:
                 holders = self._affinity.get((ev_slot_name, ev_key))
@@ -955,11 +1099,27 @@ class _SlotScheduler:
                 holders.discard(slot)
                 if not holders:
                     self._affinity.pop((ev_slot_name, ev_key), None)
-        for slot_name, key, _, _ in updates:
+
+    def commit_updates(
+        self, slot: int, updates: Sequence[_CacheUpdate]
+    ) -> None:
+        if not updates:
+            return
+        committed, evicted = self.mirrors[slot].commit_updates(updates)
+        self._evict_affinity(slot, evicted)
+        for slot_name, key in committed:
             try:
                 self._affinity.setdefault((slot_name, key), set()).add(slot)
             except TypeError:
                 pass
+
+    def discard_updates(
+        self, slot: int, updates: Sequence[_CacheUpdate]
+    ) -> None:
+        if not updates:
+            return
+        evicted = self.mirrors[slot].discard_updates(updates)
+        self._evict_affinity(slot, evicted)
 
     def reset_slot(self, slot: int) -> None:
         mirror = self.mirrors[slot]

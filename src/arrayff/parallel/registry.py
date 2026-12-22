@@ -447,13 +447,14 @@ def get_executor(
         **kwargs: Forwarded to the concrete executor constructor.
     """
     choice = normalize_backend(backend)
+    prefer_ray = bool(kwargs.pop("prefer_ray_in_auto", False))
     if choice == "auto":
         eff_w = 0 if nworkers is None else int(nworkers)
         choice = resolve_engine(
             "auto",
             eff_w,
             default_backend="multiprocessing",
-            prefer_ray_in_auto=bool(kwargs.pop("prefer_ray_in_auto", False)),
+            prefer_ray_in_auto=prefer_ray,
         )
     if choice not in EXECUTOR_BACKENDS:
         raise ValueError(
@@ -514,17 +515,16 @@ def get_worker_pool(
         **kwargs: Forwarded to the concrete worker pool constructor.
     """
     choice = normalize_backend(backend)
+    prefer_ray = bool(kwargs.pop("prefer_ray_in_auto", False))
     if choice == "auto":
         if kwargs.get("client") is not None or kwargs.get("scheduler_file"):
             choice = "dask"
         elif size == 1:
             choice = "serial"
-        elif bool(kwargs.pop("prefer_ray_in_auto", False)) and ray_available():
+        elif prefer_ray and ray_available():
             choice = "ray"
         else:
             choice = "multiprocessing"
-    else:
-        kwargs.pop("prefer_ray_in_auto", None)
 
     if choice not in WORKER_POOL_BACKENDS:
         raise ValueError(

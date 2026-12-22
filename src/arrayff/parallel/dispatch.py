@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
@@ -25,6 +26,7 @@ __all__ = ["executor_map", "parallel_map"]
 
 _SCALAR_PASSTHROUGH = (int, float, bool, str, bytes, type(None))
 _MAX_AUTO_CHUNK = 64
+_MISSING = object()
 
 
 def _invoke_with_broadcasts(
@@ -76,19 +78,24 @@ def _invoke_with_state_factory(
     item: Any,
     state_handle: Any,
     state_factory: Callable[[Any], Any] | None,
+    cache_token: str | None = None,
 ) -> Any:
     raw = resolve_broadcast(state_handle)
     if state_factory is None:
         return fn(item, raw)
-    cache_key = (
-        state_handle.key
-        if isinstance(state_handle, BroadcastHandle)
-        else id(raw),
-        id(state_factory),
+    cache_key: Any = (
+        cache_token
+        if cache_token is not None
+        else (
+            state_handle.key
+            if isinstance(state_handle, BroadcastHandle)
+            else id(raw),
+            id(state_factory),
+        )
     )
     with _DERIVED_STATE_LOCK:
-        derived = _DERIVED_STATE_CACHE.get(cache_key)
-        if derived is not None:
+        derived = _DERIVED_STATE_CACHE.get(cache_key, _MISSING)
+        if derived is not _MISSING:
             _DERIVED_STATE_CACHE.move_to_end(cache_key)
             return fn(item, derived)
     derived = state_factory(raw)
@@ -105,21 +112,26 @@ def _invoke_chunk_state_factory(
     chunk: list[Any],
     state_handle: Any,
     state_factory: Callable[[Any], Any] | None,
+    cache_token: str | None = None,
 ) -> list[Any]:
     raw = resolve_broadcast(state_handle)
     if state_factory is None:
         return [fn(item, raw) for item in chunk]
-    cache_key = (
-        state_handle.key
-        if isinstance(state_handle, BroadcastHandle)
-        else id(raw),
-        id(state_factory),
+    cache_key: Any = (
+        cache_token
+        if cache_token is not None
+        else (
+            state_handle.key
+            if isinstance(state_handle, BroadcastHandle)
+            else id(raw),
+            id(state_factory),
+        )
     )
     with _DERIVED_STATE_LOCK:
-        derived = _DERIVED_STATE_CACHE.get(cache_key)
-        if derived is not None:
+        derived = _DERIVED_STATE_CACHE.get(cache_key, _MISSING)
+        if derived is not _MISSING:
             _DERIVED_STATE_CACHE.move_to_end(cache_key)
-    if derived is None:
+    if derived is _MISSING:
         derived = state_factory(raw)
         with _DERIVED_STATE_LOCK:
             _DERIVED_STATE_CACHE[cache_key] = derived
@@ -130,7 +142,7 @@ def _invoke_chunk_state_factory(
 
 
 _DERIVED_STATE_LOCK = threading.Lock()
-_DERIVED_STATE_CACHE: OrderedDict[tuple[Any, int], Any] = OrderedDict()
+_DERIVED_STATE_CACHE: OrderedDict[Any, Any] = OrderedDict()
 _DERIVED_STATE_MAX = 16
 
 
@@ -318,12 +330,13 @@ def parallel_map(
         **kwargs: Backend-specific options forwarded to the executor.
     """
     choice = normalize_backend(backend)
+    prefer_ray = bool(kwargs.pop("prefer_ray_in_auto", False))
     if choice == "auto":
         choice = resolve_engine(
             "auto",
             workers,
             default_backend="multiprocessing",
-            prefer_ray_in_auto=bool(kwargs.pop("prefer_ray_in_auto", False)),
+            prefer_ray_in_auto=prefer_ray,
         )
     if choice not in EXECUTOR_BACKENDS:
         raise ValueError(
@@ -455,6 +468,7 @@ def parallel_map(
                 chunksize=chunksize,
             )
         handle = ex.scatter(shared_state, broadcast=True)
+        cache_token = f"pmap:{handle.key}:{uuid.uuid4().hex}"
         try:
             cs = _resolve_dispatch_chunksize(
                 len(seq), ex.nworkers, chunksize
@@ -468,6 +482,7 @@ def parallel_map(
                         ch,
                         handle,
                         state_factory,
+                        cache_token,
                     )
                     for ch in chunks
                 ]
@@ -482,6 +497,7 @@ def parallel_map(
                     item,
                     handle,
                     state_factory,
+                    cache_token,
                 )
                 for item in seq
             ]

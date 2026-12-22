@@ -14,7 +14,6 @@ from collections import OrderedDict
 from typing import Any, Literal, cast
 
 import numpy as np
-from ase.geometry import complete_cell as _ase_complete_cell
 from ase.geometry import minkowski_reduce
 from scipy.spatial import KDTree
 
@@ -132,6 +131,35 @@ def complete_cell(cell: np.ndarray, periodic: np.ndarray) -> np.ndarray:
     return full
 
 
+def _orthogonal_periodic_cell(
+    cell: np.ndarray, periodic: np.ndarray
+) -> np.ndarray:
+    """Return a full-rank cell with non-periodic rows orthonormal to periodic.
+
+    For mixed-PBC cells (1D wires or 2D slabs), replacing non-periodic rows
+    with unit vectors in the orthogonal complement of ``cell[periodic]`` keeps
+    periodic fractional coordinates decoupled from non-periodic projections so
+    minimum-image wrapping, ghost-image bounds, and AABB pruning remain exact
+    even when the original non-periodic lattice vector is tilted.
+    """
+    full = np.array(cell, dtype=float)
+    if full.shape != (3, 3):
+        raise ValueError(f"cell must have shape (3, 3); got {full.shape}.")
+    periodic = np.asarray(periodic, dtype=bool).reshape(3)
+    n_per = int(periodic.sum())
+    if n_per == 0:
+        return np.eye(3, dtype=float)
+    if np.linalg.matrix_rank(full[periodic]) < n_per:
+        raise ValueError("The periodic cell vectors are linearly dependent.")
+    if n_per == 3:
+        return full
+    basis = full[periodic]
+    _, _, vt = np.linalg.svd(basis, full_matrices=True)
+    complement = vt[n_per:]
+    full[np.flatnonzero(~periodic)] = complement[: 3 - n_per]
+    return full
+
+
 def _reduced_cell(
     cell: np.ndarray, pbc: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
@@ -142,8 +170,9 @@ def _reduced_cell(
         if hit is not None:
             _REDUCED.move_to_end(key)
             return hit
+    work = _orthogonal_periodic_cell(cell, pbc)
     pbc_arg = cast(Any, tuple(bool(x) for x in pbc))
-    rcell_raw, _ = minkowski_reduce(_ase_complete_cell(cell), pbc=pbc_arg)
+    rcell_raw, _ = minkowski_reduce(work, pbc=pbc_arg)
     rcell = np.asarray(rcell_raw, dtype=float)
     inv_rcell = np.linalg.inv(rcell)
     ranges = [range(-int(p), int(p) + 1) for p in pbc]
@@ -506,6 +535,7 @@ class MICKDTree:
 
     __slots__ = (
         "_all_pts",
+        "_cell_matches_work",
         "_full",
         "_inv_work",
         "_orig",
@@ -540,6 +570,7 @@ class MICKDTree:
             self._full: np.ndarray | None = None
             self._work_cell: np.ndarray | None = None
             self._inv_work: np.ndarray | None = None
+            self._cell_matches_work = True
             self._all_pts = pos
             self._orig = np.empty(0, dtype=np.intp)
             self._tree: KDTree | None = None
@@ -547,18 +578,23 @@ class MICKDTree:
 
         if np.any(periodic):
             full = complete_cell(cell_array, periodic)
+            ortho_cell = _orthogonal_periodic_cell(cell_array, periodic)
             self._full = full
             _, all_pts, orig, _, work_cell, inv_work = _wrap_with_ghosts(
-                pos, full, periodic, self.cutoff
+                pos, ortho_cell, periodic, self.cutoff
             )
             self._work_cell = work_cell
             self._inv_work = inv_work
+            self._cell_matches_work = bool(
+                np.allclose(work_cell, full, atol=1e-12, rtol=0.0)
+            )
             self._all_pts = all_pts
             self._orig = orig
         else:
             self._full = None
             self._work_cell = None
             self._inv_work = None
+            self._cell_matches_work = True
             self._all_pts = pos
             self._orig = np.arange(self.natoms, dtype=np.intp)
         self._tree = KDTree(self._all_pts)
@@ -616,7 +652,11 @@ class MICKDTree:
             raise ValueError(
                 f"Query cutoff {q_cut} exceeds MICKDTree cutoff {self.cutoff}."
             )
-        q_pts = p1_arr if wrapped else self.wrap(p1_arr)
+        q_pts = (
+            p1_arr
+            if (wrapped and self._cell_matches_work)
+            else self.wrap(p1_arr)
+        )
         assert self._tree is not None
         kd_w = _kd_workers(workers)
         if kd_w == 1 and len(q_pts) >= 64 and np.isfinite(q_cut):
@@ -690,7 +730,11 @@ class MICKDTree:
             raise ValueError(
                 f"Query cutoff {q_cut} exceeds MICKDTree cutoff {self.cutoff}."
             )
-        q_pts = p1_arr if wrapped else self.wrap(p1_arr)
+        q_pts = (
+            p1_arr
+            if (wrapped and self._cell_matches_work)
+            else self.wrap(p1_arr)
+        )
         assert self._tree is not None
         hits = self._tree.query_ball_point(
             q_pts, r=q_cut, workers=_kd_workers(workers)
@@ -753,9 +797,12 @@ def aabb_mic_candidates(
         )
         return np.flatnonzero(mask)
     if len(seeds) > 64:
-        tree = MICKDTree(
-            positions, cell=cell, pbc=periodic, cutoff=cutoff + 1e-6
-        )
+        try:
+            tree = MICKDTree(
+                positions, cell=cell, pbc=periodic, cutoff=cutoff + 1e-6
+            )
+        except (ValueError, np.linalg.LinAlgError):
+            return np.arange(n, dtype=np.intp)
         assert tree._tree is not None
         hits = tree._tree.query_ball_point(tree.wrap(seeds), r=cutoff + 1e-6)
         _, idx_all, _ = _flatten_hits(hits)
@@ -763,7 +810,7 @@ def aabb_mic_candidates(
             return np.empty(0, dtype=np.intp)
         return np.unique(tree._orig[idx_all])
     try:
-        full = complete_cell(cell, periodic)
+        full = _orthogonal_periodic_cell(cell, periodic)
         inv_full = np.linalg.inv(full)
     except (ValueError, np.linalg.LinAlgError):
         return np.arange(n, dtype=np.intp)
@@ -827,7 +874,7 @@ def _all_mic_pairs(
         ii, jj, dd = _chunked_distances_and_filter(p1, p2, i, j, cutoff)
         return ii, jj, dd, False
 
-    full = complete_cell(cell_array, periodic)
+    full = _orthogonal_periodic_cell(cell_array, periodic)
     _, all_pts, orig2, _, work_cell, inv_work = _wrap_with_ghosts(
         p2, full, periodic, cutoff
     )
@@ -920,7 +967,7 @@ def mic_self_pairs_within(
         j = pairs[:, 1].astype(np.intp, copy=False)
         return _chunked_distances_and_filter(pos, pos, i, j, cutoff)
 
-    full = complete_cell(cell_array, periodic)
+    full = _orthogonal_periodic_cell(cell_array, periodic)
     w, all_pts, orig, ghost_shifts, _, _ = _wrap_with_ghosts(
         pos, full, periodic, cutoff
     )

@@ -14,13 +14,13 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.geometry import find_mic
 
 from arrayff.core.dispatch import to_numpy
 from arrayff.core.exceptions import ScopeError
 from arrayff.core.system import System
 from arrayff.mc.moves import DisplacementMove, SwapMove
 from arrayff.models.base import Potential
+from arrayff.neighbors._mic import displacements_mic
 from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
 from arrayff.neighbors.container import Neighbors
 
@@ -34,11 +34,11 @@ def _within(atoms: Atoms, points: np.ndarray, radius: float) -> np.ndarray:
     cell = np.asarray(atoms.cell.array, dtype=float)
     periodic = np.asarray(atoms.pbc, dtype=bool)
     mask = np.zeros(len(atoms), dtype=bool)
+    has_cell = bool(periodic.any()) and float(np.abs(cell).sum()) > 0.0
     for point in points:
         delta = positions - point
-        if bool(periodic.any()) and float(np.abs(cell).sum()) > 0.0:
-            pbc_arg: Any = periodic
-            delta, _ = find_mic(delta, cell, pbc_arg)
+        if has_cell:
+            delta = displacements_mic(delta, cell, periodic)
         mask |= np.linalg.norm(delta, axis=1) <= radius
     return np.flatnonzero(mask)
 
@@ -77,11 +77,13 @@ class LocalEnergy:
         self.max_fraction = float(max_fraction)
         self._cache: np.ndarray | None = None
         self._pending: tuple[np.ndarray, np.ndarray] | None = None
-        # Flat, source-sorted numpy edges of the potential's current table.
+        # Flat, source-sorted numpy edges of the last accepted state's table.
         self._edges_of: Any = None
         self._edges: (
             tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Any] | None
         ) = None
+        self._saved_edges: tuple[Any, Any] | None = None
+        self._table_dirty: bool = False
 
     def applies(self, move: Any) -> bool:
         """Whether this move can use the incremental path on this potential."""
@@ -89,9 +91,16 @@ class LocalEnergy:
             return False
         if getattr(self.potential, "_compiles", False):
             return False
+        if getattr(self.potential, "asap_cutoff", False):
+            # EMT(asap_cutoff=True) derives cutoff/gamma from the species
+            # present in the evaluated Atoms, so a sub-cluster omitting a
+            # heavy element yields a different cutoff than the full cell.
+            return False
         components = getattr(self.potential, "components", None)
         if components and any(
-            getattr(c, "_compiles", False) for c in components
+            getattr(c, "_compiles", False)
+            or getattr(c, "asap_cutoff", False)
+            for c in components
         ):
             return False
         if getattr(self.potential, "supports_charges", False):
@@ -124,10 +133,18 @@ class LocalEnergy:
     def invalidate(self) -> None:
         self._cache = None
         self._pending = None
+        self._edges_of = None
+        self._edges = None
+        self._saved_edges = None
+        self._table_dirty = False
 
     def discard(self) -> None:
         """Drop a trial update after the move was rejected."""
         self._pending = None
+        if self._saved_edges is not None:
+            self._edges_of, self._edges = self._saved_edges
+            self._saved_edges = None
+            self._table_dirty = True
 
     def try_delta(self, atoms: Atoms, move: Any, trial: Any) -> float | None:
         """Return ``dE`` of an already-applied trial, or ``None`` to fall back.
@@ -171,6 +188,8 @@ class LocalEnergy:
         affected, updated = self._pending
         self._cache[affected] = updated
         self._pending = None
+        self._saved_edges = None
+        self._table_dirty = False
 
     def _regions(
         self, atoms: Atoms, move: Any, trial: Any
@@ -251,9 +270,11 @@ class LocalEnergy:
         prev_table = potential._neighbors._value
         prev_edges = (
             self._edges
-            if self._edges is not None and self._edges_of is prev_table
+            if self._edges is not None
+            and (self._edges_of is prev_table or self._table_dirty)
             else None
         )
+        saved_state = (self._edges_of, self._edges)
         # Only the pairs are read here: skip whole-system many-body tables
         # when the potential can build them lazily (MEAM).
         pairs_only = getattr(potential, "_verlet_pairs", None)
@@ -263,8 +284,9 @@ class LocalEnergy:
             else potential._table(atoms)
         )
         rebuilt = potential._neighbors.version != prev_ver
+        need_prev = rebuilt or self._table_dirty
         if (
-            rebuilt
+            need_prev
             and isinstance(move, DisplacementMove)
             and prev_edges is None
         ):
@@ -274,10 +296,14 @@ class LocalEnergy:
         source, target, order, start, pairs = self._flat_edges(
             table, len(atoms)
         )
+        if rebuilt or self._table_dirty:
+            self._saved_edges = saved_state
+        else:
+            self._saved_edges = None
         moved = np.unique(self._moved(move, trial))
         spans = [np.arange(int(start[m]), int(start[m + 1])) for m in moved]
         around_parts = [target[s] for s in spans] + [moved]
-        if rebuilt and prev_edges is not None:
+        if need_prev and prev_edges is not None:
             old_target, old_start = prev_edges[1], prev_edges[3]
             if len(old_start) == len(atoms) + 1:
                 for m in moved:

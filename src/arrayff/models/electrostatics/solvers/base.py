@@ -41,6 +41,7 @@ class ReciprocalLattice:
 
     kvectors: Any
     alpha: float = static_field()
+    cutoff: float | None = static_field(default=None)
 
 
 def _build_sorted_csr_np(
@@ -93,6 +94,8 @@ def _numpy_assemble_half(
     phi: np.ndarray, centre: np.ndarray, neighbour: np.ndarray, n: int
 ) -> np.ndarray:
     """Assemble dense symmetric ``(N, N)`` matrix from canonical half-edges."""
+    if centre.size == 0:
+        return np.zeros((n, n), dtype=phi.dtype)
     flat = centre * n + neighbour
     half = np.bincount(flat, weights=phi, minlength=n * n).reshape(n, n)
     return half + half.T

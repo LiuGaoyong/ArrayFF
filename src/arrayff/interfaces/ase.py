@@ -61,7 +61,12 @@ class ArrayFFCalculator(Calculator):
         spec string, the potential options.
     """
 
-    implemented_properties: Sequence[str] = ("energy", "forces", "stress")
+    implemented_properties: Sequence[str] = (
+        "energy",
+        "free_energy",
+        "forces",
+        "stress",
+    )
 
     def __init__(
         self,
@@ -85,13 +90,19 @@ class ArrayFFCalculator(Calculator):
             self.parameters.update({"potential": potential, **kwargs})
         self.potential = build_potential(potential, **kwargs)
         self.method = method
-        supported = ["energy", "forces", "stress"]
+        supported = ["energy", "free_energy", "forces", "stress"]
         if getattr(self.potential, "supports_charges", False):
             supported.append("charges")
         if _supports(self.potential, "energies"):
             supported.append("energies")
         # ASE reads this attribute per instance.
         self.implemented_properties = supported
+
+    def reset(self) -> None:
+        super().reset()
+        clear = getattr(self.potential, "clear_cache", None)
+        if callable(clear):
+            clear()
 
     def get_stress(self, atoms: Any = None) -> Any:
         """Return a zero Voigt stress vector for non-periodic systems.

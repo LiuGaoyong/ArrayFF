@@ -68,6 +68,7 @@ class MEAMFile:
     re: dict[tuple[int, int], float] = field(default_factory=dict)
     alpha_pair: dict[tuple[int, int], float] = field(default_factory=dict)
     ec: dict[tuple[int, int], float] = field(default_factory=dict)
+    delta: dict[tuple[int, int], float] = field(default_factory=dict)
     lattce: dict[tuple[int, int], str] = field(default_factory=dict)
     rho0: dict[int, float] = field(default_factory=dict)
 
@@ -168,6 +169,7 @@ def read_meam_file(path: str | pathlib.Path | None) -> MEAMFile:
         "re": params.re,
         "alpha": params.alpha_pair,
         "ec": params.ec,
+        "delta": params.delta,
     }
     text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
     for raw in text.splitlines():
@@ -262,6 +264,7 @@ def write_meam_file(params: MEAMFile, path: str | pathlib.Path) -> None:
         ("re", params.re, False),
         ("alpha", params.alpha_pair, False),
         ("Ec", params.ec, False),
+        ("delta", params.delta, False),
     )
     for name, table, integer in tables:
         for key, value in sorted(table.items()):

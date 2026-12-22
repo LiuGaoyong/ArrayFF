@@ -66,3 +66,65 @@ def test_calculator_properties_are_dynamic():
     assert "charges" not in atoms.calc.implemented_properties
     atoms.get_potential_energy()
     assert "forces" not in atoms.calc.results
+
+
+def test_calculator_free_energy_reset_external_ase_and_composite_caps():
+    """Regressions: ArrayFFCalculator exposes free_energy and clears cache on
+    reset(); ExternalASEPotential preserves initial_charges/arrays without
+    mutating calculator.atoms in place; CompositePotential computes
+    capabilities from its components.
+    """
+    from ase import Atoms
+    from ase.calculators.calculator import Calculator
+
+    from arrayff.models.composite import CompositePotential
+    from arrayff.models.electrostatics import QEq
+    from arrayff.models.external import ExternalASEPotential
+    from arrayff.models.pairwise import LennardJones
+
+    atoms = bulk("Ar", "fcc", a=5.26, cubic=True)
+    calc = ArrayFFCalculator("lj")
+    atoms.calc = calc
+    assert "free_energy" in calc.implemented_properties
+    e_fc = atoms.get_potential_energy(force_consistent=True)
+    assert e_fc == pytest.approx(atoms.get_potential_energy())
+    assert calc.potential._neighbors._value is not None
+    calc.reset()
+    assert calc.potential._neighbors._value is None
+
+    # ExternalASEPotential: calculator storing self.atoms by reference must
+    # still detect position & initial_charge updates on subsequent steps!
+    class _RefCalc(Calculator):
+        implemented_properties = ("energy", "forces")
+
+        def calculate(
+            self, atoms=None, properties=("energy",), system_changes=None
+        ):
+            self.atoms = atoms  # deliberately stores reference without copy
+            q = atoms.get_initial_charges()
+            pos = atoms.positions
+            self.results = {
+                "energy": float(np.sum(pos**2) + np.sum(q)),
+                "forces": -2.0 * pos,
+            }
+
+    ext = ExternalASEPotential(_RefCalc())
+    mol = Atoms("H2", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    mol.set_initial_charges([0.5, -0.2])
+    mol.set_array("mol-id", np.array([1, 2], dtype=int))
+    e0 = ext.energy(mol)
+    assert e0 == pytest.approx(1.0 + 0.3)
+    mol.positions[1, 0] = 2.0
+    mol.set_initial_charges([0.8, 0.2])
+    e1 = ext.energy(mol)
+    assert e1 == pytest.approx(4.0 + 1.0)
+
+    # CompositePotential capabilities reflect its components.
+    lj = LennardJones(sigma=3.4, epsilon=0.01, cutoff=8.0, backend="numpy")
+    qeq = QEq(chi={1: 4.5, 8: 8.5}, J={1: 12.0, 8: 10.0}, backend="numpy")
+    comp = CompositePotential([lj, qeq])
+    assert comp.capabilities.analytic_forces is True
+    assert comp.capabilities.analytic_stress is True
+    assert comp.capabilities.per_atom_energy is False
+    assert comp.capabilities.produces_charges is True
+    assert comp.capabilities.batched is False

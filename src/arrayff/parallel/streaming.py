@@ -365,8 +365,8 @@ def iter_ordered_pool[T](
             )
             if not batch:
                 continue
+            pending -= len(batch)
             for value, ordinal, exc in batch:
-                pending -= 1
                 if exc is not None:
                     if on_error == "raise":
                         raise exc

@@ -416,6 +416,8 @@ class NequIP(ExternalPotential):
         self._neighbors = NeighborCache(self.skin)
         self._ase_calc: Any = None
         self._module: Any = None
+        self._has_builtin_forces: bool | None = None
+        self._has_builtin_stress: bool | None = None
 
         explicit_map = _normalize_type_map(
             species=species,
@@ -474,86 +476,241 @@ class NequIP(ExternalPotential):
         assert self._module is not None
         if stress and any(a.cell.rank != 3 for a in structures):
             raise ValueError("stress requires a fully periodic cell")
-        # NequIP's GraphModel (StressForceOutput / ForceOutput) computes
-        # forces and stress internally; avoid wrapping a second displacement.
+        # NequIP's GraphModel (StressForceOutput / ForceOutput / GradientOutput)
+        # computes forces (and optionally stress) internally; avoid wrapping a
+        # second displacement when the module already provides it, falling back
+        # cleanly when a ForceOutput/GradientOutput module has no built-in
+        # stress/virial head.
+        inner = getattr(self._module, "model", None)
+        mod_names = {
+            type(self._module).__name__,
+            type(inner).__name__ if inner is not None else "",
+        }
+        all_mods_fn: Any = getattr(self._module, "modules", None)
+        if all_mods_fn is not None:
+            for sub in all_mods_fn():
+                mod_names.add(type(sub).__name__)
         has_builtin_derivs = hasattr(self._module, "type_names") and (
-            hasattr(self._module, "model")
-            or type(self._module).__name__ in {
-                "GraphModel",
-                "ForceOutput",
-                "StressForceOutput",
-                "RecursiveScriptModule",
-            }
+            inner is not None
+            or bool(
+                mod_names
+                & {
+                    "GraphModel",
+                    "ForceOutput",
+                    "GradientOutput",
+                    "StressForceOutput",
+                    "RecursiveScriptModule",
+                }
+            )
         )
-        data, pos, displacement = atoms_to_atomic_data(
-            structures,
-            r_max=self.r_max,
-            type_map=self.type_map,
-            dtype=self._torch_dtype,
-            device=self._torch_device,
-            builder=self.builder,
-            cache=self._neighbors,
-            requires_grad_pos=(forces or stress) and not has_builtin_derivs,
-            with_displacement=stress and not has_builtin_derivs,
+        builtin_f = (
+            has_builtin_derivs
+            if self._has_builtin_forces is None
+            else self._has_builtin_forces
         )
-        out = self._module(data)
-        if TOTAL_ENERGY_KEY in out:
-            energy = out[TOTAL_ENERGY_KEY].reshape(len(structures))
-        elif PER_ATOM_ENERGY_KEY in out:
-            per_atom = out[PER_ATOM_ENERGY_KEY].reshape(-1)
-            energy = torch.zeros(
-                len(structures),
-                dtype=per_atom.dtype,
-                device=per_atom.device,
-            ).scatter_add(0, data[BATCH_KEY], per_atom)
+        if self._has_builtin_stress is not None:
+            builtin_s = self._has_builtin_stress
+        elif (
+            bool(mod_names & {"ForceOutput", "GradientOutput"})
+            and "StressForceOutput" not in mod_names
+        ):
+            builtin_s = False
         else:
-            raise KeyError(
-                f"NequIP module output must contain {TOTAL_ENERGY_KEY!r} or "
-                f"{PER_ATOM_ENERGY_KEY!r}, got {sorted(out)}"
+            builtin_s = has_builtin_derivs
+
+        def _invoke(
+            req_pos: bool,
+            with_disp: bool,
+            *,
+            retain_eval_grad: bool = False,
+            retain_all_non_norm: bool = False,
+        ):
+            d, p, disp = atoms_to_atomic_data(
+                structures,
+                r_max=self.r_max,
+                type_map=self.type_map,
+                dtype=self._torch_dtype,
+                device=self._torch_device,
+                builder=self.builder,
+                cache=self._neighbors,
+                requires_grad_pos=req_pos,
+                with_displacement=with_disp,
             )
-
-        result: dict[str, Any] = {"energy": energy}
-        if PER_ATOM_ENERGY_KEY in out:
-            result["energies"] = out[PER_ATOM_ENERGY_KEY].reshape(-1)
-
-        need_f = forces and FORCE_KEY not in out
-        need_s = stress and STRESS_KEY not in out and VIRIAL_KEY not in out
-        if forces and not need_f:
-            result["forces"] = out[FORCE_KEY]
-        if stress and not need_s:
-            if STRESS_KEY in out:
-                result["stress"] = out[STRESS_KEY].reshape(
-                    len(structures), 3, 3
+            saved_train: list[tuple[Any, bool]] = []
+            if (retain_eval_grad or retain_all_non_norm) and (
+                all_mods_fn is not None
+            ):
+                norm_drop = (
+                    torch.nn.modules.batchnorm._BatchNorm,
+                    torch.nn.modules.dropout._DropoutNd,
                 )
+                for sub in all_mods_fn():
+                    if getattr(sub, "training", True):
+                        continue
+                    sname = type(sub).__name__
+                    if retain_all_non_norm:
+                        if not isinstance(sub, norm_drop):
+                            saved_train.append((sub, False))
+                            sub.training = True
+                    elif sname in {"ForceOutput", "GradientOutput"}:
+                        saved_train.append((sub, False))
+                        sub.training = True
+            try:
+                return d, p, disp, self._module(d)
+            finally:
+                for sub, orig in saved_train:
+                    sub.training = orig
+
+        outer_grad = torch.is_grad_enabled()
+        need_grad_ctx = (not outer_grad) and (
+            forces or stress or has_builtin_derivs
+        )
+        ctx = torch.enable_grad() if need_grad_ctx else None
+        if ctx is not None:
+            ctx.__enter__()
+        try:
+            req_pos0 = (forces and not builtin_f) or (stress and not builtin_s)
+            with_disp0 = stress and not builtin_s
+            data, pos, displacement, out = _invoke(
+                req_pos0,
+                with_disp0,
+                retain_eval_grad=with_disp0 and has_builtin_derivs,
+            )
+            need_f = forces and FORCE_KEY not in out
+            need_s = (
+                stress and STRESS_KEY not in out and VIRIAL_KEY not in out
+            )
+            if (need_f and not pos.requires_grad) or (
+                need_s and displacement is None
+            ):
+                if need_f:
+                    self._has_builtin_forces = False
+                if need_s:
+                    self._has_builtin_stress = False
+                data, pos, displacement, out = _invoke(
+                    need_f or need_s,
+                    need_s,
+                    retain_eval_grad=need_s and has_builtin_derivs,
+                )
+            if TOTAL_ENERGY_KEY in out:
+                energy = out[TOTAL_ENERGY_KEY].reshape(len(structures))
+            elif PER_ATOM_ENERGY_KEY in out:
+                per_atom = out[PER_ATOM_ENERGY_KEY].reshape(-1)
+                energy = torch.zeros(
+                    len(structures),
+                    dtype=per_atom.dtype,
+                    device=per_atom.device,
+                ).scatter_add(0, data[BATCH_KEY], per_atom)
             else:
-                volumes = torch.abs(torch.linalg.det(data[CELL_KEY]))
-                result["stress"] = (
-                    -out[VIRIAL_KEY].reshape(len(structures), 3, 3)
-                    / volumes[:, None, None]
+                raise KeyError(
+                    f"NequIP module output must contain {TOTAL_ENERGY_KEY!r} "
+                    f"or {PER_ATOM_ENERGY_KEY!r}, got {sorted(out)}"
                 )
 
-        if need_f or need_s:
-            inputs = []
-            if need_f:
-                inputs.append(pos)
-            if need_s:
-                assert displacement is not None
-                inputs.append(displacement)
-            grads = list(
-                torch.autograd.grad(
-                    energy.sum(),
-                    inputs,
-                    create_graph=create_graph,
-                    retain_graph=create_graph,
-                )
+            result: dict[str, Any] = {"energy": energy}
+            if PER_ATOM_ENERGY_KEY in out:
+                result["energies"] = out[PER_ATOM_ENERGY_KEY].reshape(-1)
+
+            need_f = forces and FORCE_KEY not in out
+            need_s = (
+                stress and STRESS_KEY not in out and VIRIAL_KEY not in out
             )
-            if need_f:
-                result["forces"] = -grads.pop(0)
-            if need_s:
-                d_disp = grads.pop(0)
-                volumes = torch.abs(torch.linalg.det(data[CELL_KEY]))
-                result["stress"] = d_disp / volumes[:, None, None]
-        return result
+            if forces and not need_f:
+                f_out = out[FORCE_KEY]
+                result["forces"] = (
+                    f_out if (create_graph and outer_grad) else f_out.detach()
+                )
+            if stress and not need_s:
+                if STRESS_KEY in out:
+                    result["stress"] = out[STRESS_KEY].reshape(
+                        len(structures), 3, 3
+                    )
+                else:
+                    volumes = torch.abs(torch.linalg.det(data[CELL_KEY]))
+                    result["stress"] = (
+                        -out[VIRIAL_KEY].reshape(len(structures), 3, 3)
+                        / volumes[:, None, None]
+                    )
+
+            if need_f or need_s:
+                inputs = []
+                if need_f:
+                    inputs.append(pos)
+                if need_s:
+                    assert displacement is not None
+                    inputs.append(displacement)
+                eff_create = create_graph and outer_grad
+                try:
+                    raw_grads = list(
+                        torch.autograd.grad(
+                            energy.sum(),
+                            inputs,
+                            create_graph=eff_create,
+                            retain_graph=eff_create,
+                            allow_unused=True,
+                        )
+                    )
+                except RuntimeError as exc:
+                    msg = str(exc).lower()
+                    if (
+                        "saved tensors" not in msg
+                        and "second time" not in msg
+                    ):
+                        raise
+                    data, pos, displacement, out = _invoke(
+                        need_f or need_s,
+                        need_s,
+                        retain_all_non_norm=True,
+                    )
+                    if TOTAL_ENERGY_KEY in out:
+                        energy = out[TOTAL_ENERGY_KEY].reshape(len(structures))
+                    else:
+                        per_atom = out[PER_ATOM_ENERGY_KEY].reshape(-1)
+                        energy = torch.zeros(
+                            len(structures),
+                            dtype=per_atom.dtype,
+                            device=per_atom.device,
+                        ).scatter_add(0, data[BATCH_KEY], per_atom)
+                    result["energy"] = energy
+                    if forces and not need_f and FORCE_KEY in out:
+                        f_out = out[FORCE_KEY]
+                        result["forces"] = (
+                            f_out if eff_create else f_out.detach()
+                        )
+                    inputs = []
+                    if need_f:
+                        inputs.append(pos)
+                    if need_s:
+                        assert displacement is not None
+                        inputs.append(displacement)
+                    raw_grads = list(
+                        torch.autograd.grad(
+                            energy.sum(),
+                            inputs,
+                            create_graph=eff_create,
+                            retain_graph=eff_create,
+                            allow_unused=True,
+                        )
+                    )
+                grads = [
+                    torch.zeros_like(inp) if g is None else g
+                    for inp, g in zip(inputs, raw_grads, strict=True)
+                ]
+                if need_f:
+                    result["forces"] = -grads.pop(0)
+                if need_s:
+                    d_disp = grads.pop(0)
+                    volumes = torch.abs(torch.linalg.det(data[CELL_KEY]))
+                    result["stress"] = d_disp / volumes[:, None, None]
+            if not outer_grad:
+                result = {
+                    k: v.detach() if isinstance(v, torch.Tensor) else v
+                    for k, v in result.items()
+                }
+            return result
+        finally:
+            if ctx is not None:
+                ctx.__exit__(None, None, None)
 
     def evaluate(
         self,

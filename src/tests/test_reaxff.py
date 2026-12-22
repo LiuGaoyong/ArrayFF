@@ -754,3 +754,29 @@ def test_reaxff_cucho_cu_octahedron_matches_reference() -> None:
     assert e == pytest.approx(-36.132, abs=0.05)
     f_fd = pot.energy_and_forces(atoms, method="finite-difference")[1]
     np.testing.assert_allclose(f, f_fd, rtol=1e-5, atol=1e-5)
+
+
+def test_reaxff_skin_only_qeq_and_torch_element_map() -> None:
+    """ReaxFF QEq handles 0 active pairs inside a skin-only table without
+    int64 bincount crash, and ReaxFFTorch honors element_map consistently.
+    """
+    from ase import Atoms
+
+    # Distance 10.3 A > swb (10.0) but < swb + skin (10.5) -> skin-only table.
+    far = Atoms("OH", positions=[[0.0, 0.0, 0.0], [10.3, 0.0, 0.0]])
+    pot = ReaxFF("CuCHO.ff", skin=0.5, backend="numpy")
+    res = pot.evaluate(far, properties=("energy", "forces", "charges"))
+    assert np.isfinite(res["energy"])
+    assert np.all(np.isfinite(res["forces"]))
+    assert res["charges"].shape == (2,)
+
+    pytest.importorskip("torch")
+    from arrayff.models.reaxff._torch import ReaxFFTorch
+
+    # Map ffield Cu (29) -> atom Au (79) in ReaxFFTorch built for species=[29].
+    au2 = Atoms("Au2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    cu2 = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    mod = ReaxFFTorch(
+        "CuCHO.ff", species=[29], charges="none", element_map={29: 79}
+    )
+    assert mod.energy(au2) == pytest.approx(mod.energy(cu2), rel=1e-12)

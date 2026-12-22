@@ -371,15 +371,29 @@ class TorchModel(nn.Module):
         forces: bool,
         stress: bool,
         charges: bool,
+        *,
+        _allow_create_graph: bool = True,
     ) -> dict[str, torch.Tensor]:
         if stress and any(a.cell.rank != 3 for a in structures):
             raise ValueError("stress requires a fully periodic cell")
+        outer_grad = torch.is_grad_enabled()
         offsets = np.concatenate(([0], np.cumsum([len(a) for a in structures])))
         components = self.components
         needs_leaf = (forces or stress) and not all(
             hasattr(c, "forward_batch") or self._analytic(c, forces, stress)
             for c in components
         )
+        has_external = any(hasattr(c, "forward_batch") for c in components)
+        if not outer_grad and (needs_leaf or has_external):
+            with torch.enable_grad():
+                out = self._forward(
+                    structures,
+                    forces,
+                    stress,
+                    charges,
+                    _allow_create_graph=False,
+                )
+            return {k: v.detach() for k, v in out.items()}
         leaf: torch.Tensor | None = None
         if needs_leaf:
             pos = torch.as_tensor(
@@ -497,14 +511,23 @@ class TorchModel(nn.Module):
             inputs: list[torch.Tensor] = (
                 [leaf] if (forces and leaf is not None) else []
             ) + strains
-            gradients = list(
-                torch.autograd.grad(
-                    autodiff_total,
-                    inputs,
-                    create_graph=self.training,
-                    retain_graph=self.training,
+            if not autodiff_total.requires_grad:
+                gradients = [torch.zeros_like(inp) for inp in inputs]
+            else:
+                keep_graph = self.training and _allow_create_graph
+                raw_gradients = list(
+                    torch.autograd.grad(
+                        autodiff_total,
+                        inputs,
+                        create_graph=keep_graph,
+                        retain_graph=keep_graph,
+                        allow_unused=True,
+                    )
                 )
-            )
+                gradients = [
+                    torch.zeros_like(inp) if g is None else g
+                    for inp, g in zip(inputs, raw_gradients, strict=True)
+                ]
             if forces:
                 position_gradient = gradients.pop(0)
             for parts in strained:

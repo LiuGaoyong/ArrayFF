@@ -7,7 +7,7 @@ from typing import IO
 import ase.optimize
 import numpy as np
 from ase import Atoms
-from ase.calculators.calculator import Calculator
+from ase.calculators.calculator import Calculator, all_properties
 from ase.calculators.singlepoint import SinglePointCalculator as SPC
 from ase.mep.dimer import DimerTranslate, MinModeAtoms, MinModeTranslate
 from ase.mep.neb import NEB, DyNEB
@@ -22,11 +22,19 @@ except ImportError:
     BaseNEB = NEB
 
 _ERR_MSG = "Optimization failed because of infinite position."
+_UNSUPPORTED_OPTIMIZERS = {"ODE12r"}
 OPTIMIZE_METHODS: dict[str, type[Optimizer]] = {}
 for k in ase.optimize.__all__:
+    if k in _UNSUPPORTED_OPTIMIZERS:
+        continue
     v = getattr(ase.optimize, k)
     if isinstance(v, type) and issubclass(v, Optimizer):
         OPTIMIZE_METHODS[k] = v
+
+
+def _filter_spc_results(results: dict[str, object]) -> dict[str, object]:
+    """Keep only standard ASE properties accepted by SinglePointCalculator."""
+    return {k: v for k, v in results.items() if k in all_properties}
 
 
 #: A calculator, an arrayff potential spec (``"emt"``, ``"lj+qeq"``) or a
@@ -197,6 +205,10 @@ def call_optimization(
         if record_trajectory:
             optimizer.attach(record_every, interval=1)
         for converged in optimizer.irun(fmax=fmax, steps=max_steps):
+            if record_trajectory and optimizer.nsteps == 0:
+                # Ensure Step 0 is recorded even when append_trajectory=True
+                # on a non-empty file skips ASE's initial call_observers().
+                record()
             if is_band:
                 positions = np.concatenate(
                     [img.positions for img in atoms.images]  # type: ignore[union-attr]
@@ -237,7 +249,7 @@ def _trajectory_record(container: list[Atoms], object: Dynamics) -> None:
         assert isinstance(atoms0.calc, Calculator)
         d_atoms.get_potential_energy()
         target = atoms0.copy()
-        target.calc = SPC(target, **atoms0.calc.results)
+        target.calc = SPC(target, **_filter_spc_results(atoms0.calc.results))
         target.info["dimer_curvature"] = d_atoms.get_curvature()
         container.append(target)
     elif isinstance(object, Dynamics):
@@ -245,12 +257,16 @@ def _trajectory_record(container: list[Atoms], object: Dynamics) -> None:
             for atoms in object.atoms.images:
                 target = atoms.copy()
                 assert isinstance(atoms.calc, Calculator)
-                target.calc = SPC(target, **atoms.calc.results)
+                target.calc = SPC(
+                    target, **_filter_spc_results(atoms.calc.results)
+                )
                 container.append(target)
         else:
             target = object.atoms.copy()
             assert isinstance(object.atoms.calc, Calculator)
-            target.calc = SPC(target, **object.atoms.calc.results)
+            target.calc = SPC(
+                target, **_filter_spc_results(object.atoms.calc.results)
+            )
             container.append(target)
     else:
         raise ValueError(f"Unknown type {type(object)}.")

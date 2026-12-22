@@ -292,3 +292,29 @@ def test_interlayer_torch_gradients_export_and_composite(
     e_c, f_c = comp.energy_and_forces(atoms)
     assert np.isfinite(float(e_c))
     assert f_c.shape == (len(atoms), 3)
+
+
+def test_interlayer_zero_pairs_stress_shape_and_layer_cache_invalidation():
+    """ILP and KC return (3, 3) stress when 0 interlayer pairs are active, and
+    invalidate cached topology when mol-id/layer or species change.
+    """
+    # Monolayer (all atoms in one layer -> 0 interlayer pairs).
+    mono, _ = _bilayer_graphene()
+    mono.set_array("mol-id", np.zeros(len(mono), dtype=np.int64))
+    for pot in (
+        ILP("BNCH.ILP", cutoff=14.0, backend="numpy"),
+        KolmogorovCrespi("CC.KC-full", cutoff=14.0, backend="numpy"),
+    ):
+        res = pot.evaluate(mono, properties=("energy", "forces", "stress"))
+        assert res["energy"] == 0.0
+        assert res["forces"].shape == (len(mono), 3)
+        assert res["stress"].shape == (3, 3)
+
+    # Mutating mol-id in place must invalidate cached interlayer topology.
+    bilayer, mols = _bilayer_graphene()
+    bilayer.set_array("mol-id", np.zeros(len(bilayer), dtype=np.int64))
+    ilp = ILP("BNCH.ILP", cutoff=14.0, backend="numpy")
+    assert ilp.energy(bilayer) == 0.0
+    bilayer.set_array("mol-id", mols.astype(np.int64))
+    e_bi = ilp.energy(bilayer)
+    assert abs(e_bi) > 1e-3

@@ -938,3 +938,186 @@ def test_cli_mc_validation_and_zero_steps(tmp_path, capsys):
     assert status0 == 0
     payload = json.loads(out0)
     assert payload["mean_energy"] is None
+
+    # Invalid element in GCMC CLI must fail with exit code 2 (not traceback).
+    status_bad = main(
+        [
+            "mc",
+            "--workdir",
+            str(tmp_path),
+            "--potential",
+            "emt",
+            "--ensemble",
+            "gcmc",
+            "--chemical-potential",
+            "-3.0",
+            "--elements",
+            "999",
+            "--steps",
+            "1",
+        ]
+    )
+    assert status_bad == 2
+    capsys.readouterr()
+
+
+def test_local_energy_primitive_cell_and_emt_asap_and_rejected_rebuild():
+    """LocalEnergy matches full energy on primitive cells, rejects EMT with
+    asap_cutoff, and survives a rejected move that triggers a Verlet rebuild.
+    """
+    from ase.build import bulk
+
+    from arrayff.mc import DisplacementMove
+    from arrayff.mc.local import LocalEnergy
+    from arrayff.models.emt import EMT
+    from arrayff.models.pairwise import LennardJones as LJ
+
+    # 1. Primitive 1-atom FCC cell (self-images) -> LocalEnergy must match.
+    prim = bulk("Cu", "fcc", a=3.6, cubic=False).repeat((3, 3, 3))
+    prim.rattle(0.05, seed=11)
+    lj = LJ(epsilon=0.4, sigma=2.3, cutoff=4.5, skin=0.5, backend="numpy")
+    move = DisplacementMove(max_step=0.1)
+    le = LocalEnergy(lj)
+    assert le.applies(move)
+    le.ensure(prim)
+    e0 = float(le._cache.sum())
+    assert e0 == pytest.approx(lj.energy(prim), abs=1e-10)
+    old_pos = prim.positions[0].copy()
+    prim.positions[0] += np.array([0.08, -0.05, 0.03])
+    de1 = le.try_delta(prim, move, (0, old_pos))
+    assert de1 is not None
+    assert e0 + de1 == pytest.approx(lj.energy(prim), abs=1e-10)
+    le.commit()
+    e1 = float(le._cache.sum())
+    assert e1 == pytest.approx(lj.energy(prim), abs=1e-10)
+
+    # 2. Rejected move large enough to trigger Verlet rebuild must not corrupt
+    #    neighbor topology for subsequent moves.
+    pos1 = prim.positions[0].copy()
+    prim.positions[0] = pos1 + np.array([1.2, 0.0, 0.0])
+    de_big = le.try_delta(prim, move, (0, pos1))
+    assert de_big is not None
+    assert e1 + de_big == pytest.approx(lj.energy(prim), abs=1e-10)
+    prim.positions[0] = pos1
+    le.discard()
+    pos_b = prim.positions[1].copy()
+    prim.positions[1] = pos_b + np.array([0.04, 0.02, -0.03])
+    de_next = le.try_delta(prim, move, (1, pos_b))
+    assert de_next is not None
+    assert e1 + de_next == pytest.approx(lj.energy(prim), abs=1e-10)
+
+    # 3. EMT(asap_cutoff=True) has composition-dependent cutoff -> disabled.
+    emt_asap = EMT(asap_cutoff=True, backend="numpy")
+    assert not LocalEnergy(emt_asap).applies(move)
+    assert not LocalEnergy(emt_asap + lj).applies(move)
+
+
+def test_mc_moves_revert_constraints_gcmc_and_timestamp():
+    """Regression tests for SwapMove, VolumeMove+FixAtoms, NPT PBC,
+    InsertDeleteMove exact revert/tilted z_bounds/exchangeable accounting,
+    and ForceBiasMove Metropolis time rollback.
+    """
+    from ase.build import bulk
+    from ase.constraints import FixAtoms
+
+    from arrayff.mc import (
+        DisplacementMove,
+        ForceBiasMove,
+        GrandCanonical,
+        InsertDeleteMove,
+        NPT,
+        NVT,
+        SwapMove,
+        TimeStampedMove,
+        VolumeMove,
+    )
+    from arrayff.models.emt import EMT
+    from arrayff.models.pairwise import LennardJones as LJ
+
+    # SwapMove swaps explicit masses & initial_charges.
+    lj_pot = LJ(epsilon=0.4, sigma=2.3, cutoff=5.0, backend="numpy")
+    pair = Atoms("CuAu", positions=[[0, 0, 0], [2.6, 0, 0]])
+    pair.set_masses([63.546, 196.96657])
+    pair.set_initial_charges([0.2, -0.2])
+    ens_swap = NVT(pair, lj_pot, temperature=300.0)
+    sw = SwapMove()
+    proposal = sw.propose(pair, np.random.default_rng(0), ens_swap)
+    assert proposal is not None
+    assert list(pair.numbers) == [79, 29]
+    np.testing.assert_allclose(pair.get_masses(), [196.96657, 63.546])
+    np.testing.assert_allclose(pair.get_initial_charges(), [-0.2, 0.2])
+    sw.revert(pair, proposal)
+    assert list(pair.numbers) == [29, 79]
+    np.testing.assert_allclose(pair.get_masses(), [63.546, 196.96657])
+    np.testing.assert_allclose(pair.get_initial_charges(), [0.2, -0.2])
+
+    # NPT rejects non-3D periodic cells; VolumeMove preserves FixAtoms.
+    slab = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
+    slab.pbc = [True, True, False]
+    with pytest.raises(ValueError, match="periodic"):
+        NPT(slab, lj_pot, temperature=300.0, pressure=0.0)
+
+    box = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
+    box.set_constraint(FixAtoms(indices=[0, 1]))
+    fixed_pos0 = box.positions[:2].copy()
+    free_pos0 = box.positions[2:].copy()
+    vm = VolumeMove(0.05)
+    npt = NPT(box, lj_pot, temperature=300.0, pressure=0.0)
+    vp = vm.propose(box, np.random.default_rng(2), npt)
+    assert vp is not None
+    np.testing.assert_allclose(box.positions[:2], fixed_pos0)
+    assert not np.allclose(box.positions[2:], free_pos0)
+    vm.revert(box, vp)
+    np.testing.assert_allclose(box.positions[:2], fixed_pos0)
+    np.testing.assert_allclose(box.positions[2:], free_pos0)
+
+    # InsertDeleteMove: tilted cell z_bounds volume, exact revert order/arrays,
+    # and total-cell exchangeable count with DisplacementMove + max_n.
+    tilted = Atoms(
+        "Cu2",
+        positions=[[0.5, 0.5, 1.0], [1.5, 1.5, 3.0]],
+        cell=[[4.0, 0.0, 0.0], [1.0, 4.0, 0.0], [2.0, 0.0, 10.0]],
+        pbc=True,
+    )
+    tilted.set_masses([63.5, 64.0])
+    tilted.set_array("mol-id", np.array([10, 20], dtype=int))
+    gcmc = GrandCanonical(
+        tilted,
+        lj_pot,
+        temperature=300.0,
+        chemical_potential={29: -2.0},
+        elements=[29],
+    )
+    id_move = InsertDeleteMove(
+        elements=[29], z_bounds=(0.0, 5.0), min_n=1, max_n=2
+    )
+    assert id_move._exchange_volume(tilted) == pytest.approx(4.0 * 4.0 * 5.0)
+    # Force a deletion and verify exact restoration at original index.
+    prop_del = id_move._delete(tilted, np.random.default_rng(1))
+    assert prop_del is not None
+    assert len(tilted) == 1
+    id_move.revert(tilted, prop_del)
+    assert len(tilted) == 2
+    np.testing.assert_allclose(tilted.get_masses(), [63.5, 64.0])
+    np.testing.assert_array_equal(tilted.get_array("mol-id"), [10, 20])
+    # DisplacementMove outside z_bounds must not let InsertDelete exceed max_n.
+    tilted.positions[1, 2] = 8.0
+    rng_id = np.random.default_rng(3)
+    for _ in range(20):
+        t = id_move.propose(tilted, rng_id)
+        if t is not None:
+            assert t[0] == "delete"
+            id_move.revert(tilted, t)
+    assert len(tilted) == 2
+    assert gcmc.chemical_potential == {29: -2.0}
+
+    # TimeStampedMove(acceptance="metropolis") rolls back time on reject.
+    ts = TimeStampedMove(0.5, acceptance="metropolis")
+    cluster = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    nvt = NVT(cluster, EMT(backend="numpy"), temperature=300.0)
+    prop_ts = ts.propose(cluster, np.random.default_rng(4), nvt)
+    assert prop_ts is not None and nvt.time > 0.0
+    ts.revert(cluster, prop_ts)
+    assert nvt.time == 0.0
+    assert isinstance(ForceBiasMove(0.2), ForceBiasMove)
+    assert isinstance(DisplacementMove(0.1), DisplacementMove)

@@ -283,7 +283,8 @@ def do(fn: str, *args: Any, like: Any = None, **kwargs: Any) -> Any:
     """
     if like is None and args:
         first = args[0]
-        if type(first) is np.ndarray and len(args) == 1:
+        kw_plain = (not kwargs) or all(_is_plain(v) for v in kwargs.values())
+        if type(first) is np.ndarray and len(args) == 1 and kw_plain:
             impl = _NUMPY_FUNCS.get(fn)
             if impl is None:
                 register_autograd_alias()
@@ -294,7 +295,7 @@ def do(fn: str, *args: Any, like: Any = None, **kwargs: Any) -> Any:
             first = args[1]
         elif type(first) in (list, tuple) and first:
             first = first[0]
-        if type(first) is np.ndarray:
+        if type(first) is np.ndarray and kw_plain:
             plain = True
             for arg in args:
                 if not _is_plain(arg):
@@ -322,7 +323,11 @@ def do(fn: str, *args: Any, like: Any = None, **kwargs: Any) -> Any:
                 _TORCH_FUNCS[fn] = impl
             return impl(*args, **kwargs)
     elif like is not None and fn in _LIKE_CREATION:
-        if type(like) is np.ndarray:
+        if (
+            type(like) is np.ndarray
+            and all(_is_plain(a) for a in args)
+            and ((not kwargs) or all(_is_plain(v) for v in kwargs.values()))
+        ):
             impl = _DO_CACHE.get(("numpy", fn))
             if impl is None:
                 register_autograd_alias()
@@ -348,11 +353,31 @@ def do(fn: str, *args: Any, like: Any = None, **kwargs: Any) -> Any:
     register_autograd_alias()
     if (
         like is None
-        and not all(_is_plain(arg) for arg in args)
-        and _contains_autograd(args)
+        and (
+            (
+                not all(_is_plain(arg) for arg in args)
+                and _contains_autograd(args)
+            )
+            or (
+                kwargs
+                and not all(_is_plain(v) for v in kwargs.values())
+                and _contains_autograd(tuple(kwargs.values()))
+            )
+        )
     ):
         # Autograd table/index arrays are plain numpy arrays; force the
         # dispatch backend when the first argument is one of those tables.
+        like = "autograd"
+    elif (
+        like is not None
+        and type(like) is np.ndarray
+        and (
+            _contains_autograd(args)
+            or (kwargs and _contains_autograd(tuple(kwargs.values())))
+        )
+    ):
+        if fn in _LIKE_CREATION and "dtype" not in kwargs:
+            kwargs = {**kwargs, "dtype": like.dtype}
         like = "autograd"
     if ar is not None:
         # Let autoray's own ``do`` handle dispatch: for creation functions
@@ -463,6 +488,8 @@ def _numpy_segment_sum(
     if data.dtype.kind != "f" or len(data) == 0 or num_segments == 0:
         out = np.zeros((num_segments,) + data.shape[1:], dtype=data.dtype)
         if len(data) > 0:
+            if int(segment_ids.min()) < 0:
+                raise ValueError("segment_ids must be non-negative")
             np.add.at(out, segment_ids, data)
         return out
     flat = data.reshape(len(data), -1)
@@ -647,6 +674,9 @@ def active_indices(mask: Any, *, keep_empty: bool = False) -> Any | None:
     fast path do not drop downstream ``nn.Parameter`` tensors from the graph.
     """
     if type(mask) is np.ndarray:
+        ag_tracer = sys.modules.get("autograd.tracer")
+        if ag_tracer is not None and ag_tracer.trace_stack.top >= 0:
+            return None
         return np.flatnonzero(mask)
     tensor = _torch_tensor()
     if tensor is not None and isinstance(mask, tensor):
@@ -658,7 +688,7 @@ def active_indices(mask: Any, *, keep_empty: bool = False) -> Any | None:
             return None
         if torch._C._functorch.is_functorch_wrapped_tensor(mask):
             return None
-        idx = torch.nonzero(mask, as_tuple=True)[0]
+        idx = torch.nonzero(mask.reshape(-1), as_tuple=True)[0]
         if not keep_empty and idx.numel() == 0 and torch.is_grad_enabled():
             return None
         return idx

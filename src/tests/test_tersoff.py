@@ -152,3 +152,115 @@ def test_tersoff_torch_gradients_and_export(tmp_path: pathlib.Path) -> None:
         float(mod.energy_tensor(atoms).detach().item()),
         atol=1e-9,
     )
+
+
+def test_tersoff_d0_modc_and_export_suffixes(tmp_path):
+    """D=0 (SiC_1990.tersoff) is NaN/warning-free; Si.tersoff.modc parses 21
+    tokens with c0 + alpha^m; directory export picks variant-specific suffix.
+    """
+    from ase import Atoms
+    from ase.build import bulk
+
+    sic = _rattled_sic()
+    t90 = Tersoff("SiC_1990.tersoff", backend="numpy")
+    e90, f90 = t90.energy_and_forces(sic)
+    assert np.isfinite(e90) and np.all(np.isfinite(f90))
+
+    si = bulk("Si", "diamond", a=5.43, cubic=True)
+    si.rattle(0.08, seed=6)
+    tmc = Tersoff("Si.tersoff.modc", backend="numpy")
+    assert tmc.variant == "modc"
+    emc, fmc = tmc.energy_and_forces(si)
+    fmc_fd = tmc.energy_and_forces(si, method="finite-difference")[1]
+    assert np.isfinite(emc)
+    np.testing.assert_allclose(fmc, fmc_fd, atol=1e-6)
+
+    # Transition-zone dimer (r = R -> fc = 0.5, dfc != 0) checks dfc * c0.
+    si2 = Atoms(
+        "Si2",
+        positions=[[5.0, 5.0, 5.0], [5.0 + 2.87478837, 5.0, 5.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+    )
+    _, f2 = tmc.energy_and_forces(si2)
+    f2_fd = tmc.energy_and_forces(si2, method="finite-difference")[1]
+    np.testing.assert_allclose(f2, f2_fd, atol=1e-6)
+
+    # Directory export preserves .tersoff.mod / .tersoff.modc / .tersoff.zbl.
+    for fname, expected_suffix in (
+        ("Si.tersoff.mod", ".tersoff.mod"),
+        ("Si.tersoff.modc", ".tersoff.modc"),
+        ("SiC.tersoff.zbl", ".tersoff.zbl"),
+    ):
+        pot = Tersoff(fname, backend="numpy")
+        sub = tmp_path / fname.replace(".", "_")
+        sub.mkdir()
+        written = export(pot, sub)
+        assert len(written) == 1
+        assert written[0].name.endswith(expected_suffix)
+        reloaded = Tersoff(written[0], backend="numpy")
+        assert reloaded.variant == pot.variant
+        probe = sic if "SiC" in fname else si
+        assert reloaded.energy(probe) == pytest.approx(
+            pot.energy(probe), abs=1e-10
+        )
+
+    # Non-unit beta in tersoff/mod/c must enter b_ij = (1 + (beta*zeta)^eta)^q,
+    # and _infer_variant recognizes .mod/.modc/+tersoff.mod filenames.
+    import dataclasses as dc
+    from arrayff.io.tersoff import (
+        TersoffParameters,
+        read_tersoff,
+        write_tersoff,
+    )
+
+    orig_p = tmc.potential_params
+    e0 = orig_p.entry("Si", "Si", "Si")
+    p_beta2 = TersoffParameters(
+        entries={("Si", "Si", "Si"): dc.replace(e0, beta=2.0)},
+        elements=("Si",),
+        variant="modc",
+    )
+    tmc_b2 = Tersoff(p_beta2, backend="numpy")
+    e_b2, f_b2 = tmc_b2.energy_and_forces(si)
+    assert abs(e_b2 - emc) > 0.1
+    f_b2_fd = tmc_b2.energy_and_forces(si, method="finite-difference")[1]
+    np.testing.assert_allclose(f_b2, f_b2_fd, atol=1e-6)
+    p_short = tmp_path / "custom.modc"
+    write_tersoff(p_beta2, p_short)
+    assert read_tersoff(p_short).variant == "modc"
+    p_plus = tmp_path / "Si.streitz+tersoff.mod"
+    write_tersoff(Tersoff("Si.tersoff.mod").potential_params, p_plus)
+    assert read_tersoff(p_plus).variant == "mod"
+
+
+def test_tersoff_d0_and_modc_match_lammps():
+    from ase.build import bulk
+    from _lammps_snapshot import require_lammps, run_lammps_single_point
+    from arrayff.data import resolve_potential
+
+    cmd = require_lammps(pair_styles=("tersoff", "tersoff/mod/c"))
+    sic = _rattled_sic()
+    p90 = resolve_potential("SiC_1990.tersoff", "tersoff")
+    e90, f90 = Tersoff(p90, backend="numpy").energy_and_forces(sic)
+    pe90, fl90, _ = run_lammps_single_point(
+        cmd,
+        sic,
+        f"pair_style tersoff\npair_coeff * * {p90} Si C",
+        specorder=["Si", "C"],
+    )
+    assert np.isclose(e90, pe90, atol=1e-10)
+    assert np.allclose(f90, fl90, atol=1e-10)
+
+    si = bulk("Si", "diamond", a=5.43, cubic=True)
+    si.rattle(0.08, seed=6)
+    pmc = resolve_potential("Si.tersoff.modc", "tersoff")
+    emc, fmc = Tersoff(pmc, backend="numpy").energy_and_forces(si)
+    pemc, flmc, _ = run_lammps_single_point(
+        cmd,
+        si,
+        f"pair_style tersoff/mod/c\npair_coeff * * {pmc} Si",
+        specorder=["Si"],
+    )
+    assert np.isclose(emc, pemc, atol=1e-10)
+    assert np.allclose(fmc, flmc, atol=1e-10)

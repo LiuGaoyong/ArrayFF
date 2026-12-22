@@ -299,3 +299,83 @@ def test_nequip_matches_official_ase_calculator():
             float(ref.get_potential_energy()), abs=1e-10
         )
         np.testing.assert_allclose(f_aff, ref.get_forces(), atol=1e-10)
+
+
+def test_nequip_force_output_stress_fallback_and_eval_metrics():
+    """ForceOutput-like NequIP modules lacking built-in stress still compute
+    stress cleanly via strain displacement, and evaluate_model keeps grad
+    enabled when evaluating external forward_batch components with energy-only
+    loss weights.
+    """
+    torch = pytest.importorskip("torch")
+    from arrayff.interfaces.torch import TorchModel
+    from arrayff.models.external.nequip import (
+        EDGE_CELL_SHIFT_KEY,
+        EDGE_INDEX_KEY,
+        FORCE_KEY,
+        NequIP,
+        POSITIONS_KEY,
+        TOTAL_ENERGY_KEY,
+    )
+    from arrayff.train.data import Reference
+    from arrayff.train.metrics import evaluate_model
+
+    class ForceOutput(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.type_names = ["Si"]
+            self.scale = torch.nn.Parameter(torch.tensor(0.05))
+
+        def forward(self, data: dict) -> dict:
+            pos = data[POSITIONS_KEY]
+            if not pos.requires_grad:
+                pos = pos.requires_grad_(True)
+            edge = data[EDGE_INDEX_KEY]
+            shift = data[EDGE_CELL_SHIFT_KEY]
+            cell = data["cell"][data["batch"][edge[0]]]
+            vec = (
+                pos[edge[1]]
+                - pos[edge[0]]
+                + torch.einsum("ei,eij->ej", shift, cell)
+            )
+            r2 = (vec * vec).sum(dim=-1)
+            e = self.scale * 0.5 * r2.sum()
+            (g_pos,) = torch.autograd.grad(
+                e,
+                pos,
+                create_graph=self.training,
+                retain_graph=self.training,
+            )
+            return {TOTAL_ENERGY_KEY: e.reshape(1, 1), FORCE_KEY: -g_pos}
+
+    atoms = _si_crystal(seed=9)
+    # Test eval() mode where real NequIP sets retain_graph=self.training.
+    mod_eval = ForceOutput().eval()
+    pot = NequIP(mod_eval, r_max=3.0, species=[14])
+    res = pot.evaluate(atoms, properties=("energy", "forces", "stress"))
+    assert not mod_eval.training  # training flag strictly restored
+    assert np.isfinite(res["energy"])
+    assert res["forces"].shape == (len(atoms), 3)
+    assert res["stress"].shape == (3, 3)
+    assert np.all(np.isfinite(res["stress"]))
+    stress_fd = pot.stress(atoms, method="finite-difference")
+    np.testing.assert_allclose(res["stress"], stress_fd, atol=1e-5)
+
+    # evaluate_model with energy-only AND with stress loss in eval() mode!
+    tm = TorchModel(
+        "nequip", species=[14], nequip={"model": ForceOutput(), "r_max": 3.0}
+    )
+    ref = Reference(
+        atoms=atoms,
+        energy=float(res["energy"]),
+        forces=res["forces"],
+        stress=res["stress"],
+    )
+    metrics = evaluate_model(
+        tm, [ref], {"energy": 1.0, "forces": 0.0, "stress": 0.0}, batch_size=1
+    )
+    assert metrics["energy_mae"] == pytest.approx(0.0, abs=1e-10)
+    metrics_s = evaluate_model(
+        tm, [ref], {"energy": 1.0, "forces": 1.0, "stress": 1.0}, batch_size=1
+    )
+    assert metrics_s["stress_mae"] == pytest.approx(0.0, abs=1e-10)

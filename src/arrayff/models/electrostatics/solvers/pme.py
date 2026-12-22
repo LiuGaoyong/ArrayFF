@@ -51,7 +51,7 @@ class PMELattice(ReciprocalLattice):
     """Reciprocal mesh metadata for one SPME evaluation.
 
     ``kvectors`` holds the integer frequency grid ``(Mx, My, Mz, 3)`` (as
-    floats) for ``rfftn``; ``b_mod`` holds ``1 / |b_x|^2 |b_y|^2 |b_z|^2``
+    floats) for ``rfftn``; ``b_mod`` holds ``|b_x|^2 |b_y|^2 |b_z|^2``
     and ``rfft_mult`` holds the Hermitian multiplicity (1 or 2) along ``Mz``.
     """
 
@@ -197,6 +197,7 @@ class PMESolver(CoulombSolver):
         return PMELattice(
             kvectors=kvectors,
             alpha=setup.alpha,
+            cutoff=setup.cutoff,
             mesh=setup.mesh,
             b_mod=b_mod,
             rfft_mult=mult,
@@ -212,12 +213,20 @@ class PMESolver(CoulombSolver):
         rest, d_rest = kernel.remainder(
             r, si, sj, params, with_derivative=with_derivative
         )
+        val = phi + rest
+        rc = getattr(nbrs.reciprocal, "cutoff", None)
+        inside = r <= rc if rc is not None else None
+        if inside is not None:
+            val = do("where", inside, val, 0.0)
         if not with_derivative:
-            return phi + rest, None
+            return val, None
         dphi = -2.0 * alpha / _SQRT_PI * do(
             "exp", -((alpha * r) ** 2)
         ) / r - erfc / (r * r)
-        return phi + rest, dphi + d_rest
+        dval = dphi + d_rest
+        if inside is not None:
+            dval = do("where", inside, dval, 0.0)
+        return val, dval
 
     def _structure(self, system: System, nbrs: Any) -> tuple[Any, ...]:
         if system.n_graphs != 1:

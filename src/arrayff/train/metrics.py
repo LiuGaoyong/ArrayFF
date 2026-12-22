@@ -64,12 +64,14 @@ def evaluate_model(
     loss_total, count = 0.0, 0
     want_f = float(active_weights.get("forces", 0.0)) > 0.0
     want_s = float(active_weights.get("stress", 0.0)) > 0.0
-    needs_grad = (want_f or want_s) and not all(
-        (
-            not hasattr(c, "forward_batch")
-            and model._analytic(c, want_f, want_s)
+    has_external_batch = any(
+        hasattr(c, "forward_batch") for c in model.components
+    )
+    needs_grad = has_external_batch or (
+        (want_f or want_s)
+        and not all(
+            model._analytic(c, want_f, want_s) for c in model.components
         )
-        for c in model.components
     )
     grad_ctx = torch.enable_grad if needs_grad else torch.no_grad
     ctx = ema.average_parameters(model) if ema is not None else nullcontext()

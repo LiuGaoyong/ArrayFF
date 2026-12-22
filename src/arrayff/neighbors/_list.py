@@ -6,7 +6,6 @@ import numpy as np
 from ase.atoms import Atoms
 from ase.cell import Cell
 from ase.geometry import minkowski_reduce
-from ase.neighborlist import _calc_expansion as __ase_calc_expansion
 from ase.neighborlist import build_neighbor_list as __build_neighbor_list_ase
 from ase.neighborlist import neighbor_list as _ase_neighbor_list_3loop
 from numpy.typing import ArrayLike
@@ -24,17 +23,34 @@ __all__ = [
 _VESIN_AVAILABLE: bool | None = None
 
 
+def _normalize_pbc_for_cell(
+    cell_arr: np.ndarray, pbc: ArrayLike | None
+) -> np.ndarray:
+    """Normalize scalar or 3-element ``pbc`` and mask out zero cell vectors."""
+    nonzero = np.linalg.norm(cell_arr, axis=1) > 0.0
+    if pbc is None:
+        return nonzero
+    if isinstance(pbc, bool | np.bool_):
+        return np.full(3, bool(pbc), dtype=bool) & nonzero
+    pbc_arr = np.asarray(pbc, dtype=bool)
+    if pbc_arr.ndim == 0:
+        return np.full(3, bool(pbc_arr), dtype=bool) & nonzero
+    return pbc_arr.reshape(3) & nonzero
+
+
 def resolve_builder(
     backend: str,
     *,
     a: Atoms | None = None,
     indices: ArrayLike | None = None,
+    self_interaction: bool = False,
+    cutoff: float = 1.0,
 ) -> str:
     """Resolve ``"auto"`` to ``"vesin"`` when supported, else ``"scipy"``."""
     global _VESIN_AVAILABLE
     if backend != "auto":
         return backend
-    if indices is not None:
+    if indices is not None or self_interaction or float(cutoff) <= 0.0:
         return "scipy"
     if _VESIN_AVAILABLE is None:
         _VESIN_AVAILABLE = is_available("vesin")
@@ -162,9 +178,7 @@ def _tree_get_distance_pairs(
     if not isinstance(cell, Cell):
         cell = Cell.new(cell=cell)
     cell_arr = np.asarray(cell, dtype=float)
-    if pbc is None:
-        pbc = np.linalg.norm(cell_arr, axis=1) > 0.0
-    pbc = np.asarray(pbc, dtype=bool)
+    pbc = _normalize_pbc_for_cell(cell_arr, pbc)
     p1 = np.asarray(p1, dtype=float)
     p2_arr = p1 if p2 is None else np.asarray(p2, dtype=float)
     if len(p1) == 0 or len(p2_arr) == 0:
@@ -213,7 +227,14 @@ def _tree_get_distance_pairs(
     p2_wrapped = p2 + offset2 @ rcell
     # Enumerate periodic images of p1, keeping only atoms whose fractional
     # coordinates lie within the ghost-layer margin of [0, 1)^3.
-    n = __ase_calc_expansion(rcell, pbc, max_distance / 2)
+    # Use 1 + floor(cutoff * ||inv_rcell_col||) so exact boundary distances
+    # (cutoff == k * L) with points rounding onto frac == 1.0 are never missed.
+    n = (
+        1
+        + np.floor(
+            float(max_distance) * np.linalg.norm(inv_rcell, axis=0) + 1e-9
+        )
+    ).astype(int)
     nrange3 = [
         range(-int(i), int(i) + 1) if pbc[a] else range(1)
         for a, i in enumerate(n)
@@ -285,6 +306,7 @@ def _pymatgen_get_distance_pairs(
     return_distance: bool = True,
     pbc: np.ndarray | None = None,
     self_interaction: bool = False,
+    same_set: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     if not isinstance(cell, Cell):
         cell = Cell.new(cell=cell)
@@ -299,14 +321,23 @@ def _pymatgen_get_distance_pairs(
         raise ValueError("p1 and p2 must have shape (N, 3)")
     l1, l2 = p1.shape[0], p2.shape[0]
     max_distance = float(max_distance)
-    if max_distance <= 0.0:
-        raise ValueError(f"max_distance must be positive, got {max_distance}")
-    if pbc is None:
-        pbc = np.linalg.norm(np.asarray(cell, dtype=float), axis=1) > 0.0
-    pbc = np.asarray(pbc, dtype=bool)
+    if max_distance < 0.0:
+        raise ValueError(
+            f"max_distance must be non-negative, got {max_distance}"
+        )
+    cell_arr = np.asarray(cell, dtype=float)
+    pbc = _normalize_pbc_for_cell(cell_arr, pbc)
+    if l1 == 0 or l2 == 0:
+        empty_i = np.empty(0, dtype=int)
+        return (
+            empty_i,
+            empty_i,
+            np.empty((0, 3), dtype=int),
+            np.empty(0, dtype=float) if return_distance else None,
+        )
 
-    if not pbc.any():
-        return _tree_get_distance_pairs(
+    if not pbc.any() or max_distance == 0.0:
+        source, target, shift, dist = _tree_get_distance_pairs(
             p1=p1,
             p2=p2,
             cell=cell,
@@ -314,13 +345,28 @@ def _pymatgen_get_distance_pairs(
             return_distance=return_distance,
             pbc=pbc,
         )
+        # Match find_points_in_spheres sign convention:
+        # D = p1[source] - p2[target] - shift @ cell (distance_pairs swaps
+        # p1/p2 so D = p2[j] - p1[i] + S @ cell).
+        shift = -shift
+        if not self_interaction and same_set and len(source) > 0:
+            zero_s = (
+                (shift[:, 0] == 0) & (shift[:, 1] == 0) & (shift[:, 2] == 0)
+            )
+            keep = ~((source == target) & zero_s)
+            source = source[keep]
+            target = target[keep]
+            shift = shift[keep]
+            if dist is not None:
+                dist = dist[keep]
+        return source, target, shift, dist
     if not pbc.all():
         work_lattice = _mixed_pbc_aux_cell(
-            p1, p2, np.asarray(cell, dtype=float), pbc, max_distance
+            p1, p2, cell_arr, pbc, max_distance
         )
         work_pbc = np.array([1, 1, 1], dtype=np.int64)
     else:
-        work_lattice = np.asarray(cell, dtype=float)
+        work_lattice = cell_arr
         work_pbc = np.ascontiguousarray(pbc, dtype=np.int64)
     try:
         import pymatgen  # type: ignore  # noqa: F401
@@ -356,19 +402,20 @@ def _pymatgen_get_distance_pairs(
     assert shift.shape == (len(source), 3), "Impossible"
     if len(source) > 0:
         assert source.max() < l1 and target.max() < l2
-    if self_interaction:
+    if self_interaction or not same_set or len(source) == 0:
         return (
             source,
             target,
-            shift if cell.rank != 0 else None,  # type: ignore
+            shift if cell.rank != 0 else np.zeros((len(source), 3), dtype=int),
             distance if return_distance else None,
         )
-    self_pair = (source == target) & (distance <= 1e-5)
+    zero_s = (shift[:, 0] == 0) & (shift[:, 1] == 0) & (shift[:, 2] == 0)
+    self_pair = (source == target) & zero_s
     cond = np.logical_not(self_pair)  # exclude self pair
     return (
         source[cond],
         target[cond],
-        shift[cond] if cell.rank != 0 else None,  # type: ignore
+        shift[cond] if cell.rank != 0 else np.zeros((int(cond.sum()), 3), int),
         distance[cond] if return_distance else None,
     )
 
@@ -432,9 +479,7 @@ def distance_pairs(
     if p1.shape[1] != 3 or p2.shape[1] != 3:
         raise ValueError("p1 and p2 must have shape (N, 3)")
     cell = Cell.new(cell)
-    if pbc is None:
-        pbc = np.linalg.norm(np.asarray(cell, dtype=float), axis=1) > 0.0
-    pbc = np.asarray(pbc, dtype=bool)
+    pbc = _normalize_pbc_for_cell(np.asarray(cell, dtype=float), pbc)
     if pbc.any() and not np.isfinite(cutoff):
         raise ValueError("cutoff must be finite for a periodic cell")
 
@@ -448,23 +493,16 @@ def distance_pairs(
             pbc=pbc,
             query=_QUERIES[backend.lower()],
         )
-        if not self_interaction and len(i) > 0:
+        if not self_interaction and same_set and len(i) > 0:
             zero_s = (S[:, 0] == 0) & (S[:, 1] == 0) & (S[:, 2] == 0)
             self_cand = (i == j) & zero_s
             if np.any(self_cand):
-                if not same_set:
-                    cand_idx = np.flatnonzero(self_cand)
-                    diff = p2[j[cand_idx]] - p1[i[cand_idx]]
-                    near0 = np.einsum("ij,ij->i", diff, diff) <= 1e-10
-                    self_cand = np.zeros(len(i), dtype=bool)
-                    self_cand[cand_idx[near0]] = True
-                if np.any(self_cand):
-                    keep = ~self_cand
-                    i = i[keep]
-                    j = j[keep]
-                    S = S[keep]
-                    if d is not None:
-                        d = d[keep]
+                keep = ~self_cand
+                i = i[keep]
+                j = j[keep]
+                S = S[keep]
+                if d is not None:
+                    d = d[keep]
     elif backend.lower() in ("pmg", "pymatgen"):
         j, i, S, d = _pymatgen_get_distance_pairs(
             p1=p2,
@@ -474,6 +512,7 @@ def distance_pairs(
             return_distance=bool("d" in quantities),
             pbc=pbc,
             self_interaction=self_interaction,
+            same_set=same_set,
         )
         # Swap i-j & p1-p2 for that the result match:
         #       D = p2[j] - p1[i] + S @ a.cell
@@ -542,6 +581,7 @@ def _matscipy_neighbor_list(
     quantities: str,
     a: Atoms,
     cutoff: float,
+    self_interaction: bool = False,
 ) -> tuple[np.ndarray, ...]:
     try:
         from matscipy.neighbours import (  # type: ignore
@@ -552,24 +592,47 @@ def _matscipy_neighbor_list(
             "matscipy is required for builder='matscipy'; "
             "install it with `pip install arrayff[builders]`"
         ) from exc
-    if a.cell.rank != 0:
-        return tuple(
+    cell_arr = np.asarray(a.cell.array, dtype=float)
+    pbc = _normalize_pbc_for_cell(cell_arr, a.pbc)
+    target_atoms: Atoms | None = None
+    if pbc.all() and a.cell.rank == 3:
+        target_atoms = a
+    elif pbc.any() and not pbc.all():
+        target_atoms = _mixed_pbc_aux_atoms(a, float(cutoff))
+    if target_atoms is not None and float(cutoff) > 0.0:
+        res = list(
             _matscipy_neighbour_list(
                 quantities=quantities,
                 cutoff=cutoff,
-                atoms=a,
+                atoms=target_atoms,
             )
         )
-    else:
-        return distance_pairs(
-            quantities,
-            p1=a.positions,
-            p2=a.positions,
-            cutoff=float(cutoff),
-            backend="scipy",
-            cell=None,
-            pbc=a.pbc,
-        )
+        if self_interaction and len(a) > 0:
+            n_atoms = len(a)
+            self_idx = np.arange(n_atoms, dtype=int)
+            zero_s = np.zeros((n_atoms, 3), dtype=int)
+            zero_d = np.zeros(n_atoms, dtype=float)
+            zero_v = np.zeros((n_atoms, 3), dtype=float)
+            for k, q in enumerate(quantities):
+                if q in ("i", "j"):
+                    res[k] = np.concatenate([res[k], self_idx])
+                elif q == "S":
+                    res[k] = np.concatenate([res[k], zero_s], axis=0)
+                elif q == "d":
+                    res[k] = np.concatenate([res[k], zero_d])
+                elif q == "D":
+                    res[k] = np.concatenate([res[k], zero_v], axis=0)
+        return tuple(res)
+    return distance_pairs(
+        quantities,
+        p1=a.positions,
+        p2=a.positions,
+        cutoff=float(cutoff),
+        backend="scipy",
+        cell=a.cell if pbc.any() else None,
+        pbc=pbc,
+        self_interaction=self_interaction,
+    )
 
 
 #############################################################
@@ -582,8 +645,8 @@ def _mixed_pbc_aux_atoms(a: Atoms, cutoff: float) -> Atoms | None:
     returned shift along a non-periodic axis is guaranteed zero).  Returns
     ``None`` when the periodic lattice vectors are rank-deficient.
     """
-    pbc = np.asarray(a.pbc, dtype=bool)
     cell = np.asarray(a.cell.array, dtype=float)
+    pbc = _normalize_pbc_for_cell(cell, a.pbc)
     per_axes = np.flatnonzero(pbc)
     open_axes = np.flatnonzero(~pbc)
     basis = cell[per_axes]
@@ -765,11 +828,17 @@ def neighbor_list(
         raise ValueError("indices is only supported with bothways=True")
 
     requested_backend = str(backend)
-    backend = resolve_builder(requested_backend, a=a, indices=indices)
+    backend = resolve_builder(
+        requested_backend,
+        a=a,
+        indices=indices,
+        self_interaction=self_interaction,
+        cutoff=float(cutoff),
+    )
     msg = "The {} backend is not supported for non-empty indices."
     if backend == "ase_kdtree":
-        return _ase_neighbor_list_kdtree(
-            quantities=old_quantities,
+        result = _ase_neighbor_list_kdtree(
+            quantities=quantities,
             a=a,
             cutoff=float(cutoff),
             indices=indices,
@@ -777,6 +846,15 @@ def neighbor_list(
             bothways=bothways,
             sorted=sorted,
         )
+        if sorted:
+            dct = {k: result[idx_k] for idx_k, k in enumerate(quantities)}
+            i, j, (Sx, Sy, Sz) = dct["i"], dct["j"], dct["S"].T
+            if len(i) > 0:
+                order: np.ndarray = np.lexsort((Sx, Sy, Sz, j, i))
+                dct = {k: v[order] for k, v in dct.items()}
+            return tuple(dct[k] for k in old_quantities)
+        dct = {k: result[idx_k] for idx_k, k in enumerate(quantities)}
+        return tuple(dct[k] for k in old_quantities)
     elif backend == "ase_3loop":
         if indices is not None:
             raise ValueError(msg.format(backend))
@@ -788,17 +866,19 @@ def neighbor_list(
             max_nbins=int(max_nbins),
         )  # type: ignore
     elif backend in ("scipy", "sklearn", "pmg", "pymatgen"):
-        pbc = np.asarray(a.pbc, dtype=bool)
+        pbc = _normalize_pbc_for_cell(
+            np.asarray(a.cell.array, dtype=float), a.pbc
+        )
         if pbc.any() and not pbc.all():
-            if indices is not None:
-                raise ValueError(
-                    "mixed pbc with indices is only supported by "
-                    "backend='ase_kdtree'"
-                )
             aux = _mixed_pbc_aux_atoms(a, float(cutoff))
             if aux is not None:
                 use_vesin = False
-                if requested_backend == "auto":
+                if (
+                    requested_backend == "auto"
+                    and indices is None
+                    and not self_interaction
+                    and float(cutoff) > 0.0
+                ):
                     global _VESIN_AVAILABLE
                     if _VESIN_AVAILABLE is None:
                         _VESIN_AVAILABLE = is_available("vesin")
@@ -812,16 +892,34 @@ def neighbor_list(
                         max_nbins=int(max_nbins),
                     )
                 else:
+                    selected = indices
+                    p1 = (
+                        aux.positions
+                        if selected is None
+                        else aux.positions[selected]
+                    )
                     result = distance_pairs(
                         quantities=quantities,
-                        p1=aux.positions,
+                        p1=p1,
                         p2=aux.positions,
                         cell=aux.cell,
                         cutoff=cutoff,
                         backend=backend,
                         pbc=np.array([True, True, True]),
-                        self_interaction=self_interaction,
+                        self_interaction=(
+                            True if selected is not None else self_interaction
+                        ),
                     )
+                    if selected is not None:
+                        res_list = list(result)
+                        i_index = quantities.index("i")
+                        res_list[i_index] = selected[res_list[i_index]]
+                        result = tuple(res_list)
+            elif indices is not None:
+                raise ValueError(
+                    "mixed pbc with rank-deficient cell and indices is only "
+                    "supported by backend='ase_kdtree'"
+                )
             else:
                 result = _ase_neighbor_list_3loop(
                     quantities=quantities,
@@ -846,15 +944,28 @@ def neighbor_list(
                 ),
             )
             if selected is not None:
-                result = list(result)
+                res_list = list(result)
                 i_index = quantities.index("i")
-                result[i_index] = selected[result[i_index]]
-                result = tuple(result)
+                res_list[i_index] = selected[res_list[i_index]]
+                result = tuple(res_list)
     elif backend == "vesin":
         if indices is not None:
             raise ValueError(msg.format(backend))
-        pbc = np.asarray(a.pbc, dtype=bool)
-        if pbc.any() and not pbc.all():
+        pbc = _normalize_pbc_for_cell(
+            np.asarray(a.cell.array, dtype=float), a.pbc
+        )
+        if float(cutoff) <= 0.0:
+            result = distance_pairs(
+                quantities=quantities,
+                p1=a.positions,
+                p2=a.positions,
+                cell=a.cell,
+                cutoff=float(cutoff),
+                backend="scipy",
+                pbc=pbc,
+                self_interaction=self_interaction,
+            )
+        elif pbc.any() and not pbc.all():
             aux = _mixed_pbc_aux_atoms(a, float(cutoff))
             if aux is not None:
                 result = _vesin_neighbor_list(
@@ -873,9 +984,14 @@ def neighbor_list(
                     max_nbins=int(max_nbins),
                 )  # type: ignore
         else:
+            vesin_atoms = (
+                Atoms(numbers=a.numbers, positions=a.positions, pbc=False)
+                if not pbc.any() and np.asarray(a.pbc, dtype=bool).any()
+                else a
+            )
             result = _vesin_neighbor_list(
                 quantities=quantities,
-                a=a,
+                a=vesin_atoms,
                 cutoff=float(cutoff),
                 self_interaction=self_interaction,
                 max_nbins=int(max_nbins),
@@ -887,6 +1003,7 @@ def neighbor_list(
             quantities=quantities,
             a=a,
             cutoff=float(cutoff),
+            self_interaction=self_interaction,
         )
     else:
         raise RuntimeError(f"Unknown neighbor list backend: {backend}")

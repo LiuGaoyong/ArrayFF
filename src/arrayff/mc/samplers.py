@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -354,8 +355,10 @@ class NPT(MonteCarlo):
     ) -> None:
         if atoms.cell.rank != 3:
             raise ValueError("NPT requires a 3D cell")
-        if not atoms.pbc.any():
-            raise ValueError("NPT requires periodic boundary conditions")
+        if not atoms.pbc.all():
+            raise ValueError(
+                "NPT requires 3D periodic boundary conditions (pbc=True)"
+            )
         if temperature <= 0.0:
             raise ValueError("temperature must be positive")
         self.temperature = float(temperature)
@@ -388,10 +391,10 @@ class GrandCanonical(MonteCarlo):
         atoms: Atoms,
         potential: Any,
         temperature: float,
-        chemical_potential: float,
+        chemical_potential: float | Mapping[int, float],
         *,
         elements,
-        de_broglie: float = 1.0,
+        de_broglie: float | Mapping[int, float] | None = 1.0,
         max_step: float = 0.1,
         min_n: int = 0,
         max_n: int | None = None,
@@ -405,12 +408,28 @@ class GrandCanonical(MonteCarlo):
             raise ValueError("grand-canonical sampling requires a 3D cell")
         if temperature <= 0.0:
             raise ValueError("temperature must be positive")
-        if de_broglie <= 0.0:
-            raise ValueError("de_broglie must be positive")
+        if isinstance(de_broglie, Mapping):
+            parsed_lam: dict[int, float] = {}
+            for k, v in de_broglie.items():
+                fv = float(v)
+                if fv <= 0.0:
+                    raise ValueError("de_broglie must be positive")
+                parsed_lam[int(k)] = fv
+            self.de_broglie: float | dict[int, float] | None = parsed_lam
+        elif de_broglie is None:
+            self.de_broglie = None
+        else:
+            if float(de_broglie) <= 0.0:
+                raise ValueError("de_broglie must be positive")
+            self.de_broglie = float(de_broglie)
         self.temperature = float(temperature)
         self.beta = 1.0 / (kB * self.temperature)
-        self.chemical_potential = float(chemical_potential)
-        self.de_broglie = float(de_broglie)
+        if isinstance(chemical_potential, Mapping):
+            self.chemical_potential: float | dict[int, float] = {
+                int(k): float(v) for k, v in chemical_potential.items()
+            }
+        else:
+            self.chemical_potential = float(chemical_potential)
         if moves is None:
             moves = [
                 DisplacementMove(max_step),

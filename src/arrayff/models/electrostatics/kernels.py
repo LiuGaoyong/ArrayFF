@@ -199,6 +199,8 @@ class PairGaussianKernel(CoulombKernel):
     def remainder_cutoff(self, accuracy: float) -> float:
         radii = self.radius
         if isinstance(radii, dict):
+            if not radii:
+                return 0.0
             largest = max(float(value) for value in radii.values())
         else:
             largest = float(radii)

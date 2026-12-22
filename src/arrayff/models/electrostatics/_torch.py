@@ -556,6 +556,8 @@ class PQEqTorch(PQEq, TorchPotential):
         charges = params["charges"]
         displacement = params["displacement"]
         n = int(charges.shape[0])
+        if n == 0:
+            return params
         state = torch.cat([charges, displacement.reshape(-1)])
         state = state.detach().clone().requires_grad_(True)
         # Fresh parameter tables: the double backward below frees the
@@ -854,7 +856,14 @@ class CoulombTorch(Coulomb, TorchPotential):
                 strict=True,
             )
         }
-        options: dict[str, Any] = {"element_map": self._element_map}
+        options: dict[str, Any] = {
+            "ewald_accuracy": self._ewald.accuracy,
+            "pme_threshold": self.pme_threshold,
+            "pme_grid_spacing": self._pme.grid_spacing,
+            "skin": self.skin,
+            "builder": self.builder,
+            "element_map": self._element_map,
+        }
         options.update(kwargs)
         return Coulomb(
             charges=q_map,

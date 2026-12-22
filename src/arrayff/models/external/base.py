@@ -79,21 +79,23 @@ class ExternalASEPotential(ExternalPotential):
         )
 
     def _sync_work(self, atoms: Atoms) -> Atoms:
-        """Reuse a detached ``Atoms`` buffer so ASE caches survive steps."""
-        work = self._work
-        if work is None or len(work) != len(atoms):
-            work = Atoms(
-                numbers=np.array(atoms.numbers, copy=True),
-                positions=np.array(atoms.positions, dtype=float, copy=True),
-                cell=np.array(atoms.cell.array, dtype=float, copy=True),
-                pbc=np.array(atoms.pbc, dtype=bool, copy=True),
-            )
-            self._work = work
-            return work
-        work.numbers[:] = atoms.numbers
-        work.positions[:] = atoms.positions
-        work.set_cell(atoms.cell.array, scale_atoms=False)
-        work.set_pbc(atoms.pbc)
+        """Return a detached copy of ``atoms`` preserving arrays and info.
+
+        Building a fresh buffer avoids mutating ``self.calculator.atoms`` in
+        place for calculators that store a reference instead of copying it,
+        and preserves ``initial_charges``, ``initial_magmoms``, ``info`` and
+        custom per-atom arrays (e.g. ``mol-id``, ``layer``, ``tags``).
+        """
+        work = Atoms(
+            numbers=np.array(atoms.numbers, copy=True),
+            positions=np.array(atoms.positions, dtype=float, copy=True),
+            cell=np.array(atoms.cell.array, dtype=float, copy=True),
+            pbc=np.array(atoms.pbc, dtype=bool, copy=True),
+            info=dict(atoms.info),
+        )
+        for key, arr in atoms.arrays.items():
+            if key not in ("numbers", "positions"):
+                work.arrays[key] = np.array(arr, copy=True)
         return work
 
     def evaluate(

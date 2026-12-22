@@ -128,7 +128,7 @@ class ADP(Potential[dict[str, Any]]):
         inside = view.valid(
             do("logical_and", view.r < self.cutoff, view.r > 0.0)
         )
-        active = active_indices(inside, keep_empty=True)
+        active = active_indices(inside)
         if active is not None:
             if int(active.shape[0]) == 0:
                 zeros_n = do("zeros", (n_atoms,), like=view.r)

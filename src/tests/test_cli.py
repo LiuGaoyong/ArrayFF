@@ -409,6 +409,25 @@ def test_missing_torch_is_reported(monkeypatch, capsys):
     assert "arrayff[torch]" in err
 
 
+def test_parse_value_null_and_export_out_validation(tmp_path, capsys):
+    from arrayff.cli.config import build_config, parse_value
+
+    assert parse_value("null") is None
+    assert parse_value("None") is None
+    # --set train.scheduler=none / null must normalize back to "none".
+    cfg = build_config(
+        flags={"model.spec": "lj", "data.train": str(tmp_path / "a.xyz")},
+        overrides=["train.scheduler=none"],
+    )
+    assert cfg["train"]["scheduler"] == "none"
+
+    # Leading space before '=' in --out must be rejected cleanly.
+    status = main(["export", str(tmp_path / "m.pt"), "--out", " =out.json"])
+    _, err = capsys.readouterr()
+    assert status == 2
+    assert err
+
+
 @pytest.mark.slow
 def test_reaxff_training_and_ffield_export(tmp_path, capsys):
     from ase import Atoms

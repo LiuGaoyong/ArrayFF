@@ -162,15 +162,16 @@ Charge models and ReaxFF keep their own tables.
   quadrupole distortions on top of EAM using only pair tables.
 - **Stillinger-Weber (`sw`)**: LAMMPS `.sw` two- and three-body potential
   (single- and multi-element, e.g. `Si.sw`, `GaN.sw`).
-- **Tersoff (`tersoff`)**: LAMMPS `.tersoff`, `.tersoff.mod` and `.tersoff.zbl`
-  bond-order potentials with closed-form forces and stress.
+- **Tersoff (`tersoff`)**: LAMMPS `.tersoff`, `.tersoff.mod`, `.tersoff.modc`
+  and `.tersoff.zbl` bond-order potentials with closed-form forces and stress.
 - **Vashishta (`vashishta`)**: LAMMPS `.vashishta` shifted-force two-body plus
   three-body potential (e.g. `SiC.vashishta`, `SiO.*.vashishta`).
 - **MEAM (1NN and 2NN)**: LAMMPS `library.meam` / `library_2nn.meam` plus an
   optional `.meam` parameter file (or in-memory `MEAMElement` / `MEAMFile`
   mappings). Partial densities `rho^(0..3)`, `G(Gamma)` (`ibar` 0/1/3/4/-5),
-  `augt1`, `ialloy` (0/1/2), `erose_form` (0/1/2) with `attrac`/`repuls`, 1NN
-  and 2NN (`nn2=1`) reference-crystal pair potentials for
+  `augt1`, `ialloy` (0/1/2), `erose_form` (0/1/2) with `attrac`/`repuls`,
+  `delta(i,j)`, `bkgd_dyn`, `emb_lin_neg`, 1NN and 2NN (`nn2=1`)
+  reference-crystal pair potentials for
   `fcc`/`bcc`/`hcp`/`dia`/`sc`/`dim`/`b1`/`b2`/`l12` (pure elements and binary
   alloy pairs), and elliptical many-body screening (`Cmin`/`Cmax`). Supports
   batched evaluation (`evaluate_batch`). Forces and stress are closed form and
@@ -231,9 +232,11 @@ filename or unambiguous stem), expose their parsed parameter dataclass via
   wraps compiled `.nequip.pth` / TorchScript models for ASE inference and
   `NequIPGNNModel` for training inside `TorchModel` and `arrayff train`.
 - **`ExternalASEPotential`**: wraps any external ASE `Calculator` (defaulting
-  to `backend="numpy"`, reusing a detached work buffer so ASE caches persist
-  across steps, and backend-agnostic when composed inside `CompositePotential`)
-  so it can participate in `CompositePotential` sums and Monte Carlo.
+  to `backend="numpy"`, passing detached `Atoms` copies preserving
+  `initial_charges`, `initial_magmoms`, `info`, and custom per-atom arrays
+  without mutating calculator state in place, and backend-agnostic when
+  composed inside `CompositePotential`) so it can participate in
+  `CompositePotential` sums and Monte Carlo.
 
 ### Charge models
 
@@ -1157,8 +1160,7 @@ types and which interactions exist stay as in the initial force field
 during training. Each term computes its energy and its closed-form
 derivative side by side; `test_analytic_terms_match_autodiff` catches a
 change made to only one of them.
-- **MEAM**: `ibar=3` and `ibar=-5` are checked against autodiff only, not
-LAMMPS.
+- **MEAM**: `ibar=3` is checked against autodiff only, not LAMMPS.
 - **PQEq**: `relax(tol=1e-12)` is limited by float64; on some structures the
 shell gradient stalls between 1e-12 and 5e-12. Some clusters in an
 external field do not converge with the default parameters. The dense

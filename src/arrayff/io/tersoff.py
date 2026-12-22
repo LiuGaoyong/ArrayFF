@@ -1,7 +1,7 @@
 """Reader and writer for LAMMPS Tersoff potential files.
 
-Supports standard ``.tersoff`` (17 tokens/entry), ``.tersoff.mod`` (20 tokens)
-and ``.tersoff.zbl`` (21 tokens).
+Supports standard ``.tersoff`` (17 tokens/entry), ``.tersoff.mod`` (20 tokens),
+``.tersoff.modc`` (21 tokens) and ``.tersoff.zbl`` (21 tokens).
 """
 
 from __future__ import annotations
@@ -49,6 +49,8 @@ class TersoffEntry:
     c3: float = 1.0
     c4: float = 0.0
     c5: float = 0.0
+    # Modified Tersoff constant-shift extension (tersoff/mod/c)
+    c0: float = 0.0
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -65,7 +67,7 @@ class TersoffParameters:
 
     entries: dict[tuple[str, str, str], TersoffEntry]
     elements: tuple[str, ...]
-    variant: str = "standard"  # "standard" | "mod" | "zbl"
+    variant: str = "standard"  # "standard" | "mod" | "modc" | "zbl"
 
     def entry(self, el1: str, el2: str, el3: str) -> TersoffEntry:
         try:
@@ -90,7 +92,9 @@ def _infer_variant(path: pathlib.Path, variant: str | None) -> str:
     name = path.name.lower()
     if name.endswith(".tersoff.zbl") or ".zbl" in name:
         return "zbl"
-    if name.endswith((".tersoff.mod", ".tersoff.modc")):
+    if name.endswith((".tersoff.modc", "tersoff.modc", ".modc")):
+        return "modc"
+    if name.endswith((".tersoff.mod", "tersoff.mod", ".mod")):
         return "mod"
     return "standard"
 
@@ -98,13 +102,13 @@ def _infer_variant(path: pathlib.Path, variant: str | None) -> str:
 def read_tersoff(
     path: str | pathlib.Path, *, variant: str | None = None
 ) -> TersoffParameters:
-    """Read a LAMMPS Tersoff file (standard, ``mod`` or ``zbl``)."""
+    """Read a LAMMPS Tersoff file (standard, ``mod``, ``modc`` or ``zbl``)."""
     p = pathlib.Path(path)
     kind = _infer_variant(p, variant)
     tokens = strip_comment_tokens(
         p.read_text(encoding="utf-8", errors="replace")
     )
-    stride = {"standard": 17, "mod": 20, "zbl": 21}[kind]
+    stride = {"standard": 17, "mod": 20, "modc": 21, "zbl": 21}[kind]
     if not tokens or len(tokens) % stride != 0:
         raise ValueError(
             f"{p}: expected a multiple of {stride} tokens for Tersoff "
@@ -184,6 +188,7 @@ def read_tersoff(
                 c3=vals[14],
                 c4=vals[15],
                 c5=vals[16],
+                c0=vals[17] if kind == "modc" else 0.0,
             )
         entries[item.key] = item
         for el in (el1, el2, el3):
@@ -226,6 +231,7 @@ def write_tersoff(
                 f"{item.ZBLcut:.12g} {item.ZBLexpscale:.12g}"
             )
         else:
+            extra_c0 = f" {item.c0:.12g}" if kind == "modc" else ""
             lines.append(
                 f"{item.el1} {item.el2} {item.el3} "
                 f"{item.m:.12g} {item.lambda3:.12g} {item.costheta0:.12g} "
@@ -233,7 +239,7 @@ def write_tersoff(
                 f"{item.B:.12g} {item.R:.12g} {item.D:.12g} "
                 f"{item.lambda1:.12g} {item.A:.12g} {item.n:.12g} "
                 f"{item.c1:.12g} {item.c2:.12g} {item.c3:.12g} "
-                f"{item.c4:.12g} {item.c5:.12g}"
+                f"{item.c4:.12g} {item.c5:.12g}{extra_c0}"
             )
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target

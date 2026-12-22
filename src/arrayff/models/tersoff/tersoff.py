@@ -35,12 +35,13 @@ def _fc_standard(
     r_hi = big_r + big_d
     in_trans = do("logical_and", r > r_lo, r < r_hi)
     r_t = do("where", in_trans, r, big_r)
-    arg = (0.5 * math.pi) * (r_t - big_r) / big_d
+    safe_d = do("where", big_d > 0.0, big_d, 1.0)
+    arg = (0.5 * math.pi) * (r_t - big_r) / safe_d
     fc_t = 0.5 - 0.5 * do("sin", arg)
     fc = do("where", r <= r_lo, 1.0, do("where", r < r_hi, fc_t, 0.0))
     if not with_deriv:
         return fc, None
-    dfc_t = -(0.25 * math.pi / big_d) * do("cos", arg)
+    dfc_t = -(0.25 * math.pi / safe_d) * do("cos", arg)
     dfc = do("where", in_trans, dfc_t, 0.0)
     return fc, dfc
 
@@ -52,7 +53,8 @@ def _fc_mod(
     r_hi = big_r + big_d
     in_trans = do("logical_and", r > r_lo, r < r_hi)
     r_t = do("where", in_trans, r, big_r)
-    width = 2.0 * big_d
+    safe_d = do("where", big_d > 0.0, big_d, 1.0)
+    width = 2.0 * safe_d
     arg = math.pi * (r_t - r_lo) / width
     fc_t = 0.5 + (9.0 / 16.0) * do("cos", arg) - (1.0 / 16.0) * do(
         "cos", 3.0 * arg
@@ -100,7 +102,7 @@ def _tersoff_angular(
     h = params["h3"][sc, sb, se]
     dh_cos = h - cos_t
     dh2 = dh_cos * dh_cos
-    if variant == "mod":
+    if variant in ("mod", "modc"):
         c1 = params["c1_3"][sc, sb, se]
         c2 = params["c2_3"][sc, sb, se]
         c3 = params["c3_3"][sc, sb, se]
@@ -297,6 +299,7 @@ class Tersoff(Potential[dict[str, Any]]):
         beta = np.zeros((s, s))
         n_exp = np.ones((s, s))
         eta = np.ones((s, s))
+        c0 = np.zeros((s, s))
         zbl_pref = np.zeros((s, s))
         zbl_inva = np.ones((s, s))
         zbl_cut = np.zeros((s, s))
@@ -314,6 +317,7 @@ class Tersoff(Potential[dict[str, Any]]):
                 beta[i, j] = e.beta
                 n_exp[i, j] = e.n
                 eta[i, j] = e.eta
+                c0[i, j] = e.c0
                 if self.variant == "zbl":
                     zi, zj = e.Z_i, e.Z_j
                     zbl_pref[i, j] = ZBL_KE * zi * zj
@@ -342,11 +346,7 @@ class Tersoff(Potential[dict[str, Any]]):
                     e = self._potential_params.entry(ei, ej, ek)
                     m3[i, j, k] = e.m
                     gamma3[i, j, k] = e.gamma
-                    alpha3[i, j, k] = (
-                        e.lambda3
-                        if self.variant == "mod"
-                        else (e.lambda3**e.m)
-                    )
+                    alpha3[i, j, k] = e.lambda3**e.m
                     c3[i, j, k] = e.c
                     d3[i, j, k] = e.d
                     h3[i, j, k] = e.costheta0
@@ -390,7 +390,7 @@ class Tersoff(Potential[dict[str, Any]]):
                     "zbl_scale": self._to_backend(zbl_scale),
                 }
             )
-        elif self.variant == "mod":
+        elif self.variant in ("mod", "modc"):
             out.update(
                 {
                     "c1_3": self._to_backend(c1_3),
@@ -400,6 +400,8 @@ class Tersoff(Potential[dict[str, Any]]):
                     "c5_3": self._to_backend(c5_3),
                 }
             )
+            if self.variant == "modc":
+                out["c0"] = self._to_backend(c0)
         return out
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
@@ -433,16 +435,14 @@ class Tersoff(Potential[dict[str, Any]]):
         cut2 = R2 + D2
         inside2 = view.valid(do("logical_and", view.r < cut2, view.r > 0.0))
         r_safe = do("where", inside2, view.r, cut2 + 1.0)
-        fc_fn = _fc_mod if self.variant == "mod" else _fc_standard
+        fc_fn = (
+            _fc_mod if self.variant in ("mod", "modc") else _fc_standard
+        )
         has_alpha3 = bool(params.get("has_alpha3", True))
         same_cut3 = bool(params.get("same_cut3", False))
 
         # Eager 2B compaction: avoid evaluating exp/fc/pow on skin-margin edges.
-        act2 = (
-            active_indices(inside2, keep_empty=True)
-            if not view.padded
-            else None
-        )
+        act2 = active_indices(inside2) if not view.padded else None
         if act2 is not None:
             if int(act2.shape[0]) == 0:
                 zeros_n = do("zeros", (n_atoms,), like=view.r)
@@ -734,14 +734,13 @@ class Tersoff(Potential[dict[str, Any]]):
         # Bond order b_{ij}
         beta = params["beta"][si_2, sj_2]
         n_exp = params["n"][si_2, sj_2]
-        if self.variant == "mod":
-            p_pow = params["eta"][si_2, sj_2]
-            x = zeta_a
-            dx_dzeta = 1.0
-        else:
-            p_pow = n_exp
-            x = beta * zeta_a
-            dx_dzeta = beta
+        p_pow = (
+            params["eta"][si_2, sj_2]
+            if self.variant in ("mod", "modc")
+            else n_exp
+        )
+        x = beta * zeta_a
+        dx_dzeta = beta
 
         pos_x = x > 0.0
         x_safe = do("where", pos_x, x, 1.0)
@@ -750,7 +749,10 @@ class Tersoff(Potential[dict[str, Any]]):
         q_exp = -0.5 / n_exp
         b_ij = do("where", pos_x, one_p**q_exp, 1.0)
 
-        ters_e = fc2_a * (fR + b_ij * fA)
+        inner_e = fR + b_ij * fA
+        if self.variant == "modc":
+            inner_e = inner_e + params["c0"][si_2, sj_2]
+        ters_e = fc2_a * inner_e
         if self.variant == "zbl":
             zbl_e, dzbl_dr = _zbl_raw(
                 r_2,
@@ -786,7 +788,7 @@ class Tersoff(Potential[dict[str, Any]]):
 
         dfR = -lam1 * fR
         dfA = -lam2 * fA
-        dters_dr = dfc2_a * (fR + b_ij * fA) + fc2_a * (dfR + b_ij * dfA)
+        dters_dr = dfc2_a * inner_e + fc2_a * (dfR + b_ij * dfA)
         if self.variant == "zbl":
             assert (
                 f_fermi is not None

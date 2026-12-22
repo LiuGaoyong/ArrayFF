@@ -356,5 +356,74 @@ def test_neb() -> None:
     print(arr)
 
 
+def test_optimize_append_step0_extra_results_aseneb_and_dimer_edge():
+    """Regressions: ODE12r excluded, append_trajectory keeps step 0, extra
+    calculator results filtered cleanly, aseneb evaluates endpoints, and
+    call_dimer handles max_steps=0 without bogus curvature or duplicate frames.
+    """
+    from ase.calculators.calculator import Calculator
+
+    assert "ODE12r" not in OPTIMIZE_METHODS
+
+    class _ExtraKeyCalc(Calculator):
+        implemented_properties = ("energy", "forces")
+
+        def __init__(self):
+            super().__init__()
+            self._inner = EMT()
+
+        def calculate(
+            self, atoms=None, properties=("energy",), system_changes=None
+        ):
+            changes = system_changes or ["positions"]
+            super().calculate(atoms, properties, changes)
+            self._inner.calculate(self.atoms, properties, changes)
+            self.results = dict(self._inner.results)
+            self.results["virial"] = np.zeros((3, 3))
+
+    res = call_optimization(
+        molecule("H2O"),
+        _ExtraKeyCalc(),
+        fmax=1e-2,
+        append_trajectory=True,
+        record_trajectory=True,
+    )
+    assert res.converged and len(res.lst) >= 2
+    assert np.isfinite(res.lst[0].get_potential_energy())
+
+    # aseneb must evaluate both fixed endpoints.
+    images = [_ar_cluster() for _ in range(4)]
+    images[-1].positions[0] += 1.5
+    neb_res = call_neb_raw(
+        images,
+        _lj_calc(),
+        climb=False,
+        max_steps=2,
+        fmax=0.2,
+        method4spring="aseneb",
+        method4interpolate="linear",
+    )
+    assert np.isfinite(neb_res.latest[0].get_potential_energy())
+    assert np.isfinite(neb_res.latest[-1].get_potential_energy())
+
+    # call_dimer with max_steps=0 must not displace atoms or crash.
+    ar = _ar_cluster()
+    pos0 = ar.positions.copy()
+    disp = np.zeros((len(ar), 3))
+    disp[0, 0] = 0.1
+    dres0 = call_dimer(
+        ar,
+        _lj_calc(),
+        displacement=disp,
+        parse_mask_from_atoms=False,
+        max_steps=0,
+        fmax=0.05,
+        logfile=None,
+    )
+    assert len(dres0.lst) == 1
+    np.testing.assert_allclose(dres0.latest.positions, pos0)
+    assert dres0.latest.info["dimer_curvature"] != 100.0
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])

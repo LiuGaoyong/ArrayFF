@@ -709,3 +709,137 @@ def test_meam_2nn_and_lattices_match_lammps(
     )
     assert np.isclose(float(e), pe, atol=1e-7, rtol=1e-7)
     assert np.allclose(f, fl, atol=1e-6)
+
+
+def test_meam_l12_delta_ialloy_analytic_matches_fd(tmp_path):
+    """Offline analytic-vs-FD checks for L1_2, delta(i,j), bkgd_dyn,
+    emb_lin_neg and ialloy=0/1/2 (plus MEAMFile delta round-trip).
+    """
+    from arrayff.io.meam_library import read_meam_file, write_meam_file
+
+    # 1. AlSiMgCuFe.meam parses delta(i, j) and round-trips through writer.
+    f_al = read_meam_file(resolve_potential("AlSiMgCuFe.meam", "meam"))
+    assert f_al.delta[(0, 3)] == pytest.approx(0.19)
+    rt_path = tmp_path / "rt.meam"
+    write_meam_file(f_al, rt_path)
+    assert read_meam_file(rt_path).delta == f_al.delta
+
+    alcu = bulk("Al", "fcc", a=4.0, cubic=True)
+    alcu.numbers[0] = 29
+    alcu.rattle(0.05, seed=1)
+    m_alcu = MEAM(
+        "library.meam",
+        "AlSiMgCuFe.meam",
+        elements=["AlS", "SiS", "MgS", "CuS", "FeS"],
+        backend="numpy",
+    )
+    e1, f1 = m_alcu.energy_and_forces(alcu)
+    f1_fd = m_alcu.energy_and_forces(alcu, method="finite-difference")[1]
+    assert np.isfinite(e1)
+    np.testing.assert_allclose(f1, f1_fd, atol=1e-6)
+
+    # 2. MoCoNiVFeAlCr_2nn.meam (L12 + 2NN + ialloy=2), mixed 3-species.
+    monife = bulk("Ni", "fcc", a=3.55, cubic=True)
+    monife.numbers[0] = 26
+    monife.numbers[1] = 42
+    monife.rattle(0.06, seed=7)
+    m_hea = MEAM(
+        "library_2nn.meam",
+        "MoCoNiVFeAlCr_2nn.meam",
+        elements=["Mo", "Co", "Ni", "V", "Fe", "Al", "Cr"],
+        backend="numpy",
+    )
+    _, f_hea = m_hea.energy_and_forces(monife)
+    f_hea_fd = m_hea.energy_and_forces(monife, method="finite-difference")[1]
+    np.testing.assert_allclose(f_hea, f_hea_fd, atol=1e-6)
+
+    # 3. Controlled L12 + 2NN + delta across ialloy=0, 1, 2.
+    alsi = bulk("Al", "fcc", a=4.0, cubic=True)
+    alsi.numbers[0] = 14
+    alsi.rattle(0.08, seed=4)
+    for ia in (0, 1, 2):
+        mf = tmp_path / f"l12_ia{ia}.meam"
+        mf.write_text(
+            "lattce(1,2)='l12'\ndelta(1,2)=0.15\nre(1,2)=2.60\nalpha(1,2)=4.8\n"
+            f"ialloy={ia}\nnn2(1,1)=1\nnn2(2,2)=1\nnn2(1,2)=1\n"
+            "Cmin(1,1,1)=0.8\nCmin(1,1,2)=0.6\nCmin(2,2,1)=0.9\n"
+        )
+        m_ia = MEAM("library.meam", mf, elements=["Al", "Si"], backend="numpy")
+        _, f_ia = m_ia.energy_and_forces(alsi)
+        f_ia_fd = m_ia.energy_and_forces(alsi, method="finite-difference")[1]
+        np.testing.assert_allclose(f_ia, f_ia_fd, atol=1e-6)
+
+
+def test_meam_l12_delta_ialloy_match_lammps(tmp_path):
+    """Live LAMMPS check for delta(i,j), L1_2 1NN+2NN, bkgd_dyn, ialloy=1."""
+    from _lammps_snapshot import require_lammps, run_lammps_single_point
+
+    cmd = require_lammps(pair_styles=("meam",))
+    lib_p = resolve_potential("library.meam", "meam")
+    lib2_p = resolve_potential("library_2nn.meam", "meam")
+
+    # Al-Cu (AlSiMgCuFe.meam: delta + ialloy=1 + bkgd_dyn=1 + emb_lin_neg=1)
+    alcu = bulk("Al", "fcc", a=4.0, cubic=True)
+    alcu.numbers[0] = 29
+    alcu.rattle(0.05, seed=1)
+    mf_al = resolve_potential("AlSiMgCuFe.meam", "meam")
+    m1 = MEAM(
+        lib_p,
+        mf_al,
+        elements=["AlS", "SiS", "MgS", "CuS", "FeS"],
+        backend="numpy",
+    )
+    e1, f1 = m1.energy_and_forces(alcu)
+    pe1, fl1, _ = run_lammps_single_point(
+        cmd,
+        alcu,
+        (
+            "pair_style meam\n"
+            f"pair_coeff * * {lib_p} AlS SiS MgS CuS FeS {mf_al} AlS CuS"
+        ),
+        specorder=["Al", "Cu"],
+    )
+    assert np.isclose(float(e1), pe1, atol=1e-7)
+    assert np.allclose(f1, fl1, atol=1e-6)
+
+    # Ni-Fe (MoCoNiVFeAlCr_2nn.meam: L12 + 2NN + ialloy=2)
+    nife = bulk("Ni", "fcc", a=3.55, cubic=True)
+    nife.numbers[0] = 26
+    nife.rattle(0.05, seed=2)
+    mf_hea = resolve_potential("MoCoNiVFeAlCr_2nn.meam", "meam")
+    m2 = MEAM(
+        lib2_p,
+        mf_hea,
+        elements=["Mo", "Co", "Ni", "V", "Fe", "Al", "Cr"],
+        backend="numpy",
+    )
+    e2, f2 = m2.energy_and_forces(nife)
+    pe2, fl2, _ = run_lammps_single_point(
+        cmd,
+        nife,
+        (
+            "pair_style meam\n"
+            f"pair_coeff * * {lib2_p} Mo Co Ni V Fe Al Cr {mf_hea} Ni Fe"
+        ),
+        specorder=["Ni", "Fe"],
+    )
+    assert np.isclose(float(e2), pe2, atol=1e-7)
+    assert np.allclose(f2, fl2, atol=1e-6)
+
+    # SiC with ialloy=1
+    sic = bulk("SiC", "zincblende", a=4.36, cubic=True)
+    sic.rattle(0.06, seed=5)
+    mf_sic = tmp_path / "SiC_ia1.meam"
+    mf_sic.write_text(
+        resolve_potential("SiC.meam", "meam").read_text() + "\nialloy = 1\n"
+    )
+    m3 = MEAM(lib_p, mf_sic, elements=["Si", "C"], backend="numpy")
+    e3, f3 = m3.energy_and_forces(sic)
+    pe3, fl3, _ = run_lammps_single_point(
+        cmd,
+        sic,
+        f"pair_style meam\npair_coeff * * {lib_p} Si C {mf_sic} Si C",
+        specorder=["Si", "C"],
+    )
+    assert np.isclose(float(e3), pe3, atol=1e-7)
+    assert np.allclose(f3, fl3, atol=1e-6)

@@ -7,7 +7,7 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 | Version | Release Date | PyPI | GitHub Tag | Status |
 | --- | --- | --- | --- | --- |
-| `0.4.0` | 2026-12-22 | [arrayff 0.4.0](https://pypi.org/project/arrayff/0.4.0/) | [`v0.4.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0) | Published |
+| `0.4.0` | Unreleased | [arrayff 0.4.0](https://pypi.org/project/arrayff/0.4.0/) | [`v0.4.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0) | Unreleased |
 | `0.3.0` | 2026-12-21 | [arrayff 0.3.0](https://pypi.org/project/arrayff/0.3.0/) | [`v0.3.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.3.0) | Published |
 | `0.2.0` | 2026-12-05 | [arrayff 0.2.0](https://pypi.org/project/arrayff/0.2.0/) | [`v0.2.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.2.0) | Published |
 | `0.1.0` | 2026-12-03 | [arrayff 0.1.0](https://pypi.org/project/arrayff/0.1.0/) | [`v0.1.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.1.0) | Published |
@@ -16,10 +16,10 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 ---
 
-## [0.4.0] - 2026-12-22
+## [0.4.0] - Unreleased
 
-- **PyPI**: <https://pypi.org/project/arrayff/0.4.0/>
-- **GitHub**: <https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0>
+- **PyPI**: <https://pypi.org/project/arrayff/0.4.0/> *(planned)*
+- **GitHub**: <https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0> *(planned)*
 
 ### Added
 - **Unified parallel engine & extreme-throughput multi-node HPC backends (`arrayff.parallel`)**:
@@ -47,12 +47,18 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 - Upgraded `arrayff.optimize.call_optimization` to use `optimizer.irun` with configurable `logfile`, `trajectory`, `append_trajectory`, and `record_trajectory=False` (avoiding per-step `Atoms.copy()`).
 
 ### Fixed
+- Fixed driver-side worker cache-mirror divergence (`KeyError: Worker latest/LRU cache miss`) across all worker pools (`SerialWorkerPool`, `LocalWorkerPool`, `MPIWorkerPool`, `DaskWorkerPool`, `RayWorkerPool`) when a task raises an exception after mutating worker cache slots (including LRU read-hit rotations) or when keys rotate / complete out of order under pipelined execution (`max_inflight_per_worker >= 2`), and fixed `RayActorPool.submit()` passing auto-derived `_cache_keys`.
+- Fixed `LocalWorkerPool.submit()` to preserve previously queued in-flight tasks in `_buffered` when a worker crashes before send (preventing lost tasks and `iter_ordered_pool` stalls).
+- Fixed `get_worker_pool(..., backend="auto")` leaking `prefer_ray_in_auto` into `DaskWorkerPool` when `client` or `scheduler_file` is provided.
 - Fixed `iter_ordered_pool()` batch refills to respect `pool.idle_capacity` (preventing oversubmission onto busy slots when `max_inflight_per_worker=1` and filling full multi-slot pipelines on wave 1 when `max_inflight_per_worker>=2`).
 - Fixed `DaskWorkerPool(use_actors=True)` broadcast handling (`BroadcastHandle.from_dask_actor` with per-actor `put_broadcast`/`evict_broadcast`, respawn inheritance, and safe external `dask` handle materialization) and inner `_future` completion callback attachment (eliminating fixed 500 µs polling sleeps).
 - Fixed chunked `executor_map(..., chunksize > 1)` on distributed backends (`DaskExecutor`, `RayExecutor`) to flatten `BroadcastHandle` arguments to top-level positional args so native `Future`/`ObjectRef` unwrapping works reliably.
 - Fixed `LocalWorkerPool.wait_batch()` on POSIX `epoll`/`kqueue` selectors so an idle-slot crash respawns quietly and continues waiting instead of returning `[]` prematurely while tasks remain pending.
 - Fixed Python 3.12 POSIX `SharedMemory` `resource_tracker` double-unregister `KeyError` when read-only workers open driver-owned `SharedArrayBundle` segments by introducing untracked read-only POSIX `_posixshmem.shm_open(O_RDONLY)` + `mmap.ACCESS_READ` handles (`track=False` on Python 3.13+).
-- Fixed mixed-PBC minimum-image wrapping in `arrayff.neighbors._mic.displacements_mic` (checking non-periodic axis orthogonality to periodic axes, including the `(0, 0, 0)` image shift, and wrapping periodic fractional components into `[0, 1)`).
+- Fixed mixed-PBC minimum-image wrapping and spatial search across `arrayff.neighbors` (`_mic.py`, `_list.py`, `pairs.py`, `cache.py`): orthonormalized non-periodic cell rows for tilted mixed-PBC slabs, re-wrapped `MICKDTree(wrapped=True)` into reduced cells, fixed `cutoff == k * L` image-expansion bounds and zero-distance cross-set pairs (`same_set=False`), replaced aggregate-sum heuristics in `half_edge_table()` with an exact multiset bijection check (fixing self-image half-edge mismatches on small primitive cells), and fixed `System.has_pbc` recomputation under `dataclasses.replace` as well as `do()` / `active_indices()` under HIPS `autograd` and 2D PyTorch masks.
+- Fixed Monte Carlo, optimization, and CLI correctness (`arrayff.mc`, `arrayff.optimize`, `arrayff.cli`): fixed `LocalEnergy` minimum-image region queries, disabled incremental updates for composition-dependent `EMT(asap_cutoff=True)`, preserved pre-move neighbor topology across rejected Verlet rebuilds, preserved `FixAtoms`, `masses`, `initial_charges`, custom per-atom arrays, exact atom order, tilted `z_bounds` exchange volumes, and total-cell `min_n`/`max_n` invariants across `SwapMove`, `VolumeMove`, and `InsertDeleteMove`, rolled back `ensemble.time` on rejected Metropolis `TimeStampedMove` trials, required 3D PBC for `NPT`, excluded broken `ODE12r`, evaluated fixed endpoints in `aseneb`, switched `call_dimer` to `irun`, kept step 0 with `append_trajectory=True`, and handled `null`/`None` CLI overrides and `arrayff mc` defaults cleanly.
+- Fixed electrostatics and PQEq physics & numerical stability (`arrayff.models.electrostatics`): removed spurious intra-atom core–shell Coulomb coupling in `PQEq` (matching Naserifar 2017 `preset="universal"` atomic polarizabilities) and fixed multi-atom external-field relaxation, tracked `NeighborCache._drift` in `PQEq._shell_pairs`, enforced `ReciprocalLattice.cutoff` in `EwaldSolver`/`PMESolver` and `_routing.py` for exact `skin > 0` invariance, added rank-1 shifts in dense/CG periodic solvers for near-singular periodic Hessians, guarded NumPy Krylov fast paths against HIPS `autograd` tracing, prevented `sqrt(0)` NaN gradients and stale warm-start graph reuse in PyTorch MINRES/CG, preserved `CoulombTorch.as_potential()` Ewald/PME settings, and handled empty / empty-periodic `Atoms()` across `QEq`, `PQEq`, `PQEqTorch`, and zero-pair half-edge assembly safely.
+- Fixed MEAM, Tersoff, interlayer, ReaxFF, and interface correctness (`arrayff.models`, `arrayff.io`, `arrayff.interfaces`, `arrayff.train`): implemented LAMMPS `delta(i, j)`, exact 1NN/2NN $L1_2$ ($A_3B$) reference pair potentials, exact `ialloy=1` angular-moment weighting, `bkgd_dyn`, and `emb_lin_neg` in `MEAM`/`MEAMTorch` (matching live LAMMPS to $<10^{-9}$ eV); guarded `D = 0` (`SiC_1990.tersoff`), added 21-token `tersoff/mod/c` (`Si.tersoff.modc`) with `c0`, `alpha^m`, `beta` bond-order factor, and `.mod`/`.modc`/`+tersoff.mod` auto-detection, and preserved variant suffixes in `export()`; fixed `ILP`/`KC` zero-pair stress shapes and `mol-id`/`layer`/species cache invalidation; fixed `ReaxFF` skin-only QEq `bincount` dtype and `ReaxFFTorch` `element_map`; fixed isolated/skin-only PyTorch autograd across `Evaluator`, `TorchModel`, `SW`, `Tersoff`, `Vashishta`, `UF3`, `ADP`, and `MEAM`; fixed `TorchModel` under `torch.no_grad()`, `CompositePotential.capabilities`, `ArrayFFCalculator` `free_energy`/`reset()`, `ExternalASEPotential` detached copies preserving arrays/info, and `NequIP` `ForceOutput`/`GradientOutput` `eval()`-mode stress fallback + `evaluate_model` energy-only metrics.
 
 ---
 

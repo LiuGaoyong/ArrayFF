@@ -257,8 +257,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     mc.add_argument(
         "--backend",
-        default="auto",
-        help="array backend for built-in potentials (default: auto)",
+        default="numpy",
+        help="array backend for built-in potentials (default: numpy)",
     )
     return parser
 
@@ -268,11 +268,14 @@ def _export_path(values: list[str]) -> Any:
     pairs = [v.partition("=") for v in values]
     if len(values) == 1 and not pairs[0][1]:
         return values[0]
-    if not all(sep and name and path for name, sep, path in pairs):
+    cleaned = [
+        (name.strip(), sep, path.strip()) for name, sep, path in pairs
+    ]
+    if not all(sep and name and path for name, sep, path in cleaned):
         raise ValueError(
             f"several --out values must all be COMPONENT=FILE, got {values}"
         )
-    return {name.strip(): path for name, _, path in pairs}
+    return {name: path for name, _, path in cleaned}
 
 
 def _species(text: str | None) -> list[int] | None:
@@ -504,9 +507,10 @@ def _mc(args: argparse.Namespace) -> int:
             "rng": args.seed,
             "logfile": log,
             "trajectory": traj,
+            "de_broglie": (
+                None if args.de_broglie is None else float(args.de_broglie)
+            ),
         }
-        if args.de_broglie is not None:
-            gcmc_kw["de_broglie"] = float(args.de_broglie)
         sampler = GrandCanonical(
             atoms,
             potential,
@@ -517,12 +521,13 @@ def _mc(args: argparse.Namespace) -> int:
 
     result = sampler.run(args.steps, n_equil=args.n_equil)
     mean_e = result.mean_energy
+    cur_e = float(result.current_energy)
     summary = {
         "ensemble": args.ensemble,
         "steps": int(args.steps),
         "n_equil": int(args.n_equil),
         "mean_energy": None if not math.isfinite(mean_e) else float(mean_e),
-        "current_energy": float(result.current_energy),
+        "current_energy": None if not math.isfinite(cur_e) else cur_e,
         "accepted": dict(result.accepted),
         "attempted": dict(result.attempted),
         "acceptance": dict(result.acceptance),

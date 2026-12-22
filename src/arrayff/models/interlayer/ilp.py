@@ -218,7 +218,7 @@ class ILP(_InterlayerPotential):
                     else None
                 )
                 zeros_v = (
-                    do("zeros", (n_atoms, 3, 3), like=view.r)
+                    do("zeros", (system.n_graphs, 3, 3), like=view.r)
                     if with_derivatives and with_stress
                     else None
                 )

@@ -131,6 +131,7 @@ def build_electrostatics_table(
             reciprocal = PMELattice(
                 kvectors=model._to_backend(reciprocal.kvectors),
                 alpha=reciprocal.alpha,
+                cutoff=reciprocal.cutoff,
                 mesh=reciprocal.mesh,
                 b_mod=model._to_backend(reciprocal.b_mod),
                 rfft_mult=model._to_backend(reciprocal.rfft_mult),
@@ -139,6 +140,7 @@ def build_electrostatics_table(
             reciprocal = type(reciprocal)(
                 kvectors=model._to_backend(reciprocal.kvectors),
                 alpha=reciprocal.alpha,
+                cutoff=reciprocal.cutoff,
             )
         return Neighbors(pairs=pairs, reciprocal=reciprocal)
 

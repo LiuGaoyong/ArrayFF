@@ -2493,3 +2493,163 @@ def test_executor_map_distributed_chunked_flattens_broadcast_handles() -> None:
     assert res == [float(i) + 36.0 for i in range(10)]
     assert ex.submit_calls == 4  # ceil(10 / 3) chunks
     assert ex.released == 2  # both scattered handles released
+
+
+class _RotatingCacheWorker(WorkerCacheMixin):
+    """Worker exercising latest & LRU caches with controlled exceptions."""
+
+    def __init__(self, slot: int) -> None:
+        super().__init__()
+        self.slot = slot
+
+    def use_latest(self, payload: np.ndarray, fail: bool = False) -> float:
+        if fail:
+            raise ValueError("intentional task failure after cache resolve")
+        return float(payload.sum())
+
+    def use_lru(self, payload: np.ndarray, fail: bool = False) -> float:
+        if fail:
+            raise ValueError("intentional lru task failure")
+        return float(payload.sum())
+
+
+def _make_rotating_cache_worker(slot: int) -> _RotatingCacheWorker:
+    return _RotatingCacheWorker(slot)
+
+
+def test_worker_pool_cache_mirror_survives_exception_and_pipelined_rotation():
+    """Cache mirrors never emit stale CACHE_SENTINEL on errors or pipelines."""
+    from arrayff.parallel.protocol import _DriverSlotMirror
+
+    specs = {
+        "use_latest": MethodCacheSpec(latest_slots={0: "lat"}, affinity_arg=0),
+        "use_lru": MethodCacheSpec(
+            lru_slots={0: ("lru", 2)}, affinity_arg=0
+        ),
+    }
+    a0 = np.array([1.0, 2.0])
+    a1 = np.array([10.0, 20.0])
+    a2 = np.array([100.0, 200.0])
+
+    # 1. SerialWorkerPool + LocalWorkerPool(max_inflight_per_worker=2)
+    pools: list[Any] = [
+        SerialWorkerPool(
+            _make_rotating_cache_worker, method_cache_specs=specs
+        ),
+        LocalWorkerPool(
+            _make_rotating_cache_worker,
+            size=1,
+            max_inflight_per_worker=2,
+            method_cache_specs=specs,
+        ),
+    ]
+    for pool in pools:
+        with pool:
+            # --- Case A: worker exception after cache mutation (latest) ---
+            assert pool.run_one("use_latest", a0, cache_keys={0: "k0"}) == 3.0
+            with pytest.raises(ValueError, match="intentional"):
+                pool.run_one("use_latest", a1, True, cache_keys={0: "k1"})
+            # Must NOT send stale CACHE_SENTINEL for k0 (worker holds k1!).
+            assert pool.run_one("use_latest", a0, cache_keys={0: "k0"}) == 3.0
+
+            # --- Case B: worker exception after LRU eviction ---
+            assert pool.run_one("use_lru", a0, cache_keys={0: "k0"}) == 3.0
+            assert pool.run_one("use_lru", a1, cache_keys={0: "k1"}) == 30.0
+            with pytest.raises(ValueError, match="intentional"):
+                pool.run_one("use_lru", a2, True, cache_keys={0: "k2"})
+            # k0 was evicted on worker before the error; must re-send full a0.
+            assert pool.run_one("use_lru", a0, cache_keys={0: "k0"}) == 3.0
+
+            # --- Case C: pipelined key rotation (k0 cached -> k1 then k0) ---
+            assert pool.run_one("use_latest", a0, cache_keys={0: "k0"}) == 3.0
+            pool.submit("use_latest", a1, meta="m1", cache_keys={0: "k1"})
+            pool.submit("use_latest", a0, meta="m0", cache_keys={0: "k0"})
+            res_lat = {m: (v, e) for v, m, e in pool.drain()}
+            assert res_lat["m1"] == (30.0, None)
+            assert res_lat["m0"] == (3.0, None)
+
+            # --- Case D: pipelined LRU eviction (k0,k1 -> k2 then k0) ---
+            assert pool.run_one("use_lru", a0, cache_keys={0: "k0"}) == 3.0
+            assert pool.run_one("use_lru", a1, cache_keys={0: "k1"}) == 30.0
+            pool.submit("use_lru", a2, meta="l2", cache_keys={0: "k2"})
+            pool.submit("use_lru", a0, meta="l0", cache_keys={0: "k0"})
+            res_lru = {m: (v, e) for v, m, e in pool.drain()}
+            assert res_lru["l2"] == (300.0, None)
+            assert res_lru["l0"] == (3.0, None)
+
+    # 2. Steady-state pipelined hits still use CACHE_SENTINEL, while
+    #    out-of-order commits invalidate conservatively.
+    mirror = _DriverSlotMirror()
+    spec_lat = specs["use_latest"]
+    c0, _, _, u0 = mirror.prepare_call((a0,), {}, spec_lat, {0: "k0"})
+    assert c0[0] is a0
+    mirror.begin_updates(u0)
+    mirror.commit_updates(u0)
+
+    # Two concurrent hits on k0 both emit CACHE_SENTINEL.
+    h1, _, _, uh1 = mirror.prepare_call((a0,), {}, spec_lat, {0: "k0"})
+    assert h1[0] is CACHE_SENTINEL and not uh1
+    h2, _, _, uh2 = mirror.prepare_call((a0,), {}, spec_lat, {0: "k0"})
+    assert h2[0] is CACHE_SENTINEL and not uh2
+
+    # Two concurrent writes (k1, k2) completing out of order invalidate mirror.
+    _, _, _, u1 = mirror.prepare_call((a1,), {}, spec_lat, {0: "k1"})
+    mirror.begin_updates(u1)
+    _, _, _, u2 = mirror.prepare_call((a2,), {}, spec_lat, {0: "k2"})
+    mirror.begin_updates(u2)
+    mirror.commit_updates(u2)  # newer write finishes first
+    mirror.commit_updates(u1)  # older write finishes second -> invalidate
+    assert "lat" not in mirror.latest
+    assert not mirror._pending_writes
+
+    # 3. Failed LRU read-hit rotates worker LRU order -> mirror must invalidate
+    #    so subsequent eviction never diverges and causes worker KeyError.
+    with SerialWorkerPool(
+        _make_rotating_cache_worker, method_cache_specs=specs
+    ) as sp:
+        assert sp.run_one("use_lru", a0, cache_keys={0: "k0"}) == 3.0
+        assert sp.run_one("use_lru", a1, cache_keys={0: "k1"}) == 30.0
+        with pytest.raises(ValueError, match="intentional"):
+            sp.run_one("use_lru", a0, True, cache_keys={0: "k0"})
+        assert sp.run_one("use_lru", a2, cache_keys={0: "k2"}) == 300.0
+        # k1 was evicted by worker (because failed read hit rotated k0 to MRU).
+        assert sp.run_one("use_lru", a1, cache_keys={0: "k1"}) == 30.0
+
+    # 4. Out-of-order LRU read hit + write must also invalidate conservatively.
+    m_lru = _DriverSlotMirror()
+    spec_lru = specs["use_lru"]
+    for arr_v, k in ((a0, "k0"), (a1, "k1")):
+        _, _, _, u = m_lru.prepare_call((arr_v,), {}, spec_lru, {0: k})
+        m_lru.begin_updates(u)
+        m_lru.commit_updates(u)
+    ca, _, _, ua = m_lru.prepare_call((a0,), {}, spec_lru, {0: "k0"})
+    assert ca[0] is CACHE_SENTINEL
+    m_lru.begin_updates(ua)
+    _, _, _, ub = m_lru.prepare_call((a2,), {}, spec_lru, {0: "k2"})
+    m_lru.begin_updates(ub)
+    # Write B commits before earlier read-hit A -> mirror LRU invalidated.
+    m_lru.commit_updates(ub)
+    assert "lru" not in m_lru.lru
+    m_lru.commit_updates(ua)
+    assert "lru" not in m_lru.lru
+
+
+def test_local_pool_submit_preserves_pending_on_broken_pipe():
+    """If a worker dies before a pipelined submit sends, previously pending
+    tasks on that slot must be surfaced via _buffered (not dropped).
+    """
+    import os
+    import signal
+
+    with LocalWorkerPool(
+        _make_stateful_worker, size=1, max_inflight_per_worker=2
+    ) as pool:
+        pool.submit("echo", 1, meta="t0")
+        proc = pool._procs[0]
+        assert proc is not None and proc.pid is not None
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.join(timeout=5.0)
+        pool.submit("echo", 2, meta="t1")
+        out = {m: (v, e) for v, m, e in pool.drain()}
+        assert set(out) == {"t0", "t1"}
+        assert out["t1"] == (6, None)

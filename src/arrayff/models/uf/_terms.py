@@ -95,7 +95,7 @@ def two_body(
         else view.r > 0.0
     )
     act = (
-        active_indices(inside, keep_empty=True)
+        active_indices(inside)
         if (not view.padded and cutoff2 is not None)
         else None
     )
@@ -274,7 +274,6 @@ def three_body(
     ):
         jk_act = active_indices(
             do("logical_and", sq_jk < cutoff3_jk * cutoff3_jk, sq_jk > 0.0),
-            keep_empty=True,
         )
         if jk_act is not None:
             if int(jk_act.shape[0]) == 0:

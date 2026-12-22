@@ -366,3 +366,145 @@ def test_pme_and_minres_match_ewald():
         **kw, solver="auto", solver_method="minres", pme_threshold=64
     )
     assert isinstance(auto_large._solver_for_atoms(atoms), PMESolver)
+
+
+def test_ewald_pme_skin_invariance_rank1_and_torch_minres_grad():
+    """Regressions: Ewald/PME skin>0 matches skin=0; near-singular periodic QEq
+    stays accurate via rank-1 shift; empty Atoms() works; Torch MINRES/CG has
+    no NaN backward on symmetric molecules and keeps grad on repeated calls;
+    CoulombTorch.as_potential preserves PME/Ewald parameters.
+    """
+    from arrayff.models.electrostatics import Coulomb
+
+    nacl = bulk("NaCl", "rocksalt", a=5.64, cubic=True)
+    nacl.rattle(0.05, seed=1)
+    nacl.set_initial_charges([1.0 if z == 11 else -1.0 for z in nacl.numbers])
+    for solver in ("ewald", "pme"):
+        c0 = Coulomb(solver=solver, skin=0.0, backend="numpy")
+        c1 = Coulomb(solver=solver, skin=1.5, backend="numpy")
+        r0 = c0.evaluate(nacl, properties=("energy", "forces", "stress"))
+        r1 = c1.evaluate(nacl, properties=("energy", "forces", "stress"))
+        assert r1["energy"] == pytest.approx(r0["energy"], abs=1e-10)
+        np.testing.assert_allclose(r1["forces"], r0["forces"], atol=1e-10)
+        np.testing.assert_allclose(r1["stress"], r0["stress"], atol=1e-10)
+
+    # Near-singular periodic QEq (FCC Cu3Ni): dense & CG agree tightly.
+    cu3ni = bulk("Cu", "fcc", a=3.6, cubic=True)
+    cu3ni.numbers[0] = 28
+    cu3ni.rattle(0.05, seed=4)
+    q_kw = dict(
+        chi={29: 4.48, 28: 4.40},
+        J={29: 7.45, 28: 7.60},
+        shielding=1.0,
+        kernel="gaussian",
+        backend="numpy",
+    )
+    qd = QEq(**q_kw, solver_method="dense").evaluate(
+        cu3ni, properties=("energy", "forces", "charges")
+    )
+    qc = QEq(**q_kw, solver_method="cg").evaluate(
+        cu3ni, properties=("energy", "forces", "charges")
+    )
+    assert qc["energy"] == pytest.approx(qd["energy"], abs=1e-10)
+    np.testing.assert_allclose(qc["charges"], qd["charges"], atol=1e-10)
+
+    # Empty Atoms() on QEq.
+    empty = Atoms()
+    qe = QEq(**q_kw, solver_method="dense").evaluate(
+        empty, properties=("energy", "forces", "charges")
+    )
+    assert qe["energy"] == 0.0
+    assert qe["forces"].shape == (0, 3)
+    assert qe["charges"].shape == (0,)
+
+    # PyTorch MINRES/CG relaxed-charge gradient on symmetric CH4 & 2nd call.
+    torch = pytest.importorskip("torch")
+    from arrayff.models.electrostatics._torch import CoulombTorch, QEqTorch
+
+    ch4 = Atoms(
+        "CH4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [0.63, 0.63, 0.63],
+            [-0.63, -0.63, 0.63],
+            [-0.63, 0.63, -0.63],
+            [0.63, -0.63, -0.63],
+        ],
+    )
+    for sm in ("minres", "cg"):
+        mod = QEqTorch(
+            [1, 6],
+            chi={1: 4.5, 6: 5.3},
+            J={1: 13.9, 6: 10.1},
+            shielding=1.0,
+            kernel="gaussian",
+            solver_method=sm,
+            charge_response="relaxed",
+        )
+        for _ in range(2):
+            mod.zero_grad()
+            sys, nbrs, prm = mod._context(ch4)
+            e = mod.total_energy(sys, nbrs, prm).sum()
+            e.backward()
+            for p in mod.parameters():
+                if p.requires_grad:
+                    assert p.grad is not None
+                    assert bool(torch.isfinite(p.grad).all())
+
+    ct = CoulombTorch(
+        [11, 17],
+        charges={11: 1.0, 17: -1.0},
+        solver="pme",
+        ewald_accuracy=1e-6,
+        pme_threshold=50,
+        pme_grid_spacing=0.6,
+        skin=0.4,
+    )
+    plain = ct.as_potential()
+    assert plain._ewald.accuracy == pytest.approx(1e-6)
+    assert plain.pme_threshold == 50
+    assert plain._pme.grid_spacing == pytest.approx(0.6)
+    assert plain.skin == pytest.approx(0.4)
+
+    # backend="numpy" + method="autodiff" on minres, cg, and pme must not hit
+    # raw-numpy float(ArrayBox) fast path.
+    pytest.importorskip("autograd")
+    h2o = Atoms(
+        "OH2",
+        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
+    )
+    for sm in ("minres", "cg"):
+        qm = QEq(
+            chi={1: 4.5, 8: 8.5},
+            J={1: 12.0, 8: 10.0},
+            shielding=1.0,
+            kernel="gaussian",
+            solver_method=sm,
+            backend="numpy",
+        )
+        ana = qm.evaluate(
+            h2o, properties=("energy", "forces"), method="analytic"
+        )
+        ad = qm.evaluate(
+            h2o, properties=("energy", "forces"), method="autodiff"
+        )
+        np.testing.assert_allclose(ad["forces"], ana["forces"], atol=1e-10)
+
+    qpme = QEq(
+        chi={11: 2.8, 17: 8.3},
+        J={11: 10.0, 17: 12.0},
+        shielding=1.5,
+        kernel="gaussian",
+        solver="pme",
+        solver_method="minres",
+        pme_grid_spacing=0.6,
+        backend="numpy",
+    )
+    ana_p = qpme.evaluate(
+        nacl, properties=("energy", "forces", "stress"), method="analytic"
+    )
+    ad_p = qpme.evaluate(
+        nacl, properties=("energy", "forces", "stress"), method="autodiff"
+    )
+    np.testing.assert_allclose(ad_p["forces"], ana_p["forces"], atol=1e-10)
+    np.testing.assert_allclose(ad_p["stress"], ana_p["stress"], atol=1e-10)

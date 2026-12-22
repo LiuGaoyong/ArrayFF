@@ -80,7 +80,12 @@ def default_suffix(component: Any) -> str:
     if name.startswith(("SW", "StillingerWeber")):
         return ".sw"
     if name.startswith("Tersoff"):
-        return ".tersoff"
+        variant = getattr(component, "variant", "standard")
+        return {
+            "mod": ".tersoff.mod",
+            "modc": ".tersoff.modc",
+            "zbl": ".tersoff.zbl",
+        }.get(variant, ".tersoff")
     if name.startswith("Vashishta"):
         return ".vashishta"
     if name.startswith(("KC", "KolmogorovCrespi")):
@@ -150,7 +155,7 @@ def _check_target(model: Any, path: pathlib.Path) -> None:
             )
         return
     if (
-        suffix in (".tersoff", ".mod", ".zbl")
+        suffix in (".tersoff", ".mod", ".modc", ".zbl")
         or ".tersoff" in path.name.lower()
     ):
         if not name.startswith("Tersoff"):
@@ -223,8 +228,8 @@ def _check_target(model: Any, path: pathlib.Path) -> None:
     raise ValueError(
         f"unknown export format {suffix!r}; use .ffield/.reax, "
         ".meam/.library, .eam.alloy/.eam.fs/.setfl, .adp, .sw, "
-        ".tersoff/.tersoff.mod/.tersoff.zbl, .vashishta, .KC/.KC-full, "
-        ".ILP, .snapcoeff, .uf3 or .json"
+        ".tersoff/.tersoff.mod/.tersoff.modc/.tersoff.zbl, .vashishta, "
+        ".KC/.KC-full, .ILP, .snapcoeff, .uf3 or .json"
     )
 
 
@@ -677,7 +682,7 @@ def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
         write_sw(params, path)
         return [path]
     if (
-        suffix in (".tersoff", ".mod", ".zbl")
+        suffix in (".tersoff", ".mod", ".modc", ".zbl")
         or ".tersoff" in path.name.lower()
     ):
         from arrayff.io.tersoff import write_tersoff

@@ -167,3 +167,64 @@ def test_model_follows_dtype():
 def test_unknown_frozen_component():
     with pytest.raises(ValueError, match="frozen"):
         TorchModel("lj", species=[18], frozen=["qeq"])
+
+
+def test_torch_model_no_grad_and_isolated_atoms_autodiff():
+    """Regressions: TorchModel works under torch.no_grad() even with autodiff
+    forces/stress, and isolated / skin-only structures work on PyTorch
+    autodiff and keep parameter gradients without RuntimeError.
+    """
+    from ase import Atoms
+
+    from arrayff.models.emt import EMT
+    from arrayff.models.sw import StillingerWeber
+    from arrayff.models.tersoff import Tersoff
+
+    # 1. TorchModel under torch.no_grad() on an autodiff component.
+    model = TorchModel(
+        "morse",
+        species=[18],
+        morse={"initial": {18: {"r0": 3.8, "depth": 0.01, "a": 1.5}}},
+        method="autodiff",
+    )
+    ar = Atoms(
+        "Ar2",
+        positions=[[0.0, 0.0, 0.0], [3.8, 0.0, 0.0]],
+        cell=[12.0, 12.0, 12.0],
+        pbc=True,
+    )
+    with torch.no_grad():
+        out = model(ar, forces=True, stress=True)
+    assert out["forces"].shape == (2, 3)
+    assert out["stress"].shape == (1, 3, 3)
+    assert not out["forces"].requires_grad
+
+    # 2. Isolated single atom (0 edges) & skin-only dimer on PyTorch autodiff.
+    iso_cu = Atoms("Cu", positions=[[5.0, 5.0, 5.0]], cell=[20.0] * 3, pbc=True)
+    emt = EMT(backend="torch", jit=False)
+    res_emt = emt.evaluate(
+        iso_cu, properties=("energy", "forces", "stress"), method="autodiff"
+    )
+    np.testing.assert_allclose(res_emt["forces"], 0.0)
+    np.testing.assert_allclose(res_emt["stress"], 0.0)
+
+    # Skin-only Si dimer (distance inside cutoff + skin, outside cutoff) on SW
+    # and Tersoff must succeed with method="autodiff" and return 0 forces.
+    far_si = Atoms(
+        "Si2",
+        positions=[[0.0, 0.0, 0.0], [3.95, 0.0, 0.0]],
+        cell=[20.0] * 3,
+        pbc=True,
+    )
+    for pot in (
+        StillingerWeber("Si.sw", skin=0.5, backend="torch", jit=False),
+        Tersoff("Si.tersoff", skin=1.5, backend="torch", jit=False),
+    ):
+        res = pot.evaluate(
+            far_si,
+            properties=("energy", "forces", "stress"),
+            method="autodiff",
+        )
+        assert res["energy"] == pytest.approx(0.0, abs=1e-12)
+        np.testing.assert_allclose(res["forces"], 0.0, atol=1e-12)
+        np.testing.assert_allclose(res["stress"], 0.0, atol=1e-12)

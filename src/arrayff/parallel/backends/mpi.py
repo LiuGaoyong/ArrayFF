@@ -1189,7 +1189,7 @@ class MPIWorkerPool:
         self._inflight_sends.append((req, buf))
         if len(self._inflight_sends) >= 32:
             self._prune_sends()
-        self._sched.acquire(slot)
+        self._sched.acquire(slot, updates)
         self._pending[cid] = (slot, meta, updates)
         return cid
 
@@ -1235,6 +1235,8 @@ class MPIWorkerPool:
             if updates:
                 self._sched.commit_updates(slot, updates)
             return (payload, meta, None)
+        if updates:
+            self._sched.discard_updates(slot, updates)
         return (None, meta, payload)
 
     def wait_batch(
@@ -1318,6 +1320,8 @@ class MPIWorkerPool:
                             self._sched.commit_updates(slot, updates)
                         out.append((payload, meta, None))
                     else:
+                        if updates:
+                            self._sched.discard_updates(slot, updates)
                         out.append((None, meta, payload))
         else:
             deadline = time.monotonic() + max(0.0, float(timeout))

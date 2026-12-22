@@ -373,19 +373,30 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         if stale:
             self._neighbors.clear()
 
+    def _element_slots(self, elements: Any) -> list[int]:
+        z_slot = {z: n for n, z in enumerate(self.elements)}
+        sym_slot = {s: n for n, s in enumerate(self.symbols)}
+        raw = [int(z) for z in elements]
+        mapped_syms = self._map_symbols(np.asarray(raw, dtype=np.int64))
+        slots: list[int] = []
+        for z, sym in zip(raw, mapped_syms, strict=True):
+            if z in z_slot:
+                slots.append(z_slot[z])
+            elif sym in sym_slot:
+                slots.append(sym_slot[sym])
+            else:
+                raise ValueError(
+                    f"ReaxFFTorch was built for elements {self.elements} "
+                    f"({self.symbols}), got Z={z} (mapped to {sym!r})"
+                )
+        return slots
+
     def _check_elements(self, elements: Any) -> list[int]:
-        found = [int(z) for z in elements]
-        if not set(found) <= set(self.elements):
-            raise ValueError(
-                f"ReaxFFTorch was built for elements {self.elements}, got "
-                f"{found}"
-            )
-        return found
+        self._element_slots(elements)
+        return [int(z) for z in elements]
 
     def _bond_radius(self, elements: np.ndarray) -> np.ndarray:
-        self._check_elements(elements)
-        slot = {z: n for n, z in enumerate(self.elements)}
-        index = np.asarray([slot[int(z)] for z in elements], dtype=np.int64)
+        index = np.asarray(self._element_slots(elements), dtype=np.int64)
         return self._bond_reach[np.ix_(index, index)]
 
     def _context(self, atoms: Any) -> tuple[Any, Any, Any]:
@@ -488,11 +499,8 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         return tables
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
-        found = self._check_elements(elements)
-        slot = {z: n for n, z in enumerate(self.elements)}
-        index = torch.as_tensor(
-            [slot[z] for z in found], device=self._placement.device
-        )
+        slots = self._element_slots(elements)
+        index = torch.as_tensor(slots, device=self._placement.device)
 
         def select(value: torch.Tensor, rank: int) -> torch.Tensor:
             for axis in range(rank):

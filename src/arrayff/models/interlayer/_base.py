@@ -155,9 +155,19 @@ class _InterlayerPotential(Potential[dict[str, Any]]):
                 topo["normal_pairs"] = normal_pairs
             return Neighbors(pairs=pairs, extras=topo)
 
+        layer_sig: tuple[Any, ...] = (atoms.numbers.tobytes(),)
+        if self.explicit_layers is not None:
+            layer_sig += ("explicit", self.explicit_layers.tobytes())
+        else:
+            for lkey in ("mol-id", "layer", "mol_id"):
+                if lkey in atoms.arrays:
+                    arr = np.asarray(atoms.arrays[lkey], dtype=np.int64)
+                    layer_sig += (lkey, arr.tobytes())
+                    break
+
         return self._neighbors.get(
             atoms,
             self._cutoff_for(atoms),
             build,
-            self._table_options() + self._extra_table_options(),
+            self._table_options() + self._extra_table_options() + layer_sig,
         )

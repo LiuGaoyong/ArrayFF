@@ -174,11 +174,7 @@ class StillingerWeber(Potential[dict[str, Any]]):
         inside2 = view.valid(do("logical_and", view.r < cut2, view.r > 0.0))
         n_edges = int(view.r.shape[0])
         n_atoms = int(system.positions.shape[0])
-        act2 = (
-            active_indices(inside2, keep_empty=True)
-            if not view.padded
-            else None
-        )
+        act2 = active_indices(inside2) if not view.padded else None
         if act2 is not None:
             if int(act2.shape[0]) == 0:
                 zeros_n = do("zeros", (n_atoms,), like=view.r)
