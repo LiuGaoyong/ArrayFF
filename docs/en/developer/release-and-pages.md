@@ -29,14 +29,22 @@ The built static site outputs:
 
 ## Automated CI/CD Triggers
 
-- **Pull requests & pushes (`pytest.yml`)**: runs `ruff`, `pyright`, fast and
-  slow `pytest` matrices, minimal hard-dependency tests, and `mkdocs build --strict`.
-- **Documentation updates (`docs.yml`)**: builds and deploys to
-  `https://liugaoyong.github.io/ArrayFF/` on:
-  - `push` to `main` touching `docs/**` or `mkdocs.yml`;
-  - `release: [published]`;
-  - `workflow_call` invoked automatically by `publish.yml` after tag releases;
-  - manual `workflow_dispatch`.
+- **Code quality & tests (`pytest.yml`)**: runs `ruff`, `uv lock --check`,
+  `pyright`, fast (`3.12`/`3.13`), slow, and minimal hard-dependency tests on
+  PRs and pushes to `main` (skipping docs-only edits via `paths-ignore`), and
+  is reused by `publish.yml` via `workflow_call` to gate every tag release.
+- **Documentation build & deploy (`docs.yml`)**:
+  - Validates `mkdocs build --strict` on PRs touching `docs/**`, `mkdocs.yml`,
+    `src/arrayff/**/*.py`, `pyproject.toml`, or `.github/workflows/docs.yml`
+    (build only, no deployment);
+  - Builds and deploys `https://liugaoyong.github.io/ArrayFF/` on pushes to
+    `main` touching those paths, every `v*` tag push, manual `release:
+    [published]`, or `workflow_dispatch`.
+- **Releases (`publish.yml`)**: runs on `v*` tag pushes (and `workflow_dispatch`
+  dry-run builds); verifies tag/version parity against `pyproject.toml`, gates
+  on `pytest.yml`, builds wheel/sdist/conda artifacts, publishes to PyPI, and
+  creates/updates the GitHub Release (marking PEP 440 pre-releases
+  automatically).
 
 ## Release Checklist
 
@@ -58,6 +66,6 @@ The built static site outputs:
    .venv/bin/python -m pytest src/tests -n 8 -m slow
    NO_MKDOCS_2_WARNING=1 uv run --extra docs --no-sync mkdocs build --strict
    ```
-5. Tag and push `vX.Y.Z` — `publish.yml` builds wheels/conda packages, publishes
-   to PyPI, creates the GitHub Release, and invokes `docs.yml` to refresh
-   GitHub Pages.
+5. Tag and push `vX.Y.Z` — `publish.yml` gates on `pytest.yml` + `check_tag`,
+   builds wheels/conda packages, publishes to PyPI, and creates the GitHub
+   Release, while `docs.yml` refreshes GitHub Pages independently on the tag.

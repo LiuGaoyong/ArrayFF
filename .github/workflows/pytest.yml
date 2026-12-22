@@ -1,9 +1,28 @@
 name: Test
 
 on:
-  pull_request:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "mkdocs.yml"
+      - "**/*.md"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "mkdocs.yml"
+      - "**/*.md"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+  workflow_call: # reused by publish.yml to gate tag releases
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' && !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   UV_INDEX: https://pypi.org/simple
@@ -11,15 +30,18 @@ env:
 
 jobs:
   lint:
+    name: Ruff & Lockfile
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
       - run: uvx ruff check src
+      - run: uv lock --check
 
   typecheck:
     # pyright exits non-zero only on errors; warnings are reported but
     # do not fail the job (no --warnings flag).
+    name: Pyright
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -30,6 +52,7 @@ jobs:
         shell: bash
 
   test:
+    name: Test (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -46,6 +69,7 @@ jobs:
   slow:
     # JAX compilation and LAMMPS comparisons.  LAMMPS tests skip when
     # lmp_serial is not on the runner.
+    name: Slow (JAX / LAMMPS)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -58,6 +82,7 @@ jobs:
   minimal:
     # Hard dependencies only: no autograd, autoray, torch or jax. Autodiff
     # tests must skip, and torch/jax/builder tests must skip.
+    name: Minimal (Hard Dependencies)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

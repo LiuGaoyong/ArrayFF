@@ -25,12 +25,11 @@ NO_MKDOCS_2_WARNING=1 uv run --no-sync mkdocs serve
 
 ## 自动化 CI/CD 触发机制
 
-- **PR 与主分支质量门禁（`pytest.yml`）**：自动执行 `ruff`、`pyright`、快速/慢速与最小依赖测试矩阵，以及 `mkdocs build --strict` 严格文档检查。
-- **双语站点部署（`docs.yml`）**：在以下场景自动构建并发布至 `https://liugaoyong.github.io/ArrayFF/`：
-  - `main` 分支修改 `docs/**` 或 `mkdocs.yml` 时自动触发；
-  - GitHub Release 发布（`release: [published]`）时自动触发；
-  - 推送 `v*` 标签触发 `publish.yml` 发布 PyPI 与 GitHub Release 后，通过 `workflow_call` 自动联动部署；
-  - 支持随时通过 `workflow_dispatch` 手动部署。
+- **代码质量与测试门禁（`pytest.yml`）**：在 PR 与推送 `main` 时运行 `ruff`、`uv lock --check`、`pyright`、Python 3.12/3.13 快速矩阵、慢速与最小硬依赖测试（通过 `paths-ignore` 自动跳过纯文档改动），并经由 `workflow_call` 被 `publish.yml` 复用为发版前置硬门禁。
+- **双语文档校验与发布（`docs.yml`）**：
+  - PR 触及 `docs/**`、`mkdocs.yml`、`src/arrayff/**/*.py`、`pyproject.toml` 或 `.github/workflows/docs.yml` 时执行严格构建校验（仅构建不部署）；
+  - 推送 `main`（同路径）、推送任意 `v*` 标签、手动发布 GitHub Release 或手动 `workflow_dispatch` 时自动构建并部署至 `https://liugaoyong.github.io/ArrayFF/`。
+- **打包与发版（`publish.yml`）**：仅由 `v*` 标签推送（以及 `workflow_dispatch` 干跑打包校验）触发；先执行 `pytest.yml` 全量门禁与 `check_tag`（校验标签与 `pyproject.toml` 版本号一致），全部通过后再发布 PyPI 并创建/更新 GitHub Release（自动识别 PEP 440 预发布版本）。
 
 ## 发版核查清单
 
@@ -51,4 +50,4 @@ NO_MKDOCS_2_WARNING=1 uv run --no-sync mkdocs serve
    .venv/bin/python -m pytest src/tests -n 8 -m slow
    NO_MKDOCS_2_WARNING=1 uv run --extra docs --no-sync mkdocs build --strict
    ```
-5. 推送 `vX.Y.Z` 标签后，`publish.yml` 将自动构建 wheel 与 conda 包、发布 PyPI、创建 GitHub Release 并联动刷新双语文档站点。
+5. 推送 `vX.Y.Z` 标签后，`publish.yml` 将先运行 `pytest.yml` 门禁与 `check_tag` 校验，通过后自动构建 wheel 与 conda 包、发布 PyPI 并创建 GitHub Release；`docs.yml` 同步独立响应标签推送并刷新双语文档站点。
