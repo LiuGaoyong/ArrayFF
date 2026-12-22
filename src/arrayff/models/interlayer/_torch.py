@@ -69,7 +69,9 @@ class KCTorch(KolmogorovCrespi, TorchPotential):
         self.A_param = nn.Parameter(base["A"].detach().clone())
         self._static_keys: list[str] = []
         for k, v in base.items():
-            if k not in ("C0", "C2", "C4", "C", "A"):
+            if k not in ("C0", "C2", "C4", "C", "A") and isinstance(
+                v, torch.Tensor
+            ):
                 self.register_buffer(f"_buf_{k}", v.detach().clone())
                 self._static_keys.append(k)
         self._init_placement(dtype, device)
@@ -200,7 +202,7 @@ class ILPTorch(ILP, TorchPotential):
         self.C6_param = nn.Parameter(base["C6"].detach().clone())
         self._static_keys: list[str] = []
         for k, v in base.items():
-            if k not in ("eps", "C", "C6"):
+            if k not in ("eps", "C", "C6") and isinstance(v, torch.Tensor):
                 self.register_buffer(f"_buf_{k}", v.detach().clone())
                 self._static_keys.append(k)
         self._init_placement(dtype, device)

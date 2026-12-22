@@ -258,6 +258,7 @@ class UF3(Potential[dict[str, Any]]):
             "pair_row": self._to_backend(rows["pair_row"]),
             "pair_knots": table(self.pair_table),
             "onebody": self._to_backend(rows["onebody"]),
+            "cutoff2": self.cutoff2,
         }
         if self.triple_tables is not None:
             params.update(
@@ -267,6 +268,7 @@ class UF3(Potential[dict[str, Any]]):
                 knots_ik=table(self.triple_tables[1]),
                 knots_jk=table(self.triple_tables[2]),
                 cutoff3=self.cutoff3,
+                cutoff3_jk=float(np.max(self.triple_tables[2].stop)),
                 any_swap=bool(np.any(rows["triple_swap"])),
                 filter_active=self.max_triplets is None,
                 shared_radial_knots=self._shared_radial_knots,

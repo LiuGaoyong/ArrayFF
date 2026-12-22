@@ -18,12 +18,12 @@ from ase import Atoms
 from ase.data import atomic_numbers, chemical_symbols
 from ase.units import Bohr
 
-from arrayff.core.dispatch import do
+from arrayff.core.dispatch import do, segment_sum
 from arrayff.core.exceptions import ScopeError
 from arrayff.core.system import System, graph_sum, graph_volume
 from arrayff.models.base import Potential
 from arrayff.neighbors.container import Neighbors
-from arrayff.neighbors.pairs import pair_view
+from arrayff.neighbors.pairs import half_edge_table, pair_view
 
 __all__ = ["EMT", "EMT_PARAMETERS", "EMT_PARAMETER_NAMES", "beta"]
 
@@ -151,6 +151,7 @@ class EMT(Potential[dict[str, Any]]):
     """
 
     name = "emt"
+    default_layout = "edges"
     pads_pairs = True
 
     def __init__(
@@ -394,9 +395,212 @@ class EMT(Potential[dict[str, Any]]):
         coefficient = do("where", inside, derivative / r_safe, 0.0)
         return energies, view, coefficient
 
+    def _emt_half_numpy(
+        self,
+        system: System,
+        nbrs: Neighbors,
+        params: dict[str, Any],
+        want: tuple[str, ...],
+    ) -> dict[str, Any] | None:
+        """Eager NumPy canonical half-edge fast path with cutoff compaction."""
+        if system.n_graphs != 1:
+            return None
+        positions = system.positions
+        species = system.species
+        if (
+            type(positions) is not np.ndarray
+            or type(species) is not np.ndarray
+            or type(params["s0"]) is not np.ndarray
+        ):
+            return None
+        half = half_edge_table(nbrs.pairs)
+        if half is None:
+            return None
+
+        view = pair_view(system, half)
+        n_atoms = view.n_atoms
+        dtype = positions.dtype
+        e0 = params["E0"][species]
+        with_derivatives = "forces" in want or "stress" in want
+
+        cutoff = float(params["cutoff"])
+        idx = np.flatnonzero((view.r < cutoff) & (view.r > 0.0))
+        if idx.size == 0:
+            energies = (-e0).astype(dtype, copy=False)
+            out_empty: dict[str, Any] = {}
+            if "energy" in want:
+                out_empty["energy"] = np.array([energies.sum()], dtype=dtype)
+            if "energies" in want:
+                out_empty["energies"] = energies
+            if "forces" in want:
+                out_empty["forces"] = np.zeros((n_atoms, 3), dtype=dtype)
+            if "stress" in want:
+                out_empty["stress"] = np.zeros((1, 3, 3), dtype=dtype)
+            return out_empty
+
+        r_in = view.r[idx]
+        src = half.source[idx]
+        tgt = half.target[idx]
+        rc = float(params["rc"])
+        acut = float(params["acut"])
+        w = 1.0 / (1.0 + np.exp(acut * (r_in - rc)))
+        single_species = len(params["s0"]) == 1
+
+        if single_species:
+            s0 = float(params["s0"][0])
+            eta2 = float(params["eta2"][0])
+            kappa = float(params["kappa"][0])
+            inv12g1 = float(params["inv12gamma1"][0])
+            lam = float(params["lambda"][0])
+            v0 = float(params["V0"][0])
+            nhalf_0 = float(params["neghalfv0overgamma2"][0])
+
+            exp_eta_w = np.exp(-eta2 * (r_in - beta * s0)) * w
+            sigma1 = (
+                np.bincount(src, weights=exp_eta_w, minlength=n_atoms)
+                + np.bincount(tgt, weights=exp_eta_w, minlength=n_atoms)
+            ).astype(dtype, copy=False)
+            has_neighbor = sigma1 > 0.0
+            sigma1_safe = np.where(has_neighbor, sigma1, 1.0)
+            ds = -np.log(sigma1_safe * inv12g1) / (beta * eta2)
+            exp_lam = np.exp(-lam * ds)
+            exp_kappa = np.exp(-kappa * ds)
+            e_embedding = (
+                e0 * (1.0 + lam * ds) * exp_lam + 6.0 * v0 * exp_kappa
+            )
+            es = nhalf_0 * np.exp(-kappa * (r_in / beta - s0)) * w
+
+            out: dict[str, Any] = {}
+            if "energies" in want:
+                e_pair = (
+                    np.bincount(src, weights=es, minlength=n_atoms)
+                    + np.bincount(tgt, weights=es, minlength=n_atoms)
+                ).astype(dtype, copy=False)
+                energies = np.where(
+                    has_neighbor, e_embedding + e_pair - e0, -e0
+                ).astype(dtype, copy=False)
+                out["energies"] = energies
+                if "energy" in want:
+                    out["energy"] = np.array([energies.sum()], dtype=dtype)
+            elif "energy" in want:
+                e_atom = np.where(has_neighbor, e_embedding - e0, -e0)
+                out["energy"] = np.array(
+                    [e_atom.sum() + 2.0 * es.sum()], dtype=dtype
+                )
+
+            if with_derivatives:
+                dw_over_w = acut * (w - 1.0)
+                dsigma1 = exp_eta_w * (dw_over_w - eta2)
+                dE_dds = (
+                    -e0 * lam * lam * ds * exp_lam
+                    - 6.0 * v0 * kappa * exp_kappa
+                )
+                dE_dsigma1 = dE_dds / (-beta * eta2 * sigma1_safe)
+                emb_deriv = (dE_dsigma1[src] + dE_dsigma1[tgt]) * dsigma1
+                pair_deriv = 2.0 * es * (dw_over_w - kappa / beta)
+                coeff = (emb_deriv + pair_deriv) / r_in
+                vec_in = view.vectors[idx]
+                g = coeff[:, None] * vec_in
+                if "forces" in want:
+                    out["forces"] = segment_sum(
+                        g, src, n_atoms
+                    ) - segment_sum(g, tgt, n_atoms)
+                if "stress" in want:
+                    virial = (g.T @ vec_in).reshape(1, 3, 3)
+                    out["stress"] = (
+                        virial / graph_volume(system)[:, None, None]
+                    )
+            return out
+
+        si = species[src]
+        sj = species[tgt]
+        s0_i = params["s0"][si]
+        s0_j = params["s0"][sj]
+        eta2_i = params["eta2"][si]
+        eta2_j = params["eta2"][sj]
+        kappa_i = params["kappa"][si]
+        kappa_j = params["kappa"][sj]
+        chi = params["n0"][sj] / params["n0"][si]
+        inv_chi = 1.0 / chi
+
+        exp_eta_j_w = np.exp(-eta2_j * (r_in - beta * s0_j)) * chi * w
+        exp_eta_i_w = np.exp(-eta2_i * (r_in - beta * s0_i)) * inv_chi * w
+        sigma1 = (
+            np.bincount(src, weights=exp_eta_j_w, minlength=n_atoms)
+            + np.bincount(tgt, weights=exp_eta_i_w, minlength=n_atoms)
+        ).astype(dtype, copy=False)
+        has_neighbor = sigma1 > 0.0
+        sigma1_safe = np.where(has_neighbor, sigma1, 1.0)
+        eta2 = params["eta2"][species]
+        inv12g1 = params["inv12gamma1"][species]
+        ds = -np.log(sigma1_safe * inv12g1) / (beta * eta2)
+        lam = params["lambda"][species]
+        kappa = params["kappa"][species]
+        v0 = params["V0"][species]
+        exp_lam = np.exp(-lam * ds)
+        exp_kappa = np.exp(-kappa * ds)
+        e_embedding = e0 * (1.0 + lam * ds) * exp_lam + 6.0 * v0 * exp_kappa
+
+        nhalf = params["neghalfv0overgamma2"]
+        es = (
+            nhalf[si] * np.exp(-kappa_j * (r_in / beta - s0_j)) * chi * w
+        )
+        eo = (
+            nhalf[sj] * np.exp(-kappa_i * (r_in / beta - s0_i)) * inv_chi * w
+        )
+
+        out = {}
+        if "energies" in want:
+            half_ep = 0.5 * (es + eo)
+            e_pair = (
+                np.bincount(src, weights=half_ep, minlength=n_atoms)
+                + np.bincount(tgt, weights=half_ep, minlength=n_atoms)
+            ).astype(dtype, copy=False)
+            energies = np.where(
+                has_neighbor, e_embedding + e_pair - e0, -e0
+            ).astype(dtype, copy=False)
+            out["energies"] = energies
+            if "energy" in want:
+                out["energy"] = np.array([energies.sum()], dtype=dtype)
+        elif "energy" in want:
+            e_atom = np.where(has_neighbor, e_embedding - e0, -e0)
+            out["energy"] = np.array(
+                [e_atom.sum() + (es + eo).sum()], dtype=dtype
+            )
+
+        if with_derivatives:
+            dw_over_w = acut * (w - 1.0)
+            dsigma1s = exp_eta_j_w * (dw_over_w - eta2_j)
+            dsigma1o = exp_eta_i_w * (dw_over_w - eta2_i)
+            dE_dds = (
+                -e0 * lam * lam * ds * exp_lam
+                - 6.0 * v0 * kappa * exp_kappa
+            )
+            dE_dsigma1 = dE_dds / (-beta * eta2 * sigma1_safe)
+            emb_deriv = (
+                dE_dsigma1[src] * dsigma1s + dE_dsigma1[tgt] * dsigma1o
+            )
+            pair_deriv = es * (dw_over_w - kappa_j / beta) + eo * (
+                dw_over_w - kappa_i / beta
+            )
+            coeff = (emb_deriv + pair_deriv) / r_in
+            vec_in = view.vectors[idx]
+            g = coeff[:, None] * vec_in
+            if "forces" in want:
+                out["forces"] = segment_sum(g, src, n_atoms) - segment_sum(
+                    g, tgt, n_atoms
+                )
+            if "stress" in want:
+                virial = (g.T @ vec_in).reshape(1, 3, 3)
+                out["stress"] = virial / graph_volume(system)[:, None, None]
+        return out
+
     def per_atom_energy(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
     ) -> Any:
+        fast = self._emt_half_numpy(system, nbrs, params, ("energies",))
+        if fast is not None:
+            return fast["energies"]
         energies, _, _ = self._emt_terms(
             system, nbrs, params, with_derivatives=False
         )
@@ -409,6 +613,9 @@ class EMT(Potential[dict[str, Any]]):
         params: dict[str, Any],
         want: tuple[str, ...],
     ) -> dict[str, Any]:
+        fast = self._emt_half_numpy(system, nbrs, params, want)
+        if fast is not None:
+            return fast
         with_derivatives = "forces" in want or "stress" in want
         energies, view, coefficient = self._emt_terms(
             system, nbrs, params, with_derivatives=with_derivatives

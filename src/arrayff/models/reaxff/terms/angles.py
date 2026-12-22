@@ -231,9 +231,11 @@ def valence_angles(
         def masked(value: Any, on: Any = on) -> Any:
             return do("where", on, value, 0.0)
 
-        # Valence angle.
-        lower_ij = safe_power(boa_ij, p_val4 - 1.0, on)
-        lower_jk = safe_power(boa_jk, p_val4 - 1.0, on)
+        # Valence angle: reuse boa ** p_val4 via division instead of 2 powers.
+        safe_boa_ij = do("where", on, boa_ij, 1.0)
+        safe_boa_jk = do("where", on, boa_jk, 1.0)
+        lower_ij = do("where", on, pow_ij / safe_boa_ij, 0.0)
+        lower_jk = do("where", on, pow_jk / safe_boa_jk, 0.0)
         df7_ij = p_val3 * p_val4 * (1.0 - f7_ij) * lower_ij
         df7_jk = p_val3 * p_val4 * (1.0 - f7_jk) * lower_jk
         df8 = -(p_val5 - 1.0) * (

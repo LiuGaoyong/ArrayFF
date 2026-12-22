@@ -867,28 +867,70 @@ def test_pqeq_torch_implicit_solver_selection(monkeypatch):
         module_file.PQEqTorch([1, 8], **_OH, implicit_solver="cg")
 
 
-def test_pqeq_universal_preset_cu_cluster_and_coverage() -> None:
-    """Ported from MetropolisMC/calculator/_jaxpqeq.py: 103-element preset."""
+def test_pqeq_universal_preset_heteronuclear_and_export(tmp_path) -> None:
+    """103-element universal preset: charge transfer, manual FD & export."""
+    import json
+
     from ase.cluster import Octahedron
 
+    from arrayff.io.export import export
     from arrayff.models.electrostatics.pqeq import (
         PQEQ_UNIVERSAL_LAM,
         PQEQ_UNIVERSAL_PARAMETERS,
     )
 
     assert len(PQEQ_UNIVERSAL_PARAMETERS) == 103
+    # Heteronuclear Cu-Ag Janus cluster (real charge transfer & shell relax).
     atoms = Octahedron("Cu", 3, 1)
+    atoms.positions -= atoms.get_center_of_mass()
+    atoms.numbers[atoms.positions[:, 2] > 0.0] = 47
     atoms.rattle(0.05, seed=4)
+
     model = PQEq(preset="universal", solver_method="dense", backend="numpy")
     assert model.lam == pytest.approx(PQEQ_UNIVERSAL_LAM)
     out = model.evaluate(atoms, properties=("energy", "forces", "charges"))
     assert float(np.sum(out["charges"])) == pytest.approx(0.0, abs=1e-8)
+    assert float(np.max(np.abs(out["charges"]))) > 1e-3
+    assert float(np.max(np.abs(out["forces"]))) > 1e-3
     assert np.isfinite(out["energy"])
-    f_fd = model.energy_and_forces(atoms, method="finite-difference")[1]
-    np.testing.assert_allclose(out["forces"], f_fd, rtol=1e-5, atol=1e-5)
+
+    # True manual central finite differences for forces on a subset of atoms.
+    h = 1e-5
+    f_fd = np.zeros((3, 3), dtype=float)
+    for idx in range(3):
+        for axis in range(3):
+            a_p = atoms.copy()
+            a_p.positions[idx, axis] += h
+            a_m = atoms.copy()
+            a_m.positions[idx, axis] -= h
+            f_fd[idx, axis] = -(
+                model.energy(a_p) - model.energy(a_m)
+            ) / (2.0 * h)
+    np.testing.assert_allclose(out["forces"][:3], f_fd, rtol=1e-5, atol=1e-5)
+
+    # Export preserves the universal 103-element table, not the 5-element one.
+    out_json = tmp_path / "pqeq_univ.json"
+    export(model, out_json)
+    payload = json.loads(out_json.read_text())
+    assert payload["preset"] == "universal"
+    assert len(payload["chi"]) == 103
+    assert "47" in payload["chi"]
 
     # Also covers heavy elements outside the 5-element default table (Ag, Pt).
     dimer = Atoms("PtAg", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]])
     res = model.evaluate(dimer, properties=("energy", "charges"))
     assert np.isfinite(res["energy"])
     assert float(np.sum(res["charges"])) == pytest.approx(0.0, abs=1e-8)
+
+
+def test_pqeq_torch_universal_preset() -> None:
+    pytest.importorskip("torch")
+    from arrayff.models.electrostatics._torch import PQEqTorch
+
+    dimer = Atoms("PtAg", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]])
+    ref = PQEq(preset="universal", solver_method="dense", backend="numpy")
+    mod = PQEqTorch([47, 78], preset="universal", solver_method="dense")
+    assert mod.energy(dimer) == pytest.approx(ref.energy(dimer), rel=1e-10)
+    plain = mod.as_potential()
+    assert plain.preset == "universal"
+    assert plain.energy(dimer) == pytest.approx(ref.energy(dimer), rel=1e-10)

@@ -204,8 +204,19 @@ def bond_state(
         return do("where", has, do("exp", scaled), 0.0)
 
     raw_s = (1.0 + bo_cut) * term("has_sigma", "r_s", "p_bo1", "p_bo2")
-    raw_pi = term("has_pi", "r_p", "p_bo3", "p_bo4")
-    raw_pi2 = term("has_pipi", "r_pp", "p_bo5", "p_bo6")
+    zero_b = 0.0 * r
+    if params.get("has_any_pi", True):
+        raw_pi = term("has_pi", "r_p", "p_bo3", "p_bo4")
+    else:
+        raw_pi = zero_b
+        if keep:
+            slopes.append(zero_b)
+    if params.get("has_any_pipi", True):
+        raw_pi2 = term("has_pipi", "r_pp", "p_bo5", "p_bo6")
+    else:
+        raw_pi2 = zero_b
+        if keep:
+            slopes.append(zero_b)
     raw = raw_s + raw_pi + raw_pi2
     bonded = do("logical_and", raw >= bo_cut, r <= bond_cut)
     bo_p = do("where", bonded, raw - bo_cut, 0.0)

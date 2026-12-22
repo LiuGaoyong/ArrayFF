@@ -11,11 +11,65 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
+import numpy as np
+
 from arrayff.core.dispatch import do, segment_sum
 from arrayff.core.system import System, graph_sum, lattice_shift
 from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
 
-__all__ = ["PairView", "pair_view"]
+__all__ = ["PairView", "half_edge_table", "pair_view"]
+
+
+def half_edge_table(table: Any) -> NeighborEdgeList | None:
+    """Return canonical undirected half-edge table on eager symmetric tables.
+
+    Returns ``None`` on padded, masked, non-NumPy, empty, or asymmetric tables.
+    Cached on ``table.__dict__["_half_edge_table"]`` and invalidated by
+    :func:`~arrayff.neighbors.cache._apply_wrap_table`.
+    """
+    if not isinstance(table, NeighborEdgeList):
+        return None
+    if getattr(table, "mask", None) is not None:
+        return None
+    src = table.source
+    tgt = table.target
+    if type(src) is not np.ndarray or type(tgt) is not np.ndarray:
+        return None
+    n_edges = int(src.shape[0])
+    if n_edges == 0:
+        return None
+    cache_dict: Any = table.__dict__
+    cached = cache_dict.get("_half_edge_table")
+    if cached is not None:
+        return None if cached is False else cached
+    sx = np.asarray(table.shift_x)
+    sy = np.asarray(table.shift_y)
+    sz = np.asarray(table.shift_z)
+    pos_shift = (
+        (sx > 0)
+        | ((sx == 0) & (sy > 0))
+        | ((sx == 0) & (sy == 0) & (sz > 0))
+    )
+    half_mask = (src < tgt) | ((src == tgt) & pos_shift)
+    idx = np.flatnonzero(half_mask)
+    if (
+        int(idx.shape[0]) * 2 != n_edges
+        or int(src.sum()) != int(tgt.sum())
+        or int(sx.sum()) != 0
+        or int(sy.sum()) != 0
+        or int(sz.sum()) != 0
+    ):
+        cache_dict["_half_edge_table"] = False
+        return None
+    half = NeighborEdgeList(
+        source=src[idx],
+        target=tgt[idx],
+        shift_x=sx[idx],
+        shift_y=sy[idx],
+        shift_z=sz[idx],
+    )
+    cache_dict["_half_edge_table"] = half
+    return half
 
 
 class PairView(NamedTuple):
@@ -97,8 +151,81 @@ class PairView(NamedTuple):
         )
 
 
+def _try_pair_view_numpy(system: System, table: Any) -> PairView | None:
+    """Fast eager NumPy path using sparse nonzero shift offsets + einsum."""
+    if not isinstance(table, NeighborEdgeList):
+        return None
+    if getattr(table, "mask", None) is not None or system.n_graphs != 1:
+        return None
+    positions = system.positions
+    source = table.source
+    target = table.target
+    if (
+        type(positions) is not np.ndarray
+        or type(source) is not np.ndarray
+        or type(target) is not np.ndarray
+    ):
+        return None
+    n_atoms = int(positions.shape[0])
+    vectors = positions[target]
+    vectors -= positions[source]
+    if len(source) > 0 and system.has_pbc:
+        cell = system.cell
+        if type(cell) is not np.ndarray:
+            return None
+        cell0 = cell[0]
+        cell_key = (cell0.tobytes(), positions.dtype)
+        cache_dict: Any = table.__dict__
+        cache = cache_dict.get("_nz_shift_cache")
+        if cache is None:
+            sx = np.asarray(table.shift_x)
+            sy = np.asarray(table.shift_y)
+            sz = np.asarray(table.shift_z)
+            nz_idx = np.flatnonzero((sx != 0) | (sy != 0) | (sz != 0))
+            if nz_idx.size > 0:
+                nz_shifts = np.column_stack(
+                    (sx[nz_idx], sy[nz_idx], sz[nz_idx])
+                ).astype(positions.dtype, copy=False)
+                nz_cart = nz_shifts @ cell0.astype(positions.dtype, copy=False)
+            else:
+                nz_shifts = np.empty((0, 3), dtype=positions.dtype)
+                nz_cart = np.empty((0, 3), dtype=positions.dtype)
+            cache_dict["_nz_shift_cache"] = (
+                nz_idx,
+                nz_shifts,
+                cell_key,
+                nz_cart,
+            )
+        else:
+            nz_idx, nz_shifts, prev_key, nz_cart = cache
+            if prev_key != cell_key and nz_idx.size > 0:
+                nz_cart = nz_shifts.astype(
+                    positions.dtype, copy=False
+                ) @ cell0.astype(positions.dtype, copy=False)
+                cache_dict["_nz_shift_cache"] = (
+                    nz_idx,
+                    nz_shifts,
+                    cell_key,
+                    nz_cart,
+                )
+        if nz_idx.size > 0:
+            vectors[nz_idx] += nz_cart
+    r = np.sqrt(np.einsum("ij,ij->i", vectors, vectors))
+    return PairView(
+        vectors=vectors,
+        r=r,
+        mask=None,
+        centre=source,
+        neighbour=target,
+        n_atoms=n_atoms,
+    )
+
+
 def pair_view(system: System, table: Any) -> PairView:
     """Return the :class:`PairView` of ``table`` for ``system``."""
+    fast = _try_pair_view_numpy(system, table)
+    if fast is not None:
+        return fast
     positions = system.positions
     n_atoms = int(positions.shape[0])
     if isinstance(table, NeighborPaddedTable):

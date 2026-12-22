@@ -236,6 +236,39 @@ def test_record_interval_keeps_last_step():
         call_optimization(molecule("H2O"), EMT(), record_interval=0)
 
 
+def test_call_optimization_logfile_trajectory_and_no_record(tmp_path):
+    from ase.io import read
+
+    traj_path = tmp_path / "opt.traj"
+    log_path = tmp_path / "opt.log"
+    res = call_optimization(
+        molecule("H2O"),
+        EMT(),
+        fmax=1e-2,
+        logfile=str(log_path),
+        trajectory=str(traj_path),
+        record_trajectory=False,
+    )
+    assert res.converged
+    assert len(res.lst) == 1
+    assert log_path.is_file() and log_path.stat().st_size > 0
+    frames = read(str(traj_path), index=":")
+    assert isinstance(frames, list) and len(frames) >= 2
+    # Appending to the same trajectory preserves previous frames.
+    n_prev = len(frames)
+    res2 = call_optimization(
+        res.latest.copy(),
+        EMT(),
+        fmax=1e-3,
+        trajectory=str(traj_path),
+        append_trajectory=True,
+        record_trajectory=False,
+    )
+    assert res2.converged
+    frames2 = read(str(traj_path), index=":")
+    assert isinstance(frames2, list) and len(frames2) >= n_prev + 1
+
+
 def test_neb_latest_without_convergence():
     images = [_ar_cluster() for _ in range(3)]
     images[-1].positions[0] += 2.0

@@ -19,8 +19,10 @@ Exploits two exact SU(2) symmetries of the hyperspherical harmonics:
 
 from __future__ import annotations
 
+import dataclasses as dc
 import functools
 import math
+import sys
 from typing import Any
 
 import numpy as np
@@ -29,6 +31,8 @@ from arrayff.core.dispatch import do
 from arrayff.io.snap import bispectrum_indices
 
 __all__ = [
+    "apply_su2_adjoint_half_complex_numpy",
+    "apply_su2_adjoint_half_numpy",
     "bispectrum_and_adjoint",
     "bispectrum_zero",
     "build_cg_tables",
@@ -195,6 +199,75 @@ def _pack_groups(
     return groups
 
 
+def _pack_buckets_np(
+    groups_np: dict[
+        tuple[int, int],
+        tuple[
+            tuple[int, ...],
+            tuple[int, ...],
+            np.ndarray,
+            tuple[np.ndarray, ...],
+        ],
+    ],
+) -> dict[tuple[int, int], tuple[Any, ...]]:
+    """Pack sparse magnetic-quantum-number buckets for fast NumPy BLAS."""
+    out: dict[tuple[int, int], tuple[Any, ...]] = {}
+    for (ja, jb), (jcs, has, c_x_yd, cg_zw_list) in groups_np.items():
+        x, y = ja + 1, jb + 1
+        d_half = sum(has)
+        c_stack = c_x_yd.reshape(x, y, d_half)
+        cg_zw_t_list = tuple(np.ascontiguousarray(g.T) for g in cg_zw_list)
+        k_to_ti: list[tuple[int, int]] = []
+        for t_idx, ha in enumerate(has):
+            for ia in range(ha):
+                k_to_ti.append((t_idx, ia))
+
+        def _make_buckets(
+            fold_diag: bool,
+            ja_: int = ja,
+            jb_: int = jb,
+            y_: int = y,
+            c_stack_: np.ndarray = c_stack,
+            k_to_ti_: list[tuple[int, int]] = k_to_ti,
+        ) -> tuple[
+            tuple[slice, slice, tuple[tuple[int, int], ...], np.ndarray], ...
+        ]:
+            buckets: list[
+                tuple[slice, slice, tuple[tuple[int, int], ...], np.ndarray]
+            ] = []
+            for s in range((ja_ + jb_) // 2 + 1):
+                lo1 = max(0, s - jb_)
+                hi1 = min(ja_, s // 2 if fold_diag else s)
+                if lo1 > hi1:
+                    continue
+                i1s = np.arange(lo1, hi1 + 1, dtype=np.intp)
+                i2s = s - i1s
+                c_sub_raw = c_stack_[i1s, i2s, :].T.copy()
+                if fold_diag:
+                    c_sub_raw *= np.where(i1s < i2s, 2.0, 1.0)[None, :]
+                ks = np.flatnonzero(np.any(c_sub_raw != 0.0, axis=1))
+                if len(ks) > 0:
+                    hi2 = s - lo1
+                    lo2 = s - hi1
+                    sl1 = slice(lo1, hi1 + 1)
+                    sl2_rev = slice(y_ - 1 - hi2, y_ - lo2)
+                    targets = tuple(k_to_ti_[int(k)] for k in ks)
+                    buckets.append(
+                        (
+                            sl1,
+                            sl2_rev,
+                            targets,
+                            np.ascontiguousarray(c_sub_raw[ks]),
+                        )
+                    )
+            return tuple(buckets)
+
+        b_full = _make_buckets(False)
+        b_diag = _make_buckets(True) if ja == jb else b_full
+        out[(ja, jb)] = (jcs, has, b_full, b_diag, cg_zw_t_list)
+    return out
+
+
 @functools.lru_cache(maxsize=64)
 def build_snap_tables(
     twojmax: int,
@@ -218,6 +291,8 @@ def build_snap_tables(
 
     groups_fwd = _pack_groups(fwd_by_pair, cg)
     groups_all = _pack_groups(all_by_pair, cg)
+    buckets_fwd = _pack_buckets_np(groups_fwd)
+    buckets_all = _pack_buckets_np(groups_all)
 
     # Map every bispectrum column to its three SU(2) permuted Z contributions.
     raw_yi: dict[
@@ -302,6 +377,7 @@ def build_snap_tables(
     half_weights: list[np.ndarray] = []
     mirror_col_sgn: list[np.ndarray | None] = []
     mirror_row_sgn: list[np.ndarray | None] = []
+    adj_sgn: list[np.ndarray | None] = []
     rev_full: list[np.ndarray] = []
     rev_rem: list[np.ndarray | None] = []
     rev_col_src: list[np.ndarray | None] = []
@@ -332,6 +408,12 @@ def build_snap_tables(
                     (-1.0) ** (a_dst[:, None] - b_all[None, :])
                 )
             )
+            mb_half = np.arange(cw, dtype=np.int64)
+            adj_sgn.append(
+                np.ascontiguousarray(
+                    (-1.0) ** (mb_half[None, :] - a_dst[:, None])
+                )
+            )
             rev_rem.append(np.arange(rem - 1, -1, -1, dtype=np.int64))
             rev_col_src.append(
                 np.arange(twoj, twoj - cw, -1, dtype=np.int64)
@@ -339,6 +421,7 @@ def build_snap_tables(
         else:
             mirror_col_sgn.append(None)
             mirror_row_sgn.append(None)
+            adj_sgn.append(None)
             rev_rem.append(None)
             rev_col_src.append(None)
 
@@ -348,12 +431,15 @@ def build_snap_tables(
         "rootpq": rootpq,
         "groups_fwd": groups_fwd,
         "groups_all": groups_all,
+        "buckets_fwd": buckets_fwd,
+        "buckets_all": buckets_all,
         "fwd_chan_pairs": tuple(fwd_chan_pairs),
         "all_chan_pairs": tuple(all_chan_pairs),
         "yi_plan": tuple(yi_plan),
         "half_weights": half_weights,
         "mirror_col_sgn": mirror_col_sgn,
         "mirror_row_sgn": mirror_row_sgn,
+        "adj_sgn": adj_sgn,
         "rev_full": rev_full,
         "rev_rem": rev_rem,
         "rev_col_src": rev_col_src,
@@ -363,6 +449,177 @@ def build_snap_tables(
 
 def _is_numpy_array(x: Any) -> bool:
     return type(x) is np.ndarray
+
+
+def _is_eager_torch_no_grad(*arrays: Any) -> bool:
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return False
+    tensor_cls = getattr(torch, "Tensor", None)
+    if tensor_cls is None or not isinstance(arrays[0], tensor_cls):
+        return False
+    if torch.jit.is_tracing():
+        return False
+    compiler = getattr(torch, "compiler", None)
+    if compiler is not None and compiler.is_compiling():
+        return False
+    is_ft = torch._C._functorch.is_functorch_wrapped_tensor
+    return not any(
+        isinstance(a, tensor_cls) and (a.requires_grad or is_ft(a))
+        for a in arrays
+    )
+
+
+def apply_su2_adjoint_half_complex_numpy(
+    uh: np.ndarray,
+    twoj: int,
+    adj_sgn: np.ndarray | None,
+) -> np.ndarray:
+    """Complex128 version of :func:`apply_su2_adjoint_half_numpy`."""
+    cw = twoj // 2 + 1
+    rem = twoj + 1 - cw
+    out = np.empty_like(uh)
+    out[:, :cw, :] = uh[:, :cw, :].swapaxes(1, 2).conj()
+    if rem > 0:
+        assert adj_sgn is not None
+        out[:, cw:, :] = (
+            adj_sgn[None, :, :]
+            * uh[:, twoj : twoj - cw : -1, rem - 1 :: -1].swapaxes(1, 2)
+        )
+    return out
+
+
+def _mirror_half_columns_complex_numpy(
+    uh: np.ndarray,
+    twoj: int,
+    col_sgn: np.ndarray | None,
+) -> np.ndarray:
+    """Expand complex128 ``(N, 2j+1, cw)`` half-column ``U`` to full square."""
+    if col_sgn is None:
+        return uh
+    cw = twoj // 2 + 1
+    rem = twoj + 1 - cw
+    n = int(uh.shape[0])
+    full = np.empty((n, twoj + 1, twoj + 1), dtype=np.complex128)
+    full[:, :, :cw] = uh
+    full[:, :, cw:] = col_sgn[None] * uh[:, ::-1, rem - 1 :: -1].conj()
+    return full
+
+
+def _uarray_forward_complex_numpy(
+    a_r: np.ndarray,
+    a_i: np.ndarray,
+    b_r: np.ndarray,
+    b_i: np.ndarray,
+    rootpq: list[
+        tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]
+    ],
+) -> list[np.ndarray]:
+    """Complex128 half-column NumPy fast path for forward ``U``."""
+    n_e = int(a_r.shape[0])
+    ac = (a_r - 1j * a_i)[:, None, None]
+    bc = (b_r - 1j * b_i)[:, None, None]
+    ac1 = (a_r - 1j * a_i)[:, None]
+    bc1 = (b_r - 1j * b_i)[:, None]
+    u_list: list[np.ndarray] = [np.ones((n_e, 1, 1), dtype=np.complex128)]
+
+    for twoj, (r_a, r_b, even_sgn, _) in enumerate(rootpq, start=1):
+        prev = u_list[-1]
+        cw = twoj // 2 + 1
+        pw = int(prev.shape[2])
+        u = np.empty((n_e, twoj + 1, cw), dtype=np.complex128)
+        pa = ac * prev
+        pb = bc * prev
+        ra_p = r_a[:, :pw]
+        rb_p = r_b[:, :pw]
+        np.multiply(ra_p[None, :-1, :], pa, out=u[:, :twoj, :pw])
+        u[:, -1, :pw] = -rb_p[None, -1, :] * pb[:, -1, :]
+        if twoj > 1:
+            u[:, 1:twoj, :pw] -= rb_p[None, 1:twoj, :] * pb[:, :-1, :]
+        if even_sgn is not None:
+            m = even_sgn[None, :] * prev[:, ::-1, -1].conj()
+            ca = ac1 * m
+            cb = bc1 * m
+            ra_c = r_a[:, -1]
+            rb_c = r_b[:, -1]
+            u[:, :twoj, -1] = ra_c[None, :-1] * ca
+            u[:, -1, -1] = -rb_c[-1] * cb[:, -1]
+            u[:, 1:twoj, -1] -= rb_c[None, 1:twoj] * cb[:, :-1]
+        u_list.append(u)
+    return u_list
+
+
+def _uarray_backward_complex_numpy(
+    a_r: np.ndarray,
+    a_i: np.ndarray,
+    b_r: np.ndarray,
+    b_i: np.ndarray,
+    u_list: list[np.ndarray],
+    y_list: list[np.ndarray],
+    rootpq: list[
+        tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]
+    ],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Complex128 half-column NumPy fast path for reverse ``U`` recurrence."""
+    a = (a_r + 1j * a_i)[:, None, None]
+    b = (b_r + 1j * b_i)[:, None, None]
+    a1 = (a_r + 1j * a_i)[:, None]
+    b1 = (b_r + 1j * b_i)[:, None]
+    g_a = np.zeros(len(a_r), dtype=np.complex128)
+    g_b = np.zeros(len(a_r), dtype=np.complex128)
+    adj = y_list[-1]
+
+    for twoj in range(len(rootpq), 0, -1):
+        r_a, r_b, even_sgn, _ = rootpq[twoj - 1]
+        prev = u_list[twoj - 1]
+        pw = int(prev.shape[2])
+        g_p = adj[:, :, :pw]
+        wa = g_p[:, :-1, :] * r_a[None, :-1, :pw]
+        wb = g_p[:, 1:, :] * r_b[None, 1:, :pw]
+        pc = prev.conj()
+        g_a += (wa * pc).sum(axis=(1, 2))
+        g_b -= (wb * pc).sum(axis=(1, 2))
+        dprev = a * wa - b * wb
+        if even_sgn is not None:
+            mc = even_sgn[None, :] * prev[:, ::-1, -1]
+            gc = adj[:, :, -1]
+            wca = gc[:, :-1] * r_a[None, :-1, -1]
+            wcb = gc[:, 1:] * r_b[None, 1:, -1]
+            g_a += (wca * mc).sum(axis=1)
+            g_b -= (wcb * mc).sum(axis=1)
+            dm = a1 * wca - b1 * wcb
+            dprev[:, :, -1] += (even_sgn[None, :] * dm.conj())[:, ::-1]
+        adj = y_list[twoj - 1] + dprev
+
+    return (
+        np.real(g_a).copy(),
+        (-np.imag(g_a)).copy(),
+        np.real(g_b).copy(),
+        (-np.imag(g_b)).copy(),
+    )
+
+
+def apply_su2_adjoint_half_numpy(
+    uh_r: np.ndarray,
+    uh_i: np.ndarray,
+    twoj: int,
+    adj_sgn: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Map half-column ``U^{(j)}(r)`` to half-column ``U^{(j)}(-r) = U†``."""
+    cw = twoj // 2 + 1
+    rem = twoj + 1 - cw
+    out_r = np.empty_like(uh_r)
+    out_i = np.empty_like(uh_i)
+    out_r[:, :cw, :] = uh_r[:, :cw, :].swapaxes(1, 2)
+    out_i[:, :cw, :] = -uh_i[:, :cw, :].swapaxes(1, 2)
+    if rem > 0:
+        assert adj_sgn is not None
+        sgn = adj_sgn[None, :, :]
+        src_r = uh_r[:, twoj : twoj - cw : -1, rem - 1 :: -1].swapaxes(1, 2)
+        src_i = uh_i[:, twoj : twoj - cw : -1, rem - 1 :: -1].swapaxes(1, 2)
+        out_r[:, cw:, :] = sgn * src_r
+        out_i[:, cw:, :] = sgn * src_i
+    return out_r, out_i
 
 
 def _mirror_half_columns_numpy(
@@ -607,6 +864,158 @@ def _uarray_backward_numpy(
     return g_ar, g_ai, g_br, g_bi
 
 
+def _uarray_forward_torch(
+    a_r: Any,
+    a_i: Any,
+    b_r: Any,
+    b_i: Any,
+    rootpq: list[tuple[Any, Any, Any, Any]],
+) -> tuple[list[Any], list[Any]]:
+    """Zero-cat eager PyTorch fast path when geometry requires no grad."""
+    import torch
+
+    n_e = int(a_r.shape[0])
+    dtype = a_r.dtype
+    device = a_r.device
+    u_r_list: list[Any] = [torch.ones((n_e, 1, 1), dtype=dtype, device=device)]
+    u_i_list: list[Any] = [torch.zeros((n_e, 1, 1), dtype=dtype, device=device)]
+
+    ar = a_r[:, None, None]
+    ai = a_i[:, None, None]
+    br = b_r[:, None, None]
+    bi = b_i[:, None, None]
+    ar1 = a_r[:, None]
+    ai1 = a_i[:, None]
+    br1 = b_r[:, None]
+    bi1 = b_i[:, None]
+
+    for twoj, (r_a, r_b, even_sgn, even_rev) in enumerate(rootpq, start=1):
+        prev_r = u_r_list[-1]
+        prev_i = u_i_list[-1]
+        cw = twoj // 2 + 1
+        pw = int(prev_r.shape[2])
+        u_r = torch.empty((n_e, twoj + 1, cw), dtype=dtype, device=device)
+        u_i = torch.empty((n_e, twoj + 1, cw), dtype=dtype, device=device)
+
+        pa_r = ar * prev_r + ai * prev_i
+        pa_i = ar * prev_i - ai * prev_r
+        pb_r = br * prev_r + bi * prev_i
+        pb_i = br * prev_i - bi * prev_r
+
+        ra_p = r_a[:, :pw]
+        rb_p = r_b[:, :pw]
+        u_r[:, :twoj, :pw] = ra_p[None, :-1, :] * pa_r
+        u_r[:, -1, :pw] = -rb_p[None, -1, :] * pb_r[:, -1, :]
+        if twoj > 1:
+            u_r[:, 1:twoj, :pw] -= rb_p[None, 1:twoj, :] * pb_r[:, :-1, :]
+
+        u_i[:, :twoj, :pw] = ra_p[None, :-1, :] * pa_i
+        u_i[:, -1, :pw] = -rb_p[None, -1, :] * pb_i[:, -1, :]
+        if twoj > 1:
+            u_i[:, 1:twoj, :pw] -= rb_p[None, 1:twoj, :] * pb_i[:, :-1, :]
+
+        if even_sgn is not None:
+            mr = even_sgn[None, :] * prev_r[:, even_rev, -1]
+            mi = -even_sgn[None, :] * prev_i[:, even_rev, -1]
+            c_ar = ar1 * mr + ai1 * mi
+            c_ai = ar1 * mi - ai1 * mr
+            c_br = br1 * mr + bi1 * mi
+            c_bi = br1 * mi - bi1 * mr
+            ra_c = r_a[:, -1]
+            rb_c = r_b[:, -1]
+            u_r[:, :twoj, -1] = ra_c[None, :-1] * c_ar
+            u_r[:, -1, -1] = -rb_c[-1] * c_br[:, -1]
+            u_r[:, 1:twoj, -1] -= rb_c[None, 1:twoj] * c_br[:, :-1]
+            u_i[:, :twoj, -1] = ra_c[None, :-1] * c_ai
+            u_i[:, -1, -1] = -rb_c[-1] * c_bi[:, -1]
+            u_i[:, 1:twoj, -1] -= rb_c[None, 1:twoj] * c_bi[:, :-1]
+
+        u_r_list.append(u_r)
+        u_i_list.append(u_i)
+    return u_r_list, u_i_list
+
+
+def _uarray_backward_torch(
+    a_r: Any,
+    a_i: Any,
+    b_r: Any,
+    b_i: Any,
+    u_r_list: list[Any],
+    u_i_list: list[Any],
+    y_r_list: list[Any],
+    y_i_list: list[Any],
+    rootpq: list[tuple[Any, Any, Any, Any]],
+) -> tuple[Any, Any, Any, Any]:
+    """Zero-cat eager PyTorch fast path for reverse U recurrence."""
+    import torch
+
+    g_ar = torch.zeros_like(a_r)
+    g_ai = torch.zeros_like(a_r)
+    g_br = torch.zeros_like(a_r)
+    g_bi = torch.zeros_like(a_r)
+
+    ar = a_r[:, None, None]
+    ai = a_i[:, None, None]
+    br = b_r[:, None, None]
+    bi = b_i[:, None, None]
+    ar1 = a_r[:, None]
+    ai1 = a_i[:, None]
+    br1 = b_r[:, None]
+    bi1 = b_i[:, None]
+
+    adj_r = y_r_list[-1]
+    adj_i = y_i_list[-1]
+
+    for twoj in range(len(rootpq), 0, -1):
+        r_a, r_b, even_sgn, even_rev = rootpq[twoj - 1]
+        prev_r = u_r_list[twoj - 1]
+        prev_i = u_i_list[twoj - 1]
+        pw = int(prev_r.shape[2])
+
+        gr_p = adj_r[:, :, :pw]
+        gi_p = adj_i[:, :, :pw]
+        ra_p = r_a[:, :pw]
+        rb_p = r_b[:, :pw]
+
+        wa_r = gr_p[:, :-1, :] * ra_p[None, :-1, :]
+        wa_i = gi_p[:, :-1, :] * ra_p[None, :-1, :]
+        wb_r = gr_p[:, 1:, :] * rb_p[None, 1:, :]
+        wb_i = gi_p[:, 1:, :] * rb_p[None, 1:, :]
+
+        g_ar += (wa_r * prev_r + wa_i * prev_i).sum(dim=(1, 2))
+        g_ai += (wa_r * prev_i - wa_i * prev_r).sum(dim=(1, 2))
+        g_br -= (wb_r * prev_r + wb_i * prev_i).sum(dim=(1, 2))
+        g_bi -= (wb_r * prev_i - wb_i * prev_r).sum(dim=(1, 2))
+
+        dprev_r = (ar * wa_r - ai * wa_i) - (br * wb_r - bi * wb_i)
+        dprev_i = (ai * wa_r + ar * wa_i) - (bi * wb_r + br * wb_i)
+
+        if even_sgn is not None:
+            mr = even_sgn[None, :] * prev_r[:, even_rev, -1]
+            mi = -even_sgn[None, :] * prev_i[:, even_rev, -1]
+            gc_r = adj_r[:, :, -1]
+            gc_i = adj_i[:, :, -1]
+            wca_r = gc_r[:, :-1] * r_a[None, :-1, -1]
+            wca_i = gc_i[:, :-1] * r_a[None, :-1, -1]
+            wcb_r = gc_r[:, 1:] * r_b[None, 1:, -1]
+            wcb_i = gc_i[:, 1:] * r_b[None, 1:, -1]
+
+            g_ar += (wca_r * mr + wca_i * mi).sum(dim=1)
+            g_ai += (wca_r * mi - wca_i * mr).sum(dim=1)
+            g_br -= (wcb_r * mr + wcb_i * mi).sum(dim=1)
+            g_bi -= (wcb_r * mi - wcb_i * mr).sum(dim=1)
+
+            dm_r = (ar1 * wca_r - ai1 * wca_i) - (br1 * wcb_r - bi1 * wcb_i)
+            dm_i = (ai1 * wca_r + ar1 * wca_i) - (bi1 * wcb_r + br1 * wcb_i)
+            dprev_r[:, :, -1] += (even_sgn[None, :] * dm_r)[:, even_rev]
+            dprev_i[:, :, -1] -= (even_sgn[None, :] * dm_i)[:, even_rev]
+
+        adj_r = y_r_list[twoj - 1] + dprev_r
+        adj_i = y_i_list[twoj - 1] + dprev_i
+
+    return g_ar, g_ai, g_br, g_bi
+
+
 def _uarray_forward(
     a_r: Any,
     a_i: Any,
@@ -621,6 +1030,8 @@ def _uarray_forward(
     """
     if _is_numpy_array(a_r):
         return _uarray_forward_numpy(a_r, a_i, b_r, b_i, rootpq)
+    if _is_eager_torch_no_grad(a_r, a_i, b_r, b_i):
+        return _uarray_forward_torch(a_r, a_i, b_r, b_i, rootpq)
     n_e = int(a_r.shape[0])
     u_r_list: list[Any] = [do("ones", (n_e, 1, 1), like=a_r)]
     u_i_list: list[Any] = [do("zeros", (n_e, 1, 1), like=a_r)]
@@ -686,6 +1097,12 @@ def uarray_and_backward(
     """
     if _is_numpy_array(a_r):
         return _uarray_backward_numpy(
+            a_r, a_i, b_r, b_i, u_r_list, u_i_list, y_r_list, y_i_list, rootpq
+        )
+    if _is_eager_torch_no_grad(
+        a_r, a_i, b_r, b_i, y_r_list[-1], y_i_list[-1]
+    ):
+        return _uarray_backward_torch(
             a_r, a_i, b_r, b_i, u_r_list, u_i_list, y_r_list, y_i_list, rootpq
         )
     g_ar = a_r * 0.0
@@ -996,6 +1413,302 @@ def bispectrum_zero(
     return b0
 
 
+@dc.dataclass
+class _ComplexZMap:
+    """Internal NumPy complex128 ``(ha, jc+1, N)`` cache passed to ``yi``."""
+
+    data: dict[tuple[int, int, int, int, int], np.ndarray]
+    n_atoms: int
+
+
+def _bispectrum_and_z_complex_numpy(
+    u_c: list[list[np.ndarray]],
+    idxb: tuple[tuple[int, int, int], ...],
+    buckets_np: dict[tuple[int, int], tuple[Any, ...]],
+    chan_pairs: tuple[tuple[int, int, int, int], ...],
+    half_weights: list[np.ndarray],
+    bnormflag: int,
+    bzero: np.ndarray | None,
+    species: np.ndarray,
+    chemflag: int,
+    keep_cache: bool,
+) -> tuple[np.ndarray, _ComplexZMap | None]:
+    """Bucketed complex128-view BLAS path given ``u_c[ch][j] (m, m, N)``."""
+    n_ch = len(u_c)
+    twojmax = len(u_c[0]) - 1
+    n = int(u_c[0][0].shape[2])
+    n_features = len(idxb) * (n_ch**3)
+    if n == 0:
+        b_empty = np.zeros((0, n_features), dtype=np.float64)
+        return b_empty, (_ComplexZMap({}, 0) if keep_cache else None)
+
+    u_c_rev = [[np.ascontiguousarray(u[::-1]) for u in ch] for ch in u_c]
+
+    max_x = twojmax + 1
+    kb_buf = np.empty(max_x * max_x * max_x * n, dtype=np.complex128)
+    qs_buf = np.empty(max_x * max_x * max_x * 2 * n, dtype=np.float64)
+
+    z_map_c: dict[tuple[int, int, int, int, int], np.ndarray] = {}
+    for ja, ca, jb, cb in chan_pairs:
+        jcs, has, b_full, b_diag, cg_zw_t_list = buckets_np[(ja, jb)]
+        buckets = b_diag if (ja == jb and ca == cb) else b_full
+        x, y = ja + 1, jb + 1
+        u1c = u_c[ca][ja]
+        u2c_r = u_c_rev[cb][jb]
+        z_list = [
+            np.empty((ha, jc + 1, 2 * n), dtype=np.float64)
+            for jc, ha in zip(jcs, has, strict=True)
+        ]
+        for sl1, sl2_rev, targets, c_sub in buckets:
+            nb = sl1.stop - sl1.start
+            kb = kb_buf[: nb * x * y * n].reshape(nb, x, y, n)
+            np.multiply(
+                u1c[sl1][:, :, None, :],
+                u2c_r[sl2_rev][:, None, :, :],
+                out=kb,
+            )
+            nk = len(targets)
+            qs = qs_buf[: nk * x * y * 2 * n].reshape(nk, x * y * 2 * n)
+            np.matmul(
+                c_sub,
+                kb.view(np.float64).reshape(nb, x * y * 2 * n),
+                out=qs,
+            )
+            qs3 = qs.reshape(nk, x * y, 2 * n)
+            for m, (t_idx, ia) in enumerate(targets):
+                np.matmul(cg_zw_t_list[t_idx], qs3[m], out=z_list[t_idx][ia])
+        for t_idx, (jc, ha) in enumerate(zip(jcs, has, strict=True)):
+            z_map_c[(ja, ca, jb, cb, jc)] = (
+                z_list[t_idx].view(np.complex128).reshape(ha, jc + 1, n)
+            )
+
+    b_mat = np.empty((n, n_features), dtype=np.float64)
+    col = 0
+    for c1 in range(n_ch):
+        for c2 in range(n_ch):
+            for c3 in range(n_ch):
+                for j1, j2, j in idxb:
+                    key = (
+                        (j1, c1, j2, c2, j)
+                        if (j1, c1) <= (j2, c2)
+                        else (j2, c2, j1, c1, j)
+                    )
+                    zc = z_map_c[key]
+                    ha = j // 2 + 1
+                    u3c = u_c[c3][j][:ha]
+                    scale = 1.0 / float(j + 1) if bnormflag else 1.0
+                    wa = half_weights[j][:, None, None]
+                    b_mat[:, col] = scale * np.sum(
+                        wa
+                        * (
+                            np.real(u3c) * np.real(zc)
+                            + np.imag(u3c) * np.imag(zc)
+                        ),
+                        axis=(0, 1),
+                    )
+                    col += 1
+
+    if bzero is not None:
+        if chemflag:
+            b_mat -= bzero[species]
+        else:
+            b_mat -= bzero
+    return b_mat, (_ComplexZMap(z_map_c, n) if keep_cache else None)
+
+
+def _bispectrum_and_z_numpy(
+    utot_r: list[list[np.ndarray]],
+    utot_i: list[list[np.ndarray]],
+    idxb: tuple[tuple[int, int, int], ...],
+    buckets_np: dict[tuple[int, int], tuple[Any, ...]],
+    chan_pairs: tuple[tuple[int, int, int, int], ...],
+    half_weights: list[np.ndarray],
+    bnormflag: int,
+    bzero: np.ndarray | None,
+    species: np.ndarray,
+    chemflag: int,
+    keep_cache: bool,
+) -> tuple[np.ndarray, _ComplexZMap | None]:
+    """Bucketed complex128-view BLAS path for NumPy float64 bispectrum."""
+    n_ch = len(utot_r)
+    u_c = [
+        [
+            np.ascontiguousarray((ur + 1j * ui).transpose(1, 2, 0))
+            for ur, ui in zip(utot_r[c], utot_i[c], strict=True)
+        ]
+        for c in range(n_ch)
+    ]
+    return _bispectrum_and_z_complex_numpy(
+        u_c,
+        idxb,
+        buckets_np,
+        chan_pairs,
+        half_weights,
+        bnormflag,
+        bzero,
+        species,
+        chemflag,
+        keep_cache,
+    )
+
+
+def _compute_yi_folded_complex_numpy(
+    z_cache: _ComplexZMap,
+    yi_plan: tuple[Any, ...],
+    g_b: np.ndarray,
+    n_ch: int,
+    twojmax: int,
+    mirror_row_sgn: list[np.ndarray | None],
+    half_weights: list[np.ndarray],
+    adj_sgn: list[np.ndarray | None],
+) -> tuple[list[list[np.ndarray]], list[list[np.ndarray]]]:
+    """Return complex128 folded ``(y_c, y_adj_c)`` for half-edge SNAP."""
+    n = z_cache.n_atoms
+    z_map_c = z_cache.data
+    y_acc: list[list[np.ndarray]] = [
+        [
+            np.zeros((j // 2 + 1, j + 1, n), dtype=np.complex128)
+            for j in range(twojmax + 1)
+        ]
+        for _ in range(n_ch)
+    ]
+    if n > 0:
+        for ja, ca, jb, cb, jc, targets in yi_plan:
+            zc = z_map_c[(ja, ca, jb, cb, jc)]
+            for tc, tj, cols, coeffs in targets:
+                w = coeffs[0] * g_b[:, cols[0]]
+                for col_i, coeff_i in zip(cols[1:], coeffs[1:], strict=True):
+                    w = w + coeff_i * g_b[:, col_i]
+                y_acc[tc][tj] += w[None, None, :] * zc
+
+    y_out: list[list[np.ndarray]] = []
+    y_adj: list[list[np.ndarray]] = []
+    for c in range(n_ch):
+        ch_y: list[np.ndarray] = []
+        ch_a: list[np.ndarray] = []
+        for j in range(twojmax + 1):
+            cw = j // 2 + 1
+            rem = j + 1 - cw
+            y_ha = y_acc[c][j].transpose(2, 0, 1)  # (N, ha, 2j+1)
+            row_sgn = mirror_row_sgn[j]
+            hw = half_weights[j][None, None, :]
+            if row_sgn is None:
+                unfold = np.ascontiguousarray(y_ha)
+            else:
+                unfold = np.empty((n, j + 1, cw), dtype=np.complex128)
+                unfold[:, :cw, :] = y_ha[:, :, :cw]
+                src_col_start = j + 1 - cw
+                sgn_c = row_sgn[None, :, :cw]
+                tail = (
+                    y_ha[:, rem - 1 :: -1, : src_col_start - 1 : -1].conj()
+                    if src_col_start > 0
+                    else y_ha[:, rem - 1 :: -1, ::-1].conj()
+                )
+                unfold[:, cw:, :] = sgn_c * tail
+            adj = apply_su2_adjoint_half_complex_numpy(unfold, j, adj_sgn[j])
+            adj *= hw
+            unfold *= hw
+            ch_y.append(unfold)
+            ch_a.append(adj)
+        y_out.append(ch_y)
+        y_adj.append(ch_a)
+    return y_out, y_adj
+
+
+def _compute_yi_complex_numpy(
+    z_cache: _ComplexZMap,
+    yi_plan: tuple[Any, ...],
+    g_b: np.ndarray,
+    n_ch: int,
+    twojmax: int,
+    mirror_row_sgn: list[np.ndarray | None],
+    half_weights: list[np.ndarray],
+    adj_sgn: list[np.ndarray | None] | None = None,
+) -> tuple[
+    list[list[np.ndarray]],
+    list[list[np.ndarray]],
+    list[list[np.ndarray]] | None,
+    list[list[np.ndarray]] | None,
+]:
+    """In-place NumPy ``compute_yi`` consuming :class:`_ComplexZMap`."""
+    n = z_cache.n_atoms
+    z_map_c = z_cache.data
+    y_c: list[list[np.ndarray]] = [
+        [
+            np.zeros((j // 2 + 1, j + 1, n), dtype=np.complex128)
+            for j in range(twojmax + 1)
+        ]
+        for _ in range(n_ch)
+    ]
+    if n > 0:
+        for ja, ca, jb, cb, jc, targets in yi_plan:
+            zc = z_map_c[(ja, ca, jb, cb, jc)]
+            for tc, tj, cols, coeffs in targets:
+                w = coeffs[0] * g_b[:, cols[0]]
+                for col_i, coeff_i in zip(cols[1:], coeffs[1:], strict=True):
+                    w = w + coeff_i * g_b[:, col_i]
+                y_c[tc][tj] += w[None, None, :] * zc
+
+    y_r_out: list[list[np.ndarray]] = []
+    y_i_out: list[list[np.ndarray]] = []
+    y_adj_r: list[list[np.ndarray]] | None = [] if adj_sgn is not None else None
+    y_adj_i: list[list[np.ndarray]] | None = [] if adj_sgn is not None else None
+
+    for c in range(n_ch):
+        ch_r: list[np.ndarray] = []
+        ch_i: list[np.ndarray] = []
+        ch_ar: list[np.ndarray] = []
+        ch_ai: list[np.ndarray] = []
+        for j in range(twojmax + 1):
+            cw = j // 2 + 1
+            rem = j + 1 - cw
+            yc = y_c[c][j]
+            yr_ha = np.real(yc).transpose(2, 0, 1)
+            yi_ha = np.imag(yc).transpose(2, 0, 1)
+            row_sgn = mirror_row_sgn[j]
+            hw = half_weights[j][None, None, :]
+            if row_sgn is None:
+                unfold_r = np.ascontiguousarray(yr_ha)
+                unfold_i = np.ascontiguousarray(yi_ha)
+            else:
+                unfold_r = np.empty((n, j + 1, cw), dtype=np.float64)
+                unfold_i = np.empty((n, j + 1, cw), dtype=np.float64)
+                unfold_r[:, :cw, :] = yr_ha[:, :, :cw]
+                unfold_i[:, :cw, :] = yi_ha[:, :, :cw]
+                src_col_start = j + 1 - cw
+                sgn_c = row_sgn[None, :, :cw]
+                unfold_r[:, cw:, :] = (
+                    sgn_c
+                    * yr_ha[:, rem - 1 :: -1, : src_col_start - 1 : -1]
+                    if src_col_start > 0
+                    else sgn_c * yr_ha[:, rem - 1 :: -1, ::-1]
+                )
+                unfold_i[:, cw:, :] = (
+                    -sgn_c
+                    * yi_ha[:, rem - 1 :: -1, : src_col_start - 1 : -1]
+                    if src_col_start > 0
+                    else -sgn_c * yi_ha[:, rem - 1 :: -1, ::-1]
+                )
+            if adj_sgn is not None:
+                ar, ai = apply_su2_adjoint_half_numpy(
+                    unfold_r, unfold_i, j, adj_sgn[j]
+                )
+                ar *= hw
+                ai *= hw
+                ch_ar.append(ar)
+                ch_ai.append(ai)
+            unfold_r *= hw
+            unfold_i *= hw
+            ch_r.append(unfold_r)
+            ch_i.append(unfold_i)
+        y_r_out.append(ch_r)
+        y_i_out.append(ch_i)
+        if y_adj_r is not None and y_adj_i is not None:
+            y_adj_r.append(ch_ar)
+            y_adj_i.append(ch_ai)
+    return y_r_out, y_i_out, y_adj_r, y_adj_i
+
+
 def bispectrum_and_adjoint(
     utot_r: list[list[Any]],
     utot_i: list[list[Any]],
@@ -1009,13 +1722,32 @@ def bispectrum_and_adjoint(
     chemflag: int,
     *,
     keep_cache: bool = False,
-) -> tuple[Any, dict[tuple[int, int, int, int, int], tuple[Any, Any]] | None]:
+    buckets_np: dict[tuple[int, int], tuple[Any, ...]] | None = None,
+) -> tuple[Any, Any]:
     """Compute bispectrum ``B (N, n_features)`` using grouped half-``a`` ``Z``.
 
     When ``keep_cache=True``, ``groups`` and ``chan_pairs`` cover all canonical
     ``idxz`` triples needed by :func:`compute_yi` and the resulting half-``a``
     ``Z`` map is returned for reuse in the backward pass.
     """
+    if (
+        buckets_np is not None
+        and _is_numpy_array(utot_r[0][0])
+        and utot_r[0][0].dtype == "float64"
+    ):
+        return _bispectrum_and_z_numpy(
+            utot_r,
+            utot_i,
+            idxb,
+            buckets_np,
+            chan_pairs,
+            half_weights,
+            bnormflag,
+            bzero,
+            species,
+            chemflag,
+            keep_cache,
+        )
     n_ch = len(utot_r)
     z_map: dict[tuple[int, int, int, int, int], tuple[Any, Any]] = {}
     for ja, ca, jb, cb in chan_pairs:
@@ -1065,7 +1797,7 @@ def bispectrum_and_adjoint(
 
 def compute_yi(
     utot_r: list[list[Any]],
-    z_map: dict[tuple[int, int, int, int, int], tuple[Any, Any]],
+    z_map: Any,
     yi_plan: tuple[Any, ...],
     g_b: Any,
     mirror_row_sgn: list[Any | None],
@@ -1082,6 +1814,17 @@ def compute_yi(
     """
     n_ch = len(utot_r)
     twojmax = len(utot_r[0]) - 1
+    if isinstance(z_map, _ComplexZMap):
+        yr, yi, _, _ = _compute_yi_complex_numpy(
+            z_map,
+            yi_plan,
+            g_b,
+            n_ch,
+            twojmax,
+            mirror_row_sgn,
+            half_weights,
+        )
+        return yr, yi
     y_r_ha: list[list[Any]] = [
         [utot_r[c][j][:, : j // 2 + 1, :] * 0.0 for j in range(twojmax + 1)]
         for c in range(n_ch)

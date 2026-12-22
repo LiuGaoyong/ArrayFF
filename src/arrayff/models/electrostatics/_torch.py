@@ -115,7 +115,7 @@ class QEqTorch(_ChargeTorch, QEq):
         ewald_cutoff: float = 10.0,
         shielded_cutoff: float = 20.0,
         charge_response: str = "frozen",
-        solver_method: str = "dense",
+        solver_method: str = "auto",
         skin: float = 0.0,
         builder: str = "auto",
         element_map: Mapping[int | str, int | str] | None = None,
@@ -198,7 +198,7 @@ class EEMTorch(_ChargeTorch, EEM):
         shielded_cutoff: float = 20.0,
         charge_response: str = "frozen",
         ke: float | None = None,
-        solver_method: str = "dense",
+        solver_method: str = "auto",
         skin: float = 0.0,
         builder: str = "auto",
         element_map: Mapping[int | str, int | str] | None = None,
@@ -306,19 +306,20 @@ class PQEqTorch(PQEq, TorchPotential):
     def __init__(
         self,
         species: list[int] | tuple[int, ...],
-        chi: float | dict[int, float],
-        J: float | dict[int, float],
-        spring: float | dict[int, float],
-        radius: float | dict[int, float],
-        charge: float | dict[int, float],
+        chi: float | dict[int, float] | None = None,
+        J: float | dict[int, float] | None = None,
+        spring: float | dict[int, float] | None = None,
+        radius: float | dict[int, float] | None = None,
+        charge: float | dict[int, float] | None = None,
         *,
-        lam: float = 0.5,
+        preset: str = "default",
+        lam: float | None = None,
         q_total: float = 0.0,
         field: tuple[float, float, float] | None = None,
-        solver_method: str = "cg",
+        solver_method: str = "auto",
         tol: float = 1e-10,
         max_iter: int = 100,
-        ewald_accuracy: float = 1e-8,
+        ewald_accuracy: float = 1e-10,
         ewald_cutoff: float = 8.0,
         site_skin: float = 0.5,
         implicit: bool = True,
@@ -346,6 +347,7 @@ class PQEqTorch(PQEq, TorchPotential):
             radius,
             spring,
             charge,
+            preset=preset,
             lam=lam,
             q_total=q_total,
             field=field,
@@ -361,24 +363,51 @@ class PQEqTorch(PQEq, TorchPotential):
         )
         self.elements = sorted({int(z) for z in species})
         elements = np.asarray(self.elements)
-        self.chi_param = nn.Parameter(
-            torch.as_tensor(per_element(chi, elements, "chi"), dtype=dtype)
+        mapped = self._map_elements(elements)
+        resolved = self._element_tables(elements)
+        chi_vals = (
+            resolved["chi"]
+            if chi is None
+            else per_element(chi, elements, "chi")
         )
-        hardness = per_element(J, elements, "J")
-        stiffness = per_element(spring, elements, "K_s")
+        hardness = (
+            resolved["hardness"]
+            if J is None
+            else per_element(J, elements, "J")
+        )
+        stiffness = (
+            resolved["spring"]
+            if spring is None
+            else per_element(spring, elements, "K_s")
+        )
+        radii = (
+            np.array(
+                [self._preset_table[int(z)][2] for z in mapped], dtype=float
+            )
+            if radius is None
+            else per_element(radius, elements, "radius")
+        )
+        self.chi_param = nn.Parameter(
+            torch.as_tensor(np.array(chi_vals, dtype=float), dtype=dtype)
+        )
         if np.any(hardness <= 0.0) or np.any(stiffness <= 0.0):
             raise ValueError("J and K_s must be positive")
         self.raw_J = nn.Parameter(
-            torch.log(torch.as_tensor(hardness, dtype=dtype))
+            torch.log(
+                torch.as_tensor(np.array(hardness, dtype=float), dtype=dtype)
+            )
         )
         self.raw_spring = nn.Parameter(
-            torch.log(torch.as_tensor(stiffness, dtype=dtype))
+            torch.log(
+                torch.as_tensor(np.array(stiffness, dtype=float), dtype=dtype)
+            )
         )
-        radii = per_element(radius, elements, "radius")
         if np.any(radii <= 0.0):
             raise ValueError("radius must be positive")
         self.raw_radius = nn.Parameter(
-            torch.log(torch.as_tensor(radii, dtype=dtype))
+            torch.log(
+                torch.as_tensor(np.array(radii, dtype=float), dtype=dtype)
+            )
         )
         self._installed: bytes | None = None
         self._init_placement(dtype, device)
@@ -466,6 +495,7 @@ class PQEqTorch(PQEq, TorchPotential):
                 if isinstance(self._spring, dict)
                 else self._spring
             ),
+            preset=self.preset,
             charge=(
                 dict(self._core_charge)
                 if isinstance(self._core_charge, dict)

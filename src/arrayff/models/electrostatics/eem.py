@@ -57,7 +57,7 @@ class EEM(Electrostatics):
         shielded_cutoff: float = 20.0,
         charge_response: str = "frozen",
         ke: float | None = None,
-        solver_method: str = "dense",
+        solver_method: str = "auto",
         backend: str = "auto",
         dtype: Any = None,
         device: Any = None,

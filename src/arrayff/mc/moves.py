@@ -124,6 +124,9 @@ class DisplacementMove(Move):
             )
         self.max_step = float(max_step)
         self.shape = shape
+        self._cell_cache: tuple[bytes, bytes, int, np.ndarray | None] | None = (
+            None
+        )
 
     def _draw_delta(self, rng: np.random.Generator) -> np.ndarray:
         if self.shape == "cube":
@@ -150,17 +153,35 @@ class DisplacementMove(Move):
             index = int(rng.integers(0, len(atoms)))
         previous = atoms.positions[index].copy()
         pos = previous + self._draw_delta(rng)
-        if atoms.pbc.any() and atoms.cell.rank > 0:
+        if atoms.pbc.any():
             pbc = np.asarray(atoms.pbc, dtype=bool)
             cell = np.asarray(atoms.cell.array, dtype=float)
-            if atoms.cell.rank == 3:
-                scaled = np.linalg.solve(cell.T, pos)
+            c_key = cell.tobytes()
+            p_key = pbc.tobytes()
+            cached = self._cell_cache
+            if (
+                cached is None
+                or cached[0] != c_key
+                or cached[1] != p_key
+            ):
+                rank = int(np.linalg.matrix_rank(cell))
+                inv_t: np.ndarray | None = None
+                if rank == 3:
+                    inv_t = np.linalg.inv(cell.T)
+                elif rank > 0:
+                    cell_p = cell[pbc]
+                    if int(np.linalg.matrix_rank(cell_p)) == int(pbc.sum()):
+                        inv_t = np.linalg.pinv(cell_p.T)
+                cached = (c_key, p_key, rank, inv_t)
+                self._cell_cache = cached
+            _, _, rank, inv_t = cached
+            if rank == 3 and inv_t is not None:
+                scaled = inv_t @ pos
                 pos = pos - np.floor(scaled[pbc]) @ cell[pbc]
-            else:
+            elif rank > 0 and inv_t is not None:
                 cell_p = cell[pbc]
-                if np.linalg.matrix_rank(cell_p) == int(pbc.sum()):
-                    scaled_p = np.linalg.lstsq(cell_p.T, pos, rcond=None)[0]
-                    pos = pos - np.floor(scaled_p) @ cell_p
+                scaled_p = inv_t @ pos
+                pos = pos - np.floor(scaled_p) @ cell_p
         atoms.positions[index] = pos
         return index, previous
 
@@ -209,7 +230,15 @@ class SwapMove(Move):
         self.cutoff = None if cutoff is None else float(cutoff)
         self.bonded_only = bool(bonded_only)
         self.bond_skin = float(bond_skin)
-        self._last_log_bias: float = 0.0
+        self._geom_cache: tuple[
+            tuple[bytes, bytes, bytes, float, bytes],
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+        ] | None = None
 
     def _free_indices(self, atoms: Atoms) -> np.ndarray:
         fixed = _fixed_mask(atoms)
@@ -217,29 +246,36 @@ class SwapMove(Move):
             return np.arange(len(atoms), dtype=int)
         return np.flatnonzero(~fixed)
 
-    def _local_pairs(
-        self, atoms: Atoms, free: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Unordered candidate pairs ``(i, j)`` with ``i < j`` inside cutoff."""
-        from arrayff.neighbors import mic_self_pairs_within
-
-        numbers = np.asarray(atoms.numbers, dtype=int)
-        radii = np.asarray(covalent_radii, dtype=float)
-        max_r: float
+    def _max_radius(self, numbers: np.ndarray, free: np.ndarray) -> float:
         if self.bonded_only:
+            radii = np.asarray(covalent_radii, dtype=float)
             max_cov = float(radii[numbers[free]].max())
             bonded_cap = 2.0 * max_cov + self.bond_skin
-            max_r = (
+            return (
                 bonded_cap
                 if self.cutoff is None
                 else min(self.cutoff, bonded_cap)
             )
-        else:
-            assert self.cutoff is not None
-            max_r = self.cutoff
+        assert self.cutoff is not None
+        return self.cutoff
+
+    def _base_pairs(
+        self, atoms: Atoms, free: np.ndarray, max_r: float
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        """Cached unique unordered minimum-image candidate pairs + adjacency."""
+        n = len(atoms)
+        empty_i = np.zeros(0, dtype=np.intp)
+        empty_f = np.zeros(0, dtype=float)
+        empty_ptr = np.zeros(n + 1, dtype=np.intp)
         if max_r <= 0.0:
-            empty = np.zeros(0, dtype=int)
-            return empty, empty
+            return empty_i, empty_i, empty_f, empty_ptr, empty_i, empty_f
 
         pos = np.asarray(atoms.positions, dtype=float)
         cell = np.asarray(atoms.cell.array, dtype=float)
@@ -247,22 +283,153 @@ class SwapMove(Move):
         if not bool(pbc.any()) or float(np.abs(cell).sum()) == 0.0:
             cell = np.zeros((3, 3), dtype=float)
             pbc = np.zeros(3, dtype=bool)
-        ii, jj, dd = mic_self_pairs_within(pos, cell, pbc, max_r)
-        if ii.size == 0:
-            return ii, jj
 
+        cache_key = (
+            pos.tobytes(),
+            cell.tobytes(),
+            pbc.tobytes(),
+            float(max_r),
+            free.tobytes(),
+        )
+        cached = self._geom_cache
+        if cached is not None and cached[0] == cache_key:
+            return (
+                cached[1],
+                cached[2],
+                cached[3],
+                cached[4],
+                cached[5],
+                cached[6],
+            )
+
+        from arrayff.neighbors import mic_self_pairs_within
+
+        ii, jj, dd = mic_self_pairs_within(pos, cell, pbc, max_r)
+        if ii.size > 0:
+            # Exclude periodic self-images (i == j) and restrict to free atoms.
+            keep = ii != jj
+            if len(free) < n:
+                is_free = np.zeros(n, dtype=bool)
+                is_free[free] = True
+                keep &= is_free[ii] & is_free[jj]
+            if self.cutoff is not None:
+                keep &= dd < self.cutoff
+            ii = ii[keep]
+            jj = jj[keep]
+            dd = dd[keep]
+        if ii.size > 0:
+            # Normalize to unordered (i < j) and collapse periodic duplicates
+            # to the shortest minimum-image distance.
+            lo = np.minimum(ii, jj)
+            hi = np.maximum(ii, jj)
+            key = lo.astype(np.int64) * n + hi.astype(np.int64)
+            order = np.lexsort((dd, key))
+            key_s = key[order]
+            first = np.empty(len(order), dtype=bool)
+            first[0] = True
+            first[1:] = key_s[1:] != key_s[:-1]
+            sel = order[first]
+            ii = lo[sel]
+            jj = hi[sel]
+            dd = dd[sel]
+
+        # Build CSR adjacency for O(deg(i) + deg(j)) incremental Hastings count.
+        if ii.size > 0:
+            src = np.concatenate([ii, jj])
+            nbr = np.concatenate([jj, ii])
+            dist = np.concatenate([dd, dd])
+            perm = np.argsort(src, kind="stable")
+            src = src[perm]
+            adj_nbr = nbr[perm]
+            adj_dist = dist[perm]
+            counts = np.bincount(src, minlength=n)
+            adj_ptr = np.empty(n + 1, dtype=np.intp)
+            adj_ptr[0] = 0
+            np.cumsum(counts, out=adj_ptr[1:])
+        else:
+            adj_ptr = empty_ptr
+            adj_nbr = empty_i
+            adj_dist = empty_f
+
+        self._geom_cache = (
+            cache_key,
+            ii,
+            jj,
+            dd,
+            adj_ptr,
+            adj_nbr,
+            adj_dist,
+        )
+        return ii, jj, dd, adj_ptr, adj_nbr, adj_dist
+
+    def _pair_mask(
+        self,
+        ii: np.ndarray,
+        jj: np.ndarray,
+        dd: np.ndarray,
+        numbers: np.ndarray,
+        radii: np.ndarray,
+    ) -> np.ndarray:
         mask = np.ones(ii.size, dtype=bool)
-        if len(free) < len(atoms):
-            is_free = np.zeros(len(atoms), dtype=bool)
-            is_free[free] = True
-            mask &= is_free[ii] & is_free[jj]
-        if self.cutoff is not None:
-            mask &= dd < self.cutoff
         if self.bonded_only:
             r_lim = radii[numbers[ii]] + radii[numbers[jj]] + self.bond_skin
             mask &= dd < r_lim
         if self.distinct_species:
             mask &= numbers[ii] != numbers[jj]
+        return mask
+
+    def _incident_valid_count(
+        self,
+        i: int,
+        j: int,
+        adj_ptr: np.ndarray,
+        adj_nbr: np.ndarray,
+        adj_dist: np.ndarray,
+        numbers: np.ndarray,
+        radii: np.ndarray,
+    ) -> int:
+        """Count valid unordered pairs incident to atom ``i`` or atom ``j``."""
+        zi = int(numbers[i])
+        zj = int(numbers[j])
+        ri = float(radii[zi])
+        rj = float(radii[zj])
+        total = 0
+
+        si, ei = int(adj_ptr[i]), int(adj_ptr[i + 1])
+        if ei > si:
+            ni = adj_nbr[si:ei]
+            di = adj_dist[si:ei]
+            m_i = np.ones(ei - si, dtype=bool)
+            if self.bonded_only:
+                m_i &= di < (ri + radii[numbers[ni]] + self.bond_skin)
+            if self.distinct_species:
+                m_i &= numbers[ni] != zi
+            total += int(np.count_nonzero(m_i))
+
+        sj, ej = int(adj_ptr[j]), int(adj_ptr[j + 1])
+        if ej > sj:
+            nj = adj_nbr[sj:ej]
+            dj = adj_dist[sj:ej]
+            # Exclude edge (j, i) so the shared pair (i, j) is counted once.
+            m_j = nj != i
+            if self.bonded_only:
+                m_j &= dj < (rj + radii[numbers[nj]] + self.bond_skin)
+            if self.distinct_species:
+                m_j &= numbers[nj] != zj
+            total += int(np.count_nonzero(m_j))
+        return total
+
+    def _local_pairs(
+        self, atoms: Atoms, free: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Unordered unique minimum-image candidate pairs ``(i < j)``."""
+        numbers = np.asarray(atoms.numbers, dtype=int)
+        radii = np.asarray(covalent_radii, dtype=float)
+        max_r = self._max_radius(numbers, free)
+        ii, jj, dd, _, _, _ = self._base_pairs(atoms, free, max_r)
+        if ii.size == 0:
+            return ii, jj
+        mask = self._pair_mask(ii, jj, dd, numbers, radii)
         return ii[mask], jj[mask]
 
     def _propose_distinct_global(
@@ -287,7 +454,6 @@ class SwapMove(Move):
     def propose(
         self, atoms: Atoms, rng: np.random.Generator, ensemble: Any = None
     ) -> Any:
-        self._last_log_bias = 0.0
         n = len(atoms)
         if n < 2:
             return None
@@ -317,32 +483,47 @@ class SwapMove(Move):
                     return None
                 i, j = pair
             numbers[i], numbers[j] = numbers[j], numbers[i]
-            return i, j
+            return i, j, 0.0
 
-        ii, jj = self._local_pairs(atoms, free)
-        n_old = int(ii.size)
+        num_arr = np.asarray(numbers, dtype=int)
+        radii = np.asarray(covalent_radii, dtype=float)
+        max_r = self._max_radius(num_arr, free)
+        ii, jj, dd, adj_ptr, adj_nbr, adj_dist = self._base_pairs(
+            atoms, free, max_r
+        )
+        if ii.size == 0:
+            return None
+        mask = self._pair_mask(ii, jj, dd, num_arr, radii)
+        valid_idx = np.flatnonzero(mask)
+        n_old = int(valid_idx.size)
         if n_old == 0:
             return None
-        pick = int(rng.integers(0, n_old))
+        pick = int(valid_idx[int(rng.integers(0, n_old))])
         i, j = int(ii[pick]), int(jj[pick])
-        numbers[i], numbers[j] = numbers[j], numbers[i]
+
+        bias = 0.0
         if self.distinct_species or self.bonded_only:
-            # Proposal cardinality can change when species-dependent filters
-            # (Z_i != Z_j or covalent radii) are active; add Hastings bias.
-            ii_new, _ = self._local_pairs(atoms, free)
-            n_new = int(ii_new.size)
+            c_old = self._incident_valid_count(
+                i, j, adj_ptr, adj_nbr, adj_dist, num_arr, radii
+            )
+            numbers[i], numbers[j] = numbers[j], numbers[i]
+            c_new = self._incident_valid_count(
+                i, j, adj_ptr, adj_nbr, adj_dist, numbers, radii
+            )
+            n_new = n_old + (c_new - c_old)
             if n_new > 0 and n_new != n_old:
-                self._last_log_bias = float(np.log(n_old / n_new))
-        return i, j
+                bias = float(np.log(n_old / n_new))
+        else:
+            numbers[i], numbers[j] = numbers[j], numbers[i]
+        return i, j, bias
 
     def revert(self, atoms: Atoms, trial: Any) -> None:
-        i, j = trial
+        i, j = int(trial[0]), int(trial[1])
         numbers = atoms.numbers
         numbers[i], numbers[j] = numbers[j], numbers[i]
-        self._last_log_bias = 0.0
 
     def log_bias(self, trial: Any, ensemble: Any) -> float:
-        return self._last_log_bias
+        return float(trial[2]) if len(trial) >= 3 else 0.0
 
 
 class VolumeMove(Move):

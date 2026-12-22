@@ -35,6 +35,7 @@ from ase import Atoms, units
 from arrayff.core import ad
 from arrayff.core.dispatch import do, segment_sum, to_numpy
 from arrayff.core.exceptions import ScopeError
+from arrayff.core.switching import reaxff_taper
 from arrayff.core.system import System, graph_volume
 from arrayff.data import resolve_potential
 from arrayff.io.reaxff_ffield import ReaxFFParameters, read_ffield
@@ -68,7 +69,7 @@ from arrayff.models.reaxff.terms.nonbonded import (
 )
 from arrayff.models.reaxff.topology import build_topology
 from arrayff.neighbors.container import Neighbors
-from arrayff.neighbors.pairs import pair_view
+from arrayff.neighbors.pairs import PairView, half_edge_table, pair_view
 
 __all__ = ["KCAL", "TERMS", "ReaxFF"]
 
@@ -112,6 +113,384 @@ def _vdw_type(ff: ReaxFFParameters) -> int:
                 "shielding and no inner wall"
             )
     return kind
+
+
+def _edge_subset_view_numpy(
+    system: System, pairs: Any, edge_indices: np.ndarray
+) -> PairView:
+    """Compute a compact :class:`PairView` only for ``edge_indices`` (numpy)."""
+    positions = system.positions
+    n_atoms = int(positions.shape[0])
+    if edge_indices.size == 0:
+        empty_v = np.empty((0, 3), dtype=positions.dtype)
+        empty_r = np.empty((0,), dtype=positions.dtype)
+        empty_i = np.empty((0,), dtype=np.int64)
+        return PairView(
+            vectors=empty_v,
+            r=empty_r,
+            mask=None,
+            centre=empty_i,
+            neighbour=empty_i,
+            n_atoms=n_atoms,
+        )
+    src = pairs.source[edge_indices]
+    tgt = pairs.target[edge_indices]
+    vectors = positions[tgt] - positions[src]
+    if system.has_pbc:
+        sx = pairs.shift_x[edge_indices]
+        sy = pairs.shift_y[edge_indices]
+        sz = pairs.shift_z[edge_indices]
+        nz = np.flatnonzero((sx != 0) | (sy != 0) | (sz != 0))
+        if nz.size > 0:
+            cell0 = system.cell[0].astype(positions.dtype, copy=False)
+            shifts = np.column_stack((sx[nz], sy[nz], sz[nz])).astype(
+                positions.dtype, copy=False
+            )
+            vectors[nz] += shifts @ cell0
+    r = np.sqrt(np.einsum("ij,ij->i", vectors, vectors))
+    return PairView(
+        vectors=vectors,
+        r=r,
+        mask=None,
+        centre=src,
+        neighbour=tgt,
+        n_atoms=n_atoms,
+    )
+
+
+def _build_sorted_csr(
+    src: np.ndarray, tgt: np.ndarray, data: np.ndarray, n: int
+) -> Any:
+    """Build CSR directly when ``src`` is non-decreasing (skips sorting)."""
+    from scipy.sparse import csr_matrix
+
+    if src.size == 0 or np.all(src[:-1] <= src[1:]):
+        counts = np.bincount(src, minlength=n)
+        indptr = np.empty(n + 1, dtype=np.int32)
+        indptr[0] = 0
+        np.cumsum(counts, out=indptr[1:])
+        return csr_matrix(
+            (data, tgt.astype(np.int32, copy=False), indptr),
+            shape=(n, n),
+            copy=False,
+        )
+    return csr_matrix((data, (src, tgt)), shape=(n, n))
+
+
+def _solve_charges_half_numpy(
+    model: ReaxFF,
+    system: System,
+    src_a: np.ndarray,
+    tgt_a: np.ndarray,
+    phi_a: np.ndarray,
+    params: dict[str, Any],
+    rhs: np.ndarray,
+) -> tuple[np.ndarray, Any]:
+    """Solve ReaxFF QEq directly on active canonical half-edges (numpy)."""
+    n = system.n_atoms
+    hardness = (2.0 * params["atom"]["eta"])[system.species]
+    if model._use_cg(system):
+        data = _QEQ_KE * phi_a
+        csr_u = _build_sorted_csr(src_a, tgt_a, data, n)
+        csr_ut = csr_u.T
+        same = src_a == tgt_a
+        if np.any(same):
+            diag = hardness + 2.0 * np.bincount(
+                src_a[same], weights=data[same], minlength=n
+            )
+        else:
+            diag = hardness
+
+        def matvec(v: np.ndarray) -> np.ndarray:
+            return hardness * v + csr_u.dot(v) + csr_ut.dot(v)
+
+        charges, _ = model._eem._solve_cg_operator_with_mu(matvec, diag, rhs)
+        return charges, ("cg", matvec, diag)
+
+    flat = src_a * n + tgt_a
+    half_mat = np.bincount(
+        flat, weights=_QEQ_KE * phi_a, minlength=n * n
+    ).reshape(n, n)
+    matrix = half_mat + half_mat.T
+    matrix[np.diag_indices(n)] += hardness
+    from scipy.linalg import LinAlgError, cho_factor, cho_solve
+
+    try:
+        fac = cho_factor(matrix, check_finite=False)
+        rhs_mat = np.column_stack((-rhs, np.ones(n, dtype=rhs.dtype)))
+        sol = cho_solve(fac, rhs_mat, check_finite=False)
+        y, z = sol[:, 0], sol[:, 1]
+        z_sum = float(z.sum())
+        lam = float(y.sum()) / z_sum
+        return y - lam * z, ("cho", fac, z, z_sum)
+    except LinAlgError:
+        pass
+    return model._eem._solve_dense(matrix, rhs), ("dense", matrix)
+
+
+def _reaxff_half_analytic_numpy(
+    model: ReaxFF,
+    system: System,
+    nbrs: Neighbors,
+    params: dict[str, Any],
+    want: tuple[str, ...],
+) -> dict[str, Any] | None:
+    """Fast eager float64 NumPy path using half-edges + compact bonded view."""
+    if (
+        system.n_graphs != 1
+        or type(system.positions) is not np.ndarray
+        or system.positions.dtype != np.float64
+    ):
+        return None
+    swa, swb = model._taper_radii(params)
+    if not (isinstance(swa, float) and isinstance(swb, float)):
+        return None
+    half_table = half_edge_table(nbrs.pairs)
+    if half_table is None:
+        return None
+
+    want_forces = "forces" in want
+    want_stress = "stress" in want
+    want_grad = want_forces or want_stress
+    want_energy = "energy" in want
+    want_charges = "charges" in want
+    n = system.n_atoms
+    species = system.species
+
+    # 1. Bonded + H-bond terms on a compact sub-view of only B + H edges.
+    topology = nbrs.extras
+    n_bonds = int(topology.bond_edge.shape[0])
+    n_hb = int(topology.hb_edge.shape[0])
+    sub_edges = np.concatenate([topology.bond_edge, topology.hb_edge])
+    sub_view = _edge_subset_view_numpy(system, nbrs.pairs, sub_edges)
+    sub_topo = dc.replace(
+        topology,
+        bond_edge=np.arange(n_bonds, dtype=np.int64),
+        hb_edge=np.arange(n_bonds, n_bonds + n_hb, dtype=np.int64),
+    )
+    state = bond_state(
+        system,
+        sub_view,
+        sub_topo,
+        params,
+        bond_cut=model.bond_cut,
+        keep=want_grad,
+    )
+    adjoint = (
+        Adjoint(n, int(state.bo.shape[0]), n_bonds + n_hb)
+        if want_grad
+        else None
+    )
+    total_kcal = (
+        bond_energy(state, sub_topo, params, adjoint)
+        + coordination(system, state, sub_topo, params, adjoint)
+        + lone_pair(system, state, sub_topo, params, adjoint)
+        + sum(
+            valence_angles(
+                system,
+                state,
+                sub_topo,
+                params,
+                thb_cut=model.thb_cut,
+                thb_cutsq=model.thb_cutsq,
+                adjoint=adjoint,
+            ).values()
+        )
+        + sum(
+            torsions(
+                system,
+                state,
+                sub_topo,
+                params,
+                thb_cut=model.thb_cut,
+                adjoint=adjoint,
+            ).values()
+        )
+        + hydrogen_bonds(
+            system,
+            state,
+            sub_view,
+            sub_topo,
+            params,
+            hbond_cut=model.hbond_cut,
+            adjoint=adjoint,
+        )
+    )
+
+    forces = np.zeros((n, 3), dtype=np.float64) if want_forces else None
+    virial = np.zeros((3, 3), dtype=np.float64) if want_stress else None
+    if adjoint is not None:
+        g_sub = KCAL * bond_order_backward(
+            system, sub_view, state, sub_topo, params, adjoint
+        )
+        if forces is not None and g_sub.shape[0] > 0:
+            forces += sub_view.to_atoms(g_sub) - segment_sum(
+                g_sub, sub_view.neighbour, n
+            )
+        if virial is not None and g_sub.shape[0] > 0:
+            virial += sub_view.vectors.T @ g_sub
+
+    # 2. Nonbonded terms (vdW, shielded Coulomb, QEq) on active half-edges.
+    half_view = pair_view(system, half_table)
+    act = np.flatnonzero((half_view.r < swb) & (half_view.r > 0.0))
+    r_a = half_view.r[act]
+    src_a = half_view.centre[act]
+    tgt_a = half_view.neighbour[act]
+    si_a = species[src_a]
+    sj_a = species[tgt_a]
+    if act.size > 0:
+        tap_a, dtap_a = reaxff_taper(r_a, swb, swa)
+    else:
+        tap_a = np.empty((0,), dtype=np.float64)
+        dtap_a = np.empty((0,), dtype=np.float64)
+
+    g_r_nb = np.zeros(act.size, dtype=np.float64) if want_grad else None
+
+    # Van der Waals on active undirected pairs (factor 1.0, not 0.5).
+    if act.size > 0:
+        pair_p, gp = params["pair"], params["gp"]
+        alpha = pair_p["alpha"][si_a, sj_a]
+        r_vdw = pair_p["r_vdW"][si_a, sj_a]
+        if model.vdw_type in (1, 3):
+            p_vdw1 = gp[GP.p_vdw1]
+            gw = pair_p["gamma_w"]
+            safe_gw = np.where(gw > 0.0, gw, 1.0)
+            inv_gw_p = ((1.0 / safe_gw) ** p_vdw1)[si_a, sj_a]
+            fn13 = (r_a**p_vdw1 + inv_gw_p) ** (1.0 / p_vdw1)
+            dfn13 = (r_a / fn13) ** (p_vdw1 - 1.0) if want_grad else 1.0
+        else:
+            fn13 = r_a
+            dfn13 = 1.0
+        exp2 = np.exp(0.5 * alpha * (1.0 - fn13 / r_vdw))
+        exp1 = exp2 * exp2
+        depth = pair_p["D"][si_a, sj_a]
+        e_vdw = depth * (exp1 - 2.0 * exp2)
+        s_vdw = (
+            -depth * alpha / r_vdw * (exp1 - exp2) * dfn13
+            if want_grad
+            else None
+        )
+        if model.vdw_type in (2, 3):
+            rcore = pair_p["rcore"][si_a, sj_a]
+            safe_rc = np.where(rcore > 0.0, rcore, 1.0)
+            acore = pair_p["acore"][si_a, sj_a]
+            core = pair_p["ecore"][si_a, sj_a] * np.exp(
+                acore * (1.0 - r_a / safe_rc)
+            )
+            e_vdw = e_vdw + core
+            if s_vdw is not None:
+                s_vdw = s_vdw - acore / safe_rc * core
+        total_kcal = total_kcal + float(np.sum(tap_a * e_vdw))
+        if g_r_nb is not None and s_vdw is not None:
+            g_r_nb += dtap_a * e_vdw + tap_a * s_vdw
+
+    charges = None
+    if model.supports_charges:
+        atom_p = params["atom"]
+        gamma = atom_p["gamma"]
+        if act.size > 0:
+            scr_grid = (gamma[:, None] * gamma[None, :]) ** -1.5
+            denom_a = np.cbrt(r_a * r_a * r_a + scr_grid[si_a, sj_a])
+            inv_d = 1.0 / denom_a
+            phi_a = tap_a * inv_d
+        else:
+            inv_d = np.empty((0,), dtype=np.float64)
+            phi_a = np.empty((0,), dtype=np.float64)
+        chi = atom_p["chi"][species]
+        charges, solver_ctx = _solve_charges_half_numpy(
+            model, system, src_a, tgt_a, phi_a, params, chi
+        )
+        if act.size > 0:
+            qi = charges[src_a]
+            qj = charges[tgt_a]
+            qq = qi * qj
+            total_kcal = total_kcal + C_ELE * float(np.sum(qq * phi_a))
+        else:
+            qi = qj = qq = np.empty((0,), dtype=np.float64)
+        total_kcal = total_kcal + EV_TO_KCAL * float(
+            np.sum(chi * charges + atom_p["eta"][species] * charges * charges)
+        )
+        if g_r_nb is not None and act.size > 0:
+            inv_d2 = inv_d * inv_d
+            dphi_a = dtap_a * inv_d - tap_a * (r_a * r_a) * (inv_d2 * inv_d2)
+            g_r_nb += C_ELE * qq * dphi_a
+            if model.charge_response == "relaxed":
+                g_q = C_ELE * (
+                    np.bincount(src_a, weights=qj * phi_a, minlength=n)
+                    + np.bincount(tgt_a, weights=qi * phi_a, minlength=n)
+                ) + EV_TO_KCAL * (
+                    chi + 2.0 * atom_p["eta"][species] * charges
+                )
+                resp = model._solve_with_context(solver_ctx, -g_q)
+                g_r_nb -= (
+                    _QEQ_KE
+                    * (resp[src_a] * qj + resp[tgt_a] * qi)
+                    * dphi_a
+                )
+
+    if g_r_nb is not None and act.size > 0:
+        vec_a = half_view.vectors[act]
+        g_vec_nb = (KCAL * g_r_nb / r_a)[:, None] * vec_a
+        if forces is not None:
+            forces += segment_sum(g_vec_nb, src_a, n) - segment_sum(
+                g_vec_nb, tgt_a, n
+            )
+        if virial is not None:
+            virial += vec_a.T @ g_vec_nb
+
+    out: dict[str, Any] = {}
+    if want_energy:
+        out["energy"] = np.array([KCAL * float(total_kcal)], dtype=np.float64)
+    if forces is not None:
+        out["forces"] = forces
+    if virial is not None:
+        v_sym = 0.5 * (virial + virial.T)[None]
+        out["stress"] = v_sym / graph_volume(system)[:, None, None]
+    if want_charges:
+        out["charges"] = charges
+    return out
+
+
+def _reaxff_charges_half_numpy(
+    model: ReaxFF,
+    system: System,
+    nbrs: Neighbors,
+    params: dict[str, Any],
+) -> np.ndarray | None:
+    """Fast half-edge charge equilibration on eager float64 NumPy."""
+    if (
+        system.n_graphs != 1
+        or type(system.positions) is not np.ndarray
+        or system.positions.dtype != np.float64
+    ):
+        return None
+    swa, swb = model._taper_radii(params)
+    if not (isinstance(swa, float) and isinstance(swb, float)):
+        return None
+    half_table = half_edge_table(nbrs.pairs)
+    if half_table is None:
+        return None
+    half_view = pair_view(system, half_table)
+    act = np.flatnonzero((half_view.r < swb) & (half_view.r > 0.0))
+    species = system.species
+    src_a = half_view.centre[act]
+    tgt_a = half_view.neighbour[act]
+    if act.size > 0:
+        r_a = half_view.r[act]
+        tap_a, _ = reaxff_taper(r_a, swb, swa)
+        gamma = params["atom"]["gamma"]
+        scr_grid = (gamma[:, None] * gamma[None, :]) ** -1.5
+        denom_a = np.cbrt(
+            r_a * r_a * r_a + scr_grid[species[src_a], species[tgt_a]]
+        )
+        phi_a = tap_a / denom_a
+    else:
+        phi_a = np.empty((0,), dtype=np.float64)
+    chi = params["atom"]["chi"][species]
+    charges, _ = _solve_charges_half_numpy(
+        model, system, src_a, tgt_a, phi_a, params, chi
+    )
+    return charges
 
 
 def _reaxff_terms(
@@ -429,13 +808,16 @@ class ReaxFF(Potential[dict[str, Any]]):
         if cached is not None:
             return cached
         tables, _ = self._numpy_tables(elements)
-        params = {
+        params: dict[str, Any] = {
             group: {
                 name: self._to_backend(value) for name, value in data.items()
             }
             for group, data in tables.items()
         }
         params["gp"] = self._to_backend(self.forcefield.general)
+        params["has_any_pi"] = bool(np.any(tables["pair"]["has_pi"]))
+        params["has_any_pipi"] = bool(np.any(tables["pair"]["has_pipi"]))
+        params["has_any_triple"] = bool(np.any(tables["pair"]["triple_bond"]))
         self._param_cache[key] = params
         return params
 
@@ -542,32 +924,48 @@ class ReaxFF(Potential[dict[str, Any]]):
                 and type(rhs) is np.ndarray
                 and type(view.centre) is np.ndarray
             ):
-                from scipy.sparse import csr_matrix
-
                 n = system.n_atoms
                 nz = kernel.phi != 0.0
-                idx = np.arange(n, dtype=np.int64)
-                rows = np.concatenate([view.centre[nz], idx])
-                cols = np.concatenate([view.neighbour[nz], idx])
-                vals = np.concatenate([_QEQ_KE * kernel.phi[nz], hardness])
-                csr = csr_matrix((vals, (rows, cols)), shape=(n, n))
-                csr.sum_duplicates()
-                diag = csr.diagonal()
-                charges, _ = self._eem._solve_cg_operator_with_mu(
-                    csr.dot, diag, rhs
-                )
-                return charges, ("csr_cg", csr, diag)
+                src_nz = view.centre[nz]
+                tgt_nz = view.neighbour[nz]
+                val_nz = _QEQ_KE * kernel.phi[nz]
+                csr = _build_sorted_csr(src_nz, tgt_nz, val_nz, n)
+                same = src_nz == tgt_nz
+                if np.any(same):
+                    diag = hardness + np.bincount(
+                        src_nz[same], weights=val_nz[same], minlength=n
+                    )
+                else:
+                    diag = hardness
 
-            same = view.centre == view.neighbour
+                def matvec_csr(v: np.ndarray) -> np.ndarray:
+                    return hardness * v + csr.dot(v)
+
+                charges, _ = self._eem._solve_cg_operator_with_mu(
+                    matvec_csr, diag, rhs
+                )
+                return charges, ("cg", matvec_csr, diag)
+
+            from arrayff.core.dispatch import active_indices
+
+            phi_c = kernel.phi
+            src_c = view.centre
+            tgt_c = view.neighbour
+            nz_idx = active_indices(phi_c != 0.0, keep_empty=True)
+            if nz_idx is not None:
+                phi_c = phi_c[nz_idx]
+                src_c = src_c[nz_idx]
+                tgt_c = tgt_c[nz_idx]
+            same = src_c == tgt_c
             diag = hardness + _QEQ_KE * segment_sum(
-                do("where", same, kernel.phi, 0.0),
-                view.centre,
+                do("where", same, phi_c, 0.0),
+                src_c,
                 system.n_atoms,
             )
 
             def matvec(v: Any) -> Any:
-                return hardness * v + _QEQ_KE * view.to_atoms(
-                    kernel.phi * view.gather_j(v)
+                return hardness * v + _QEQ_KE * segment_sum(
+                    phi_c * v[tgt_c], src_c, system.n_atoms
                 )
 
             ctx = ("cg", matvec, diag)
@@ -620,6 +1018,9 @@ class ReaxFF(Potential[dict[str, Any]]):
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
     ) -> Any:
         """Equilibrated charges (detached)."""
+        fast = _reaxff_charges_half_numpy(self, system, nbrs, params)
+        if fast is not None:
+            return fast
         view = pair_view(system, nbrs.pairs)
         swa, swb = self._taper_radii(params)
         kernel = shielded(system, view, params, taper(view, swa, swb))
@@ -658,6 +1059,11 @@ class ReaxFF(Potential[dict[str, Any]]):
     def total_energy(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
     ) -> Any:
+        fast = _reaxff_half_analytic_numpy(
+            self, system, nbrs, params, ("energy",)
+        )
+        if fast is not None:
+            return fast["energy"]
         terms = self.energy_terms(system, nbrs, params)
         total = sum(terms.values())
         return do("reshape", KCAL * total, (1,))
@@ -678,6 +1084,11 @@ class ReaxFF(Potential[dict[str, Any]]):
         ``i -> j`` pushes ``+g`` on ``i`` and ``-g`` on ``j``, and the
         virial is ``sum d_ij (x) g_ij``.
         """
+        if want == ("charges",):
+            return {"charges": self.charges_arrays(system, nbrs, params)}
+        fast = _reaxff_half_analytic_numpy(self, system, nbrs, params, want)
+        if fast is not None:
+            return fast
         out: dict[str, Any] = {}
         charges = None
         if "forces" in want or "stress" in want:

@@ -27,7 +27,7 @@ import numpy as np
 from ase import Atoms
 
 from arrayff.core import ad
-from arrayff.core.dispatch import do, to_numpy
+from arrayff.core.dispatch import do, segment_sum, to_numpy
 from arrayff.core.exceptions import AccuracyWarning, ScopeError
 from arrayff.core.system import System, graph_volume
 from arrayff.models.base import Capabilities, Potential
@@ -50,7 +50,57 @@ from arrayff.neighbors.container import Neighbors
 __all__ = ["Electrostatics"]
 
 _SOLVERS = ("auto", "direct", "ewald", "pme")
-_SOLVER_METHODS = ("dense", "cg", "minres")
+_SOLVER_METHODS = ("auto", "dense", "cg", "minres")
+
+
+def _krylov_rtol(x: Any) -> float:
+    """Relative Krylov tolerance matching ``x``'s floating-point precision."""
+    dt = getattr(x, "dtype", None)
+    if dt is not None and "float32" in str(dt):
+        return 1e-5
+    return 1e-12
+
+
+def _elec_forces_virial(
+    view: Any,
+    coefficient: Any,
+    system: System,
+    *,
+    want_forces: bool,
+    want_stress: bool,
+    is_half: bool,
+) -> tuple[Any, Any]:
+    """Compute real-space forces and virial for full or canonical half-edges."""
+    forces = None
+    virial = None
+    if is_half:
+        vec = view.vectors
+        g_vec = coefficient[:, None] * vec
+        if want_forces:
+            forces = segment_sum(g_vec, view.centre, view.n_atoms) - (
+                segment_sum(g_vec, view.neighbour, view.n_atoms)
+            )
+        if want_stress:
+            virial = do(
+                "reshape", do("matmul", do("transpose", g_vec), vec), (1, 3, 3)
+            )
+    else:
+        if want_forces:
+            forces = view.forces(coefficient)
+        if want_stress:
+            virial = view.virial(coefficient, system)
+    return forces, virial
+
+
+def _hardness_inplace_or_new(
+    coulomb: Any, ke: float, hardness: Any
+) -> Any:
+    """Compute ``ke * coulomb + diag(hardness)`` in-place on NumPy."""
+    if type(coulomb) is np.ndarray and type(hardness) is np.ndarray:
+        coulomb *= ke
+        coulomb[np.diag_indices(coulomb.shape[0])] += hardness
+        return coulomb
+    return ke * coulomb + do("diag", hardness)
 
 
 def _numpy_projected_pcg(
@@ -426,10 +476,11 @@ class Electrostatics(Potential[dict[str, Any]]):
         ke:
         Coulomb constant (eV Angstrom / e^2).
     solver_method:
-        ``"dense"`` (default) factorises the bordered system.
-        ``"cg"`` runs two Jacobi-preconditioned conjugate-gradient solves
-        (the charge response and the constraint vector) and warm-starts
-        them from the previous geometry.  PQEq and Monte Carlo use ``"cg"``.
+        ``"auto"`` (default): uses dense Cholesky for ``N < pme_threshold``
+        and switches to matrix-free ``"minres"`` (with Smooth PME when
+        periodic) for ``N >= pme_threshold`` or explicit ``solver="pme"``.
+        ``"dense"`` always factorises the bordered system; ``"cg"`` and
+        ``"minres"`` always use matrix-free preconditioned Krylov solvers.
     skin:
         Verlet skin of the real-space pair list; ``0`` (default) rebuilds
         whenever the positions change.
@@ -456,7 +507,7 @@ class Electrostatics(Potential[dict[str, Any]]):
         pme_threshold: int = 512,
         pme_grid_spacing: float | None = None,
         ke: float = KE,
-        solver_method: str = "dense",
+        solver_method: str = "auto",
         backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
@@ -488,7 +539,7 @@ class Electrostatics(Potential[dict[str, Any]]):
             )
         effective_jit = (
             False
-            if jit is None and solver_method != "dense"
+            if jit is None and solver_method in ("cg", "minres")
             else jit
         )
         super().__init__(
@@ -511,6 +562,8 @@ class Electrostatics(Potential[dict[str, Any]]):
         self.pme_threshold = int(pme_threshold)
         self._cg_warm: tuple[int, np.ndarray] | None = None
         self._minres_warm: tuple[int, np.ndarray] | None = None
+        self._cg_warm_torch: tuple[int, Any] | None = None
+        self._minres_warm_torch: tuple[int, Any] | None = None
         self._ewald = EwaldSolver(ewald_accuracy, ewald_cutoff)
         self._pme = PMESolver(
             ewald_accuracy, ewald_cutoff, grid_spacing=pme_grid_spacing
@@ -518,8 +571,23 @@ class Electrostatics(Potential[dict[str, Any]]):
         self._direct = DirectSolver()
         self._warned_inexact = False
 
+    def _effective_solver_method(self, n_atoms: int) -> str:
+        """Resolve ``solver_method='auto'`` to ``'dense'`` or ``'minres'``."""
+        if self.solver_method != "auto":
+            return self.solver_method
+        if self.backend == "torch" and self._compiles:
+            return "dense"
+        if (
+            self.solver == "pme"
+            or isinstance(self.solver, PMESolver)
+            or n_atoms >= self.pme_threshold
+        ):
+            return "minres"
+        return "dense"
+
     # -- solver selection ----------------------------------------------------
     def _solver_for_atoms(self, atoms: Atoms) -> CoulombSolver:
+        eff = self._effective_solver_method(len(atoms))
         return select_solver(
             atoms,
             owner_name=type(self).__name__,
@@ -527,7 +595,7 @@ class Electrostatics(Potential[dict[str, Any]]):
             direct=self._direct,
             ewald=self._ewald,
             pme=self._pme,
-            allow_pme=self.solver_method in ("minres", "cg"),
+            allow_pme=eff in ("minres", "cg"),
             pme_threshold=self.pme_threshold,
             long_range_kernel=self.kernel.range is None,
         )
@@ -574,6 +642,8 @@ class Electrostatics(Potential[dict[str, Any]]):
         super().clear_cache()
         self._cg_warm = None
         self._minres_warm = None
+        self._cg_warm_torch = None
+        self._minres_warm_torch = None
 
     def _batch_context(self, atoms_list: Sequence[Atoms]):
         raise ScopeError(
@@ -598,9 +668,10 @@ class Electrostatics(Potential[dict[str, Any]]):
         return self.ke * coulomb + do("diag", hardness)
 
     def _solve_with_mu(self, matrix: Any, chi: Any) -> tuple[Any, Any]:
-        if self.solver_method == "cg":
+        eff = self._effective_solver_method(int(chi.shape[0]))
+        if eff == "cg":
             return self._solve_cg_with_mu(matrix, chi)
-        if self.solver_method == "minres":
+        if eff == "minres":
             diag = do("einsum", "ii->i", matrix)
             return self._solve_minres_operator_with_mu(
                 lambda v: do("matmul", matrix, v), chi, diag=diag
@@ -741,7 +812,22 @@ class Electrostatics(Potential[dict[str, Any]]):
         if n == 0:
             return chi, do("sum", chi * 0.0)
         q_total = self.charge_model.q_total
-        q = do("zeros", (n,), like=chi) + (q_total / float(n))
+        can_warm_t = (
+            use_warm
+            and self.backend == "torch"
+            and not self._compiles
+            and not getattr(chi, "requires_grad", False)
+            and self._cg_warm_torch is not None
+            and self._cg_warm_torch[0] == n
+            and self._cg_warm_torch[1].dtype == chi.dtype
+            and self._cg_warm_torch[1].device == chi.device
+        )
+        if can_warm_t:
+            assert self._cg_warm_torch is not None
+            q = self._cg_warm_torch[1].clone()
+            q = q + (q_total - do("sum", q)) / float(n)
+        else:
+            q = do("zeros", (n,), like=chi) + (q_total / float(n))
         if n == 1:
             mu = -chi[0] - matvec(q)[0]
             return q, mu
@@ -758,7 +844,8 @@ class Electrostatics(Potential[dict[str, Any]]):
         r = g - do("sum", g) / float(n)
         chi_p = chi - do("sum", chi) / float(n)
         rhs_norm2 = float(np.asarray(to_numpy(do("sum", chi_p * chi_p))))
-        tol2 = 1e-24 * max(1.0, rhs_norm2)
+        rtol = _krylov_rtol(chi)
+        tol2 = (rtol * rtol) * max(1.0, rhs_norm2)
         z = prec(r)
         p = z
         rz = do("sum", r * z)
@@ -783,6 +870,13 @@ class Electrostatics(Potential[dict[str, Any]]):
             rz_next = do("sum", r * z)
             p = z + (rz_next / rz) * p
             rz = rz_next
+        if (
+            use_warm
+            and self.backend == "torch"
+            and not self._compiles
+            and hasattr(q, "detach")
+        ):
+            self._cg_warm_torch = (n, q.detach().clone())
         return q, do("sum", g) / float(n)
 
     def _solve_cg_operator(
@@ -817,7 +911,21 @@ class Electrostatics(Potential[dict[str, Any]]):
         if n == 0:
             return chi, do("sum", chi * 0.0)
         q_total = self.charge_model.q_total
-        q = do("zeros", (n,), like=chi) + (q_total / float(n))
+        can_warm_t = (
+            self.backend == "torch"
+            and not self._compiles
+            and not getattr(chi, "requires_grad", False)
+            and self._minres_warm_torch is not None
+            and self._minres_warm_torch[0] == n
+            and self._minres_warm_torch[1].dtype == chi.dtype
+            and self._minres_warm_torch[1].device == chi.device
+        )
+        if can_warm_t:
+            assert self._minres_warm_torch is not None
+            q = self._minres_warm_torch[1].clone()
+            q = q + (q_total - do("sum", q)) / float(n)
+        else:
+            q = do("zeros", (n,), like=chi) + (q_total / float(n))
         if n == 1:
             mu = -chi[0] - matvec(q)[0]
             return q, mu
@@ -843,7 +951,9 @@ class Electrostatics(Potential[dict[str, Any]]):
         cpz = do("sum", chi_p * prec(chi_p))
         rhs_val = do("sqrt", do("where", cpz > 0.0, cpz, cpz * 0.0))
         rhs_norm = max(1.0, float(np.asarray(to_numpy(rhs_val))))
-        tol = 1e-12 * rhs_norm
+        rtol = _krylov_rtol(chi)
+        tol = rtol * rhs_norm
+        beta_floor = 1e-7 if rtol > 1e-8 else 1e-15
         if beta1 <= tol:
             return q, do("sum", g) / float(n)
 
@@ -886,7 +996,7 @@ class Electrostatics(Potential[dict[str, Any]]):
             hq = hq + step * hw_new
             eta = -s_new * eta
             eta_f = abs(float(np.asarray(to_numpy(eta))))
-            if eta_f < tol or beta_next_f < 1e-15:
+            if eta_f < tol or beta_next_f < beta_floor:
                 break
             v_prev, v = v, u / beta_next
             z_v = z_u / beta_next
@@ -895,6 +1005,12 @@ class Electrostatics(Potential[dict[str, Any]]):
             c_old, s_old = c, s
             c, s = c_new, s_new
             beta_prev = beta_next
+        if (
+            self.backend == "torch"
+            and not self._compiles
+            and hasattr(q, "detach")
+        ):
+            self._minres_warm_torch = (n, q.detach().clone())
         return q, do("sum", -chi - hq) / float(n)
 
     def _solve_minres_operator(
@@ -903,7 +1019,8 @@ class Electrostatics(Potential[dict[str, Any]]):
         return self._solve_minres_operator_with_mu(matvec, chi, diag=diag)[0]
 
     def _solve_operator(self, matvec: Any, diag: Any, chi: Any) -> Any:
-        if self.solver_method == "minres":
+        eff = self._effective_solver_method(int(chi.shape[0]))
+        if eff == "minres":
             return self._solve_minres_operator(matvec, chi, diag=diag)
         return self._solve_cg_operator(matvec, diag, chi)
 
@@ -941,9 +1058,13 @@ class Electrostatics(Potential[dict[str, Any]]):
         system: System,
         nbrs: Neighbors,
         params: Any,
+        *,
+        is_half: bool = False,
     ) -> tuple[Any, Any, Any]:
         """Matrix-free ``(H_matvec, diag(H), structure)``."""
-        j_mv, j_diag, structure = solver.operator(view, phi, system, nbrs)
+        j_mv, j_diag, structure = solver.operator(
+            view, phi, system, nbrs, is_half=is_half
+        )
         hardness = params["hardness"][system.species]
         ke = self.ke
         diag = hardness + ke * j_diag
@@ -980,14 +1101,15 @@ class Electrostatics(Potential[dict[str, Any]]):
     ) -> Any:
         """Equilibrium charges (backend array, graph attached)."""
         chi = params["chi"][system.species]
-        if self.solver_method in ("cg", "minres"):
+        eff = self._effective_solver_method(system.n_atoms)
+        if eff in ("cg", "minres"):
             self._single(system)
             solver = self._solver_from(nbrs)
-            view, phi, _ = solver.real_space(
+            view, phi, _, is_half = solver.real_space_half(
                 system, nbrs, self.kernel, params, with_derivative=False
             )
             h_mv, diag, _ = self._hardness_operator(
-                solver, view, phi, system, nbrs, params
+                solver, view, phi, system, nbrs, params, is_half=is_half
             )
             return self._solve_operator(h_mv, diag, chi)
         return self._solve(self.matrix(system, nbrs, params), chi)
@@ -996,14 +1118,15 @@ class Electrostatics(Potential[dict[str, Any]]):
         self, system: System, nbrs: Neighbors, params: Any
     ) -> Any:
         chi = params["chi"][system.species]
-        if self.solver_method in ("cg", "minres"):
+        eff = self._effective_solver_method(system.n_atoms)
+        if eff in ("cg", "minres"):
             self._single(system)
             solver = self._solver_from(nbrs)
-            view, phi, _ = solver.real_space(
+            view, phi, _, is_half = solver.real_space_half(
                 system, nbrs, self.kernel, params, with_derivative=False
             )
             h_mv, diag, _ = self._hardness_operator(
-                solver, view, phi, system, nbrs, params
+                solver, view, phi, system, nbrs, params, is_half=is_half
             )
             if self.charge_model.response == "frozen":
                 charges = self._solve_operator_frozen(
@@ -1013,7 +1136,17 @@ class Electrostatics(Potential[dict[str, Any]]):
                 charges = self._solve_operator(h_mv, diag, chi)
             energy = self._energy_from_hq(charges, chi, h_mv(charges))
             return do("reshape", energy, (1,))
-        matrix = self.matrix(system, nbrs, params)
+        self._single(system)
+        solver = self._solver_from(nbrs)
+        view, phi, _, is_half = solver.real_space_half(
+            system, nbrs, self.kernel, params, with_derivative=False
+        )
+        coulomb, _ = solver.assemble_with_structure(
+            view, phi, system, nbrs, is_half=is_half
+        )
+        matrix = _hardness_inplace_or_new(
+            coulomb, self.ke, params["hardness"][system.species]
+        )
         charges = self._solve(matrix, chi)
         if self.charge_model.response == "frozen":
             charges = ad.stop_gradient(charges)
@@ -1030,7 +1163,7 @@ class Electrostatics(Potential[dict[str, Any]]):
         solver = self._solver_from(nbrs)
         want_forces = "forces" in want
         want_stress = "stress" in want
-        view, phi, dphi = solver.real_space(
+        view, phi, dphi, is_half = solver.real_space_half(
             system,
             nbrs,
             self.kernel,
@@ -1039,11 +1172,12 @@ class Electrostatics(Potential[dict[str, Any]]):
         )
         chi = params["chi"][system.species]
         structure = None
-        if self.solver_method in ("cg", "minres"):
+        eff = self._effective_solver_method(system.n_atoms)
+        if eff in ("cg", "minres"):
             h_mv, diag, structure = self._hardness_operator(
-                solver, view, phi, system, nbrs, params
+                solver, view, phi, system, nbrs, params, is_half=is_half
             )
-            if self.solver_method == "minres":
+            if eff == "minres":
                 charges, mu = self._solve_minres_operator_with_mu(
                     h_mv, chi, diag=diag
                 )
@@ -1059,9 +1193,11 @@ class Electrostatics(Potential[dict[str, Any]]):
                 out["energy"] = do("reshape", energy, (1,))
         else:
             coulomb, structure = solver.assemble_with_structure(
-                view, phi, system, nbrs
+                view, phi, system, nbrs, is_half=is_half
             )
-            matrix = self._hardness(coulomb, system, params)
+            matrix = _hardness_inplace_or_new(
+                coulomb, self.ke, params["hardness"][system.species]
+            )
             charges, mu = self._solve_with_mu(matrix, chi)
             out = {}
             if "energy" in want:
@@ -1088,13 +1224,19 @@ class Electrostatics(Potential[dict[str, Any]]):
             want_stress=want_stress,
             structure=structure,
         )
+        forces, virial = _elec_forces_virial(
+            view,
+            coefficient,
+            system,
+            want_forces=want_forces,
+            want_stress=want_stress,
+            is_half=is_half,
+        )
         if want_forces:
-            forces = view.forces(coefficient)
             if lattice_forces is not None:
                 forces = forces + self.ke * lattice_forces
             out["forces"] = forces
         if want_stress:
-            virial = view.virial(coefficient, system)
             if lattice_virial is not None:
                 virial = virial + self.ke * lattice_virial[None]
             out["stress"] = virial / graph_volume(system)[:, None, None]

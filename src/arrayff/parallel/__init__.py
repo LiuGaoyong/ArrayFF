@@ -9,7 +9,60 @@ memory array transport.
 from __future__ import annotations
 
 import importlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from arrayff.parallel.actor_pool import (
+        CACHE_SENTINEL,
+        ActorPoolProtocol,
+        MethodCacheSpec,
+        RayActorPool,
+        StatelessRayPool,
+        WorkerCacheMixin,
+    )
+    from arrayff.parallel.executors import (
+        EXECUTOR_BACKENDS,
+        JoblibExecutor,
+        ParallelExecutor,
+        ProcessExecutor,
+        RayExecutor,
+        SerialExecutor,
+        ThreadExecutor,
+        executor_map,
+        get_executor,
+        get_worker_state,
+        parallel_map,
+    )
+    from arrayff.parallel.runtime import (
+        RaySession,
+        compute_worker_slots,
+        create_local_actor,
+        ensure_ray_initialized,
+        joblib_available,
+        ray_available,
+        ray_wait_ready,
+        require_joblib,
+        require_ray,
+        resolve_engine,
+    )
+    from arrayff.parallel.shm import (
+        SharedArrayBundle,
+        SharedArrayRef,
+        clear_shared_array_cache,
+        resolve_shared_arrays,
+    )
+    from arrayff.parallel.streaming import (
+        ReorderBuffer,
+        iter_ordered_joblib,
+        iter_ordered_ray_pool,
+    )
+    from arrayff.parallel.threads import (
+        DEFAULT_THREAD_ENV,
+        apply_thread_budget,
+        get_thread_budget,
+        limit_threads,
+        thread_limit_context,
+    )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     # threads
@@ -77,7 +130,47 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "resolve_shared_arrays": ("arrayff.parallel.shm", "resolve_shared_arrays"),
 }
 
-__all__ = sorted(_EXPORTS)
+__all__ = [
+    "ActorPoolProtocol",
+    "CACHE_SENTINEL",
+    "DEFAULT_THREAD_ENV",
+    "EXECUTOR_BACKENDS",
+    "JoblibExecutor",
+    "MethodCacheSpec",
+    "ParallelExecutor",
+    "ProcessExecutor",
+    "RayActorPool",
+    "RayExecutor",
+    "RaySession",
+    "ReorderBuffer",
+    "SerialExecutor",
+    "SharedArrayBundle",
+    "SharedArrayRef",
+    "StatelessRayPool",
+    "ThreadExecutor",
+    "WorkerCacheMixin",
+    "apply_thread_budget",
+    "clear_shared_array_cache",
+    "compute_worker_slots",
+    "create_local_actor",
+    "ensure_ray_initialized",
+    "executor_map",
+    "get_executor",
+    "get_thread_budget",
+    "get_worker_state",
+    "iter_ordered_joblib",
+    "iter_ordered_ray_pool",
+    "joblib_available",
+    "limit_threads",
+    "parallel_map",
+    "ray_available",
+    "ray_wait_ready",
+    "require_joblib",
+    "require_ray",
+    "resolve_engine",
+    "resolve_shared_arrays",
+    "thread_limit_context",
+]
 
 
 def __getattr__(name: str) -> Any:

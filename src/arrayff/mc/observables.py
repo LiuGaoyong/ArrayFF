@@ -53,14 +53,20 @@ class MCRunResult:
 
     @property
     def mean_energy(self) -> float:
+        if len(self.energies) == 0:
+            return float("nan")
         return float(np.mean(self.energies))
 
     @property
     def mean_volume(self) -> float:
+        if len(self.volumes) == 0:
+            return float("nan")
         return float(np.mean(self.volumes))
 
     @property
     def mean_n_atoms(self) -> float:
+        if len(self.n_atoms) == 0:
+            return float("nan")
         return float(np.mean(self.n_atoms))
 
     def __len__(self) -> int:

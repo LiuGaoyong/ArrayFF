@@ -673,7 +673,7 @@ def test_padded_rows_match_to_padded():
 
     atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((4, 4, 4))
     atoms.rattle(0.05, seed=2)
-    potential = EMT()
+    potential = EMT(layout="padded")
     local = LocalEnergy(potential)
     table = potential._table(atoms)
     source, target, order, start, pairs = local._flat_edges(
@@ -849,3 +849,92 @@ def test_cli_mc_cu_ag_nvt(tmp_path, capsys, extra_args):
     assert isinstance(traj, list) and len(traj) >= 2
     assert int(np.sum(traj[-1].numbers == 29)) == n_cu
     assert int(np.sum(traj[-1].numbers == 47)) == n_ag
+
+
+def test_swap_move_dedup_no_self_swaps_and_nve_guard():
+    from ase.build import bulk
+
+    from arrayff.mc import NVE
+
+    # Small cubic cell (L=3.615 < 2*cutoff=8.0): 4 atoms -> 6 unique pairs.
+    cu3ag = bulk("Cu", "fcc", a=3.615, cubic=True)
+    cu3ag.numbers[0] = 47
+    move = SwapMove(distinct_species=False, cutoff=4.0)
+    ii, jj = move._local_pairs(cu3ag, np.arange(len(cu3ag), dtype=int))
+    assert len(ii) == 6
+    assert np.all(ii < jj)
+
+    # Biased swap must be rejected in NVE to preserve detailed balance.
+    chain = Atoms(
+        "CuAgCu", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [5.0, 0.0, 0.0]]
+    )
+    biased = SwapMove(distinct_species=True, cutoff=3.0)
+    nve = NVE(chain, Zero(), demon_energy=1.0, moves=[biased], rng=1)
+    with pytest.raises(ValueError, match="biased move"):
+        nve.run(20)
+
+
+def test_external_ase_potential_cache_compose_and_scope():
+    from ase.calculators.emt import EMT as ASEEMT
+
+    from arrayff.core.exceptions import ScopeError
+    from arrayff.models import DFTD3
+    from arrayff.models.external import ExternalASEPotential
+
+    atoms = _cu_ag_janus_cluster()
+    ext = ExternalASEPotential(ASEEMT())
+    assert ext.backend == "numpy"
+    # Composing with NumPy DFTD3 must work out of the box.
+    comp = ext + DFTD3(backend="numpy")
+    e_c = comp.energy(atoms)
+    assert np.isfinite(e_c)
+    with pytest.raises(ScopeError):
+        ext.evaluate(atoms, properties=("charges",))
+
+
+def test_cli_mc_validation_and_zero_steps(tmp_path, capsys):
+    import json
+
+    from ase.io import write
+
+    from arrayff.cli import main
+
+    write(tmp_path / "structure.xyz", _cu_ag_janus_cluster())
+    # Swap modifier without weight/interval must fail cleanly (non-zero status).
+    status = main(
+        [
+            "mc",
+            "--workdir",
+            str(tmp_path),
+            "--potential",
+            "emt",
+            "--backend",
+            "numpy",
+            "--steps",
+            "5",
+            "--swap-bonded",
+        ]
+    )
+    assert status != 0
+    capsys.readouterr()
+
+    # --steps 0 and --logfile - must emit valid JSON on stdout.
+    status0 = main(
+        [
+            "mc",
+            "--workdir",
+            str(tmp_path),
+            "--potential",
+            "emt",
+            "--backend",
+            "numpy",
+            "--steps",
+            "0",
+            "--logfile",
+            "-",
+        ]
+    )
+    out0, _ = capsys.readouterr()
+    assert status0 == 0
+    payload = json.loads(out0)
+    assert payload["mean_energy"] is None

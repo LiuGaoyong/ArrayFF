@@ -8,7 +8,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 
-from arrayff.core.dispatch import do, segment_sum
+from arrayff.core.dispatch import active_indices, do, segment_sum
 from arrayff.core.interp import (
     spline_coefficients,
     spline_rows,
@@ -115,17 +115,53 @@ class ADP(Potential[dict[str, Any]]):
         *,
         with_derivatives: bool,
         with_stress: bool = True,
-    ) -> tuple[Any, Any, Any, Any, Any]:
+    ) -> tuple[Any, Any, Any]:
+        from arrayff.neighbors._table import NeighborEdgeList
+
         species = system.species
         view = pair_view(system, nbrs.pairs)
-        si = view.gather_i(species)
-        sj = view.gather_j(species)
+        assert isinstance(nbrs.pairs, NeighborEdgeList)
+        src = nbrs.pairs.source
+        tgt = nbrs.pairs.target
         n_atoms = int(system.positions.shape[0])
 
         inside = view.valid(
             do("logical_and", view.r < self.cutoff, view.r > 0.0)
         )
-        r_safe = do("where", inside, view.r, self.cutoff)
+        active = active_indices(inside, keep_empty=True)
+        if active is not None:
+            if int(active.shape[0]) == 0:
+                zeros_n = do("zeros", (n_atoms,), like=view.r)
+                embedding = spline_rows(
+                    params["embedded"],
+                    species,
+                    zeros_n,
+                    0.0,
+                    params["drho"],
+                    with_slope=False,
+                )
+                forces = (
+                    do("zeros", (n_atoms, 3), like=view.r)
+                    if with_derivatives
+                    else None
+                )
+                virial = (
+                    do("zeros", (system.n_graphs, 3, 3), like=view.r)
+                    if with_derivatives and with_stress
+                    else None
+                )
+                return embedding, forces, virial
+            src = src[active]
+            tgt = tgt[active]
+            r_safe = view.r[active]
+            vec = view.vectors[active]
+            inside = inside[active]
+        else:
+            r_safe = do("where", inside, view.r, self.cutoff)
+            vec = view.vectors
+
+        si = species[src]
+        sj = species[tgt]
         inv_r = 1.0 / r_safe
         pair_rows = si * params["size"] + sj
         dr = params["dr"]
@@ -151,8 +187,45 @@ class ADP(Potential[dict[str, Any]]):
         else:
             drphi = dden_j = du_val = dw_val = None
 
-        pair = do("where", inside, rphi * inv_r, 0.0)
-        density = view.to_atoms(do("where", inside, den_j, 0.0))
+        if active is not None:
+            pair = rphi * inv_r
+            den_m = den_j
+            u_m = u_val
+            w_m = w_val
+        else:
+            pair = do("where", inside, rphi * inv_r, 0.0)
+            den_m = do("where", inside, den_j, 0.0)
+            u_m = do("where", inside, u_val, 0.0)
+            w_m = do("where", inside, w_val, 0.0)
+
+        # Pack all 11 per-atom channels (density:1, pair:1, mu:3, sym lam:6)
+        # into one segment_sum instead of four separate passes.
+        vx, vy, vz = vec[:, 0], vec[:, 1], vec[:, 2]
+        packed = do(
+            "stack",
+            [
+                den_m,
+                pair,
+                u_m * vx,
+                u_m * vy,
+                u_m * vz,
+                w_m * (vx * vx),
+                w_m * (vy * vy),
+                w_m * (vz * vz),
+                w_m * (vx * vy),
+                w_m * (vx * vz),
+                w_m * (vy * vz),
+            ],
+            axis=-1,
+        )
+        acc = segment_sum(packed, src, n_atoms)
+        density = acc[:, 0]
+        pair_atom = acc[:, 1]
+        mu = acc[:, 2:5]
+        l00, l11, l22 = acc[:, 5], acc[:, 6], acc[:, 7]
+        l01, l02, l12 = acc[:, 8], acc[:, 9], acc[:, 10]
+        nu = l00 + l11 + l22
+
         embedding = spline_rows(
             params["embedded"],
             species,
@@ -166,32 +239,18 @@ class ADP(Potential[dict[str, Any]]):
         else:
             d_embedded = None
 
-        u_m = do("where", inside, u_val, 0.0)
-        w_m = do("where", inside, w_val, 0.0)
-        vec = view.vectors  # (E, 3)
-
-        from arrayff.neighbors._table import NeighborEdgeList
-
-        assert isinstance(nbrs.pairs, NeighborEdgeList)
-        src = nbrs.pairs.source
-        tgt = nbrs.pairs.target
-
-        # Dipole mu_i = sum_j u_ij r_ij  (N, 3)
-        mu = segment_sum(u_m[:, None] * vec, src, n_atoms)
-        # Quadrupole lam_i = sum_j w_ij (r_ij (x) r_ij)  (N, 3, 3)
-        rr = vec[:, :, None] * vec[:, None, :]
-        lam = segment_sum(w_m[:, None, None] * rr, src, n_atoms)
-        nu = lam[:, 0, 0] + lam[:, 1, 1] + lam[:, 2, 2]
-
         e_dip = 0.5 * do("sum", mu * mu, axis=-1)
-        e_quad = 0.5 * do("sum", lam * lam, axis=(-2, -1)) - (1.0 / 6.0) * (
-            nu * nu
-        )
-        energies = embedding + 0.5 * view.to_atoms(pair) + e_dip + e_quad
+        e_quad = 0.5 * (
+            l00 * l00
+            + l11 * l11
+            + l22 * l22
+            + 2.0 * (l01 * l01 + l02 * l02 + l12 * l12)
+        ) - (1.0 / 6.0) * (nu * nu)
+        energies = embedding + 0.5 * pair_atom + e_dip + e_quad
         if not with_derivatives:
-            return energies, view, None, None, None
+            return energies, None, None
 
-        # EAM radial derivative
+        # EAM radial derivative folded directly into edge gradient g_tot.
         if params["size"] == 1:
             dden_i = dden_j
         else:
@@ -199,50 +258,66 @@ class ADP(Potential[dict[str, Any]]):
                 params["density"], si, k_r, s_r, slope_only=True
             )
         dphi = (drphi - rphi * inv_r) * inv_r
+        assert d_embedded is not None
         dE_dr = (
-            dphi
-            + view.gather_i(d_embedded) * dden_j
-            + view.gather_j(d_embedded) * dden_i
+            dphi + d_embedded[src] * dden_j + d_embedded[tgt] * dden_i
         )
-        eam_coeff = do("where", inside, dE_dr * inv_r, 0.0)
+        eam_coeff = dE_dr * inv_r
 
-        # Angular (dipole + quadrupole) edge gradient g_ij = dE_{ang, i} / dr_ij
-        # Compute traceless quadrupole on (N, 3, 3) atoms before gathering.
-        eye = do("eye", 3, like=vec)
-        tlam = lam - (nu / 3.0)[:, None, None] * eye[None, :, :]
-        mu_i = mu[src]  # (E, 3)
-        tlam_i = tlam[src]  # (E, 3, 3)
+        # Traceless symmetric quadrupole on N atoms, gathered onto active src.
+        nu3 = nu / 3.0
+        t00 = (l00 - nu3)[src]
+        t11 = (l11 - nu3)[src]
+        t22 = (l22 - nu3)[src]
+        t01 = l01[src]
+        t02 = l02[src]
+        t12 = l12[src]
+        mu_i = mu[src]
 
-        mu_dot_r = do("sum", mu_i * vec, axis=-1)
-        tlam_r = do("einsum", "eab,eb->ea", tlam_i, vec)
-        r_tlam_r = do("sum", vec * tlam_r, axis=-1)
+        mu_dot_r = mu_i[:, 0] * vx + mu_i[:, 1] * vy + mu_i[:, 2] * vz
+        tx = t00 * vx + t01 * vy + t02 * vz
+        ty = t01 * vx + t11 * vy + t12 * vz
+        tz = t02 * vx + t12 * vy + t22 * vz
+        tlam_r = do("stack", [tx, ty, tz], axis=-1)
+        r_tlam_r = vx * tx + vy * ty + vz * tz
 
-        du_m = do("where", inside, du_val, 0.0)
-        dw_m = do("where", inside, dw_val, 0.0)
-
-        g_dip = (
-            u_m[:, None] * mu_i
-            + (du_m * inv_r * mu_dot_r)[:, None] * vec
+        du_m = (
+            du_val if active is not None else do("where", inside, du_val, 0.0)
         )
-        g_quad = (
-            (2.0 * w_m)[:, None] * tlam_r
-            + (dw_m * inv_r * r_tlam_r)[:, None] * vec
+        dw_m = (
+            dw_val if active is not None else do("where", inside, dw_val, 0.0)
         )
-        g_ang = do("where", inside[:, None], g_dip + g_quad, 0.0)
 
-        f_ang = segment_sum(g_ang, src, n_atoms) - segment_sum(
-            g_ang, tgt, n_atoms
+        rad_c = (
+            0.5 * eam_coeff
+            + (du_m * mu_dot_r + dw_m * r_tlam_r) * inv_r
         )
-        v_ang_atom = None
+        g_tot = (
+            rad_c[:, None] * vec
+            + u_m[:, None] * mu_i
+            + (2.0 * w_m)[:, None] * tlam_r
+        )
+        if active is None:
+            g_tot = do("where", inside[:, None], g_tot, 0.0)
+
+        forces = segment_sum(g_tot, src, n_atoms) - segment_sum(
+            g_tot, tgt, n_atoms
+        )
+        virial = None
         if with_stress:
-            v_ang_edge = vec[:, :, None] * g_ang[:, None, :]
-            v_ang_atom = segment_sum(v_ang_edge, src, n_atoms)
-        return energies, view, eam_coeff, f_ang, v_ang_atom
+            if system.n_graphs == 1:
+                virial = do(
+                    "reshape", do("einsum", "ei,ej->ij", vec, g_tot), (1, 3, 3)
+                )
+            else:
+                v_edge = vec[:, :, None] * g_tot[:, None, :]
+                virial = graph_sum(segment_sum(v_edge, src, n_atoms), system)
+        return energies, forces, virial
 
     def per_atom_energy(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
     ) -> Any:
-        energies, _, _, _, _ = self._adp_terms(
+        energies, _, _ = self._adp_terms(
             system, nbrs, params, with_derivatives=False
         )
         return energies
@@ -255,7 +330,7 @@ class ADP(Potential[dict[str, Any]]):
         want: tuple[str, ...],
     ) -> dict[str, Any]:
         with_deriv = "forces" in want or "stress" in want
-        energies, view, eam_coeff, f_ang, v_ang_atom = self._adp_terms(
+        energies, forces, virial = self._adp_terms(
             system,
             nbrs,
             params,
@@ -268,10 +343,7 @@ class ADP(Potential[dict[str, Any]]):
         if "energies" in want:
             out["energies"] = energies
         if "forces" in want:
-            out["forces"] = view.forces(eam_coeff) + f_ang
+            out["forces"] = forces
         if "stress" in want:
-            virial = view.virial(eam_coeff, system) + graph_sum(
-                v_ang_atom, system
-            )
             out["stress"] = virial / graph_volume(system)[:, None, None]
         return out

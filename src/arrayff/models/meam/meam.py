@@ -63,8 +63,10 @@ from arrayff.models.meam._reference import (
 from arrayff.models.meam._screening import (
     _CMAX,
     _CMIN,
+    _build_edge_symmetry,
     _cutoff_terms,
     _ebound,
+    _MEAMSymmetry,
     _numpy_triplet_r12,
     _prune_triplets,
     _screening,
@@ -102,6 +104,65 @@ _REEXPORTS = (
 )
 
 
+def _scatter_unique_edges(values: Any, index: Any, count: int) -> Any:
+    """Place ``values`` at unique indices ``index`` in a zero-filled array."""
+    if type(values) is np.ndarray and type(index) is np.ndarray:
+        out = np.zeros((count,) + values.shape[1:], dtype=values.dtype)
+        out[index] = values
+        return out
+    return segment_sum(values, index, count)
+
+
+def _phi_pair_half_or_full(
+    r_a: Any,
+    centre_a: Any,
+    neighbour_a: Any,
+    active: Any,
+    sym: Any,
+    params: dict[str, Any],
+    reference: Any,
+    choices: tuple[int, ...],
+    derivatives: bool,
+) -> tuple[Any, Any]:
+    """Evaluate symmetric ``phi_{ab}(r)`` on half of active edges."""
+    if (
+        sym is not None
+        and active is not None
+        and type(r_a) is np.ndarray
+        and type(active) is np.ndarray
+        and type(sym.is_canon) is np.ndarray
+    ):
+        c_mask = sym.is_canon[active]
+        c_pos = np.flatnonzero(c_mask)
+        if int(c_pos.shape[0]) * 2 == int(active.shape[0]):
+            phi_c, dphi_c = _phi_pair_terms(
+                r_a[c_pos],
+                centre_a[c_pos],
+                neighbour_a[c_pos],
+                params,
+                reference,
+                choices,
+                derivatives,
+            )
+            full_e = int(sym.rev_edge.shape[0])
+            edge_pos = np.full(full_e, -1, dtype=np.int64)
+            edge_pos[active] = np.arange(active.shape[0], dtype=np.int64)
+            rev_pos = edge_pos[sym.rev_edge[active[c_pos]]]
+            if np.all(rev_pos >= 0):
+                phi = np.empty_like(r_a)
+                phi[c_pos] = phi_c
+                phi[rev_pos] = phi_c
+                if not derivatives:
+                    return phi, None
+                dphi = np.empty_like(r_a)
+                dphi[c_pos] = dphi_c
+                dphi[rev_pos] = dphi_c
+                return phi, dphi
+    return _phi_pair_terms(
+        r_a, centre_a, neighbour_a, params, reference, choices, derivatives
+    )
+
+
 def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
     """``(energies (N,), dE / d(edge vector) (E, 3), pair view)``."""
     species = system.species
@@ -110,8 +171,10 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
     count = int(r.shape[0])
     centre = view.gather_i(species)
     neighbour = view.gather_j(species)
-    screen, terms = _screening_terms(view, nbrs, species, params, derivatives)
     fc, dfc = _cutoff_terms(r, rc, delr, derivatives)
+    screen, terms = _screening_terms(
+        view, nbrs, species, params, derivatives, live=r < rc
+    )
     weight = screen * fc
     n_atoms = view.n_atoms
     active = active_indices(weight > 0.0, keep_empty=True)
@@ -159,41 +222,70 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
             return vals[src_a]
         return view.gather_i(vals)
 
-    re = params["re"][neighbour_a]
-    beta = params["beta"][neighbour_a]
-    rozero = params["rozero"][neighbour_a]
+    single_elem = int(params["re"].shape[0]) == 1
+    if single_elem:
+        re = params["re"][0]
+        beta = params["beta"][0]
+        rozero = params["rozero"][0]
+    else:
+        re = params["re"][neighbour_a]
+        beta = params["beta"][neighbour_a]
+        rozero = params["rozero"][neighbour_a]
     scaled = r_a / re - 1.0
     base = [
         rozero * do("exp", -beta[..., order] * scaled) for order in range(4)
     ]
     w = [value * weight_a for value in base]
-    unit = vec_a / r_a[:, None]
+    inv_r = 1.0 / r_a
+    unit = vec_a * inv_r[:, None]
     ux, uy, uz = unit[:, 0], unit[:, 1], unit[:, 2]
     uxx, uyy, uzz = ux * ux, uy * uy, uz * uz
     uxy, uxz, uyz = ux * uy, ux * uz, uy * uz
-    u2_sym = do("stack", [uxx, uyy, uzz, uxy, uxz, uyz], axis=-1)
-    u3_sym = do(
+    w0, w1, w2, w3 = w[0], w[1], w[2], w[3]
+    # Pack all 20 angular-density channels (rho0:1, linear:3, tensor2:6,
+    # tensor3:10) into one segment_sum; trace2 and linear3 follow algebraically
+    # from ux^2 + uy^2 + uz^2 == 1.
+    packed = do(
         "stack",
         [
-            uxx * ux,
-            uyy * uy,
-            uzz * uz,
-            uxx * uy,
-            uxx * uz,
-            ux * uyy,
-            uyy * uz,
-            ux * uzz,
-            uy * uzz,
-            uxy * uz,
+            w0,
+            w1 * ux,
+            w1 * uy,
+            w1 * uz,
+            w2 * uxx,
+            w2 * uyy,
+            w2 * uzz,
+            w2 * uxy,
+            w2 * uxz,
+            w2 * uyz,
+            w3 * (uxx * ux),
+            w3 * (uyy * uy),
+            w3 * (uzz * uz),
+            w3 * (uxx * uy),
+            w3 * (uxx * uz),
+            w3 * (ux * uyy),
+            w3 * (uyy * uz),
+            w3 * (ux * uzz),
+            w3 * (uy * uzz),
+            w3 * (uxy * uz),
         ],
         axis=-1,
     )
-    rho0 = _to_atoms(w[0])
-    linear = _to_atoms(w[1][:, None] * unit)
-    tensor2 = _to_atoms(w[2][:, None] * u2_sym)
-    trace2 = _to_atoms(w[2])
-    tensor3 = _to_atoms(w[3][:, None] * u3_sym)
-    linear3 = _to_atoms(w[3][:, None] * unit)
+    moments = _to_atoms(packed)
+    rho0 = moments[:, 0]
+    linear = moments[:, 1:4]
+    tensor2 = moments[:, 4:10]
+    tensor3 = moments[:, 10:20]
+    trace2 = tensor2[:, 0] + tensor2[:, 1] + tensor2[:, 2]
+    linear3 = do(
+        "stack",
+        [
+            tensor3[:, 0] + tensor3[:, 5] + tensor3[:, 7],
+            tensor3[:, 3] + tensor3[:, 1] + tensor3[:, 8],
+            tensor3[:, 4] + tensor3[:, 6] + tensor3[:, 2],
+        ],
+        axis=-1,
+    )
     rho1 = do("sum", linear * linear, axis=-1)
     t2_sq = tensor2 * tensor2
     rho2 = (
@@ -223,12 +315,13 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
 
     ialloy = int(params.get("ialloy", 0))
     use_avg_t = params.get("has_alloy_pairs", False) and ialloy != 2
-    t_nb = params["t"][neighbour_a]
+    t_nb = params["t"][neighbour_a] if use_avg_t else None
     if use_avg_t:
+        assert t_nb is not None
         occupied = rho0 > 0.0
         safe_r0 = do("where", occupied, rho0, rho0 * 0.0 + 1.0)
         if ialloy == 0:
-            t_num = _to_atoms(w[0][:, None] * t_nb)
+            t_num = _to_atoms(w0[:, None] * t_nb)
             t_eff = do(
                 "where",
                 occupied[:, None],
@@ -238,8 +331,8 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
             t_den_1 = None
         else:
             # ialloy == 1: sum(t_j^2 w0) / sum(t_j w0)
-            t_den_1 = _to_atoms(w[0][:, None] * t_nb)
-            t_num_1 = _to_atoms(w[0][:, None] * (t_nb * t_nb))
+            t_den_1 = _to_atoms(w0[:, None] * t_nb)
+            t_num_1 = _to_atoms(w0[:, None] * (t_nb * t_nb))
             nonzero_d = do("abs", t_den_1) > 1e-30
             safe_d = do("where", nonzero_d, t_den_1, t_den_1 * 0.0 + 1.0)
             t_eff = do(
@@ -269,10 +362,13 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
         params["esub"][species],
         derivatives,
     )
-    phi, dphi = _phi_pair_terms(
+    sym = nbrs.extras if isinstance(nbrs.extras, _MEAMSymmetry) else None
+    phi, dphi = _phi_pair_half_or_full(
         r_a,
         centre_a,
         neighbour_a,
+        active,
+        sym,
         params,
         reference,
         choices,
@@ -289,7 +385,7 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
 
     # Extra chain-rule term through t_eff(w0) when ialloy == 0 or 1.
     if use_avg_t:
-        assert occupied is not None and safe_r0 is not None
+        assert occupied is not None and safe_r0 is not None and t_nb is not None
         gamma = (
             t_eff[:, 1] * rho1 + t_eff[:, 2] * rho2 + t_eff[:, 3] * rho3
         ) / (safe_r0 * safe_r0)
@@ -361,9 +457,9 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
         f3 * (2.0 * ucuu - 1.2 * du),
     ]
     g_unit = (
-        (2.0 * f1 * w[1])[:, None] * a
-        + (4.0 * f2 * w[2])[:, None] * bu
-        + (f3 * w[3])[:, None] * (6.0 * cuu - 1.2 * d)
+        (2.0 * f1 * w1)[:, None] * a
+        + (4.0 * f2 * w2)[:, None] * bu
+        + (f3 * w3)[:, None] * (6.0 * cuu - 1.2 * d)
     )
     g_weight = 0.5 * phi
     g_r = 0.5 * dphi * weight_a
@@ -374,11 +470,11 @@ def _meam_terms(system, nbrs, params, rc, delr, choices, derivatives):
     g_r = g_r + g_weight * screen_a * dfc_a
     along = do("sum", g_unit * unit, axis=-1)
     gradient_a = (
-        g_r[:, None] * unit + (g_unit - along[:, None] * unit) / r_a[:, None]
+        g_r[:, None] * unit + (g_unit - along[:, None] * unit) * inv_r[:, None]
     )
     if active is not None:
-        gradient = segment_sum(gradient_a, active, count)
-        g_screen = segment_sum(g_weight * fc_a, active, count)
+        gradient = _scatter_unique_edges(gradient_a, active, count)
+        g_screen = _scatter_unique_edges(g_weight * fc_a, active, count)
     else:
         gradient = gradient_a
         g_screen = g_weight * fc_a
@@ -795,6 +891,7 @@ class MEAM(Potential[dict[str, Any]]):
     ) -> Neighbors:
         pairs = nbrs.pairs.to_backend("numpy")
         view = pair_view(system, pairs)
+        sym = _build_edge_symmetry(pairs)
         triplets = build_triplets(
             pairs, np.asarray(view.r), self.cutoff + self.skin
         )
@@ -805,10 +902,19 @@ class MEAM(Potential[dict[str, Any]]):
                 for value in (_CMAX, *self.file.cmax.values())
             )
         triplets = _prune_triplets(
-            triplets, np.asarray(view.vectors), self.rc, bound, margin
+            triplets,
+            np.asarray(view.vectors),
+            self.rc,
+            bound,
+            margin,
+            is_canon=None if sym is None else sym.is_canon,
         )
         return dc.replace(
-            nbrs, triplets=triplets.to_backend(self.backend, self.device)
+            nbrs,
+            triplets=triplets.to_backend(self.backend, self.device),
+            extras=None
+            if sym is None
+            else sym.to_backend(self.backend, self.device),
         )
 
     # -- kernels --------------------------------------------------------------

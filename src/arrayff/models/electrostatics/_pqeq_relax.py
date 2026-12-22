@@ -8,11 +8,13 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from arrayff.core.dispatch import do, to_numpy
+from arrayff.core.dispatch import do, segment_sum, to_numpy
 from arrayff.models.electrostatics.charges.base import per_element
 from arrayff.models.electrostatics.solvers import EwaldSolver
 from arrayff.models.electrostatics.solvers.ewald import _numpy_sym_gram
+from arrayff.neighbors._table import NeighborEdgeList
 from arrayff.neighbors.container import Neighbors
+from arrayff.neighbors.pairs import half_edge_table, pair_view
 
 _SQRT_PI = float(np.sqrt(np.pi))
 
@@ -173,25 +175,70 @@ def build_relax_frame(model: Any, atoms: Atoms) -> dict[str, Any]:
         pairs=None,  # type: ignore[arg-type]
         reciprocal=reciprocal,
     )
-    pairs, vectors, _ = model._site_pairs(
-        atoms, np.vstack([cores, cores]), cutoff, solver.name
-    )
-    source = np.asarray(pairs.source)
-    target = np.asarray(pairs.target)
-    block = (source < n) & (target < n)
-    coulomb = np.zeros((n, n))
-    if np.any(block):
-        distance = np.linalg.norm(vectors[block], axis=1)
-        phi, _ = solver.pair_terms(
-            distance,
-            sites[source[block]],
-            sites[target[block]],
-            kernel,
-            kparams,
-            context,
-            with_derivative=False,
-        )
-        np.add.at(coulomb, (source[block], target[block]), phi)
+    # Build core-core Coulomb matrix on the N-site atoms (4x fewer edges than
+    # the 2N core+shell table) using canonical half-edges where possible.
+    if cutoff is None:
+        s_c, t_c = np.triu_indices(n, k=1)
+        s_c = s_c.astype(np.int64)
+        t_c = t_c.astype(np.int64)
+        if s_c.size > 0:
+            vecs_c = cores[t_c] - cores[s_c]
+            distance = np.sqrt(np.einsum("ij,ij->i", vecs_c, vecs_c))
+            phi, _ = solver.pair_terms(
+                distance,
+                species[s_c],
+                species[t_c],
+                kernel,
+                kparams,
+                context,
+                with_derivative=False,
+            )
+            half_m = np.bincount(
+                s_c * n + t_c, weights=phi, minlength=n * n
+            ).reshape(n, n)
+            coulomb = half_m + half_m.T
+        else:
+            coulomb = np.zeros((n, n), dtype=float)
+    else:
+        core_pairs = NeighborEdgeList.from_ase(atoms, cutoff)
+        half_core = half_edge_table(core_pairs)
+        use_half_c = half_core is not None
+        c_tbl = half_core if half_core is not None else core_pairs
+        s_c = np.asarray(c_tbl.source)
+        t_c = np.asarray(c_tbl.target)
+        if s_c.size > 0:
+            vecs_c = cores[t_c] - cores[s_c]
+            sx = np.asarray(c_tbl.shift_x)
+            sy = np.asarray(c_tbl.shift_y)
+            sz = np.asarray(c_tbl.shift_z)
+            nz = np.flatnonzero((sx != 0) | (sy != 0) | (sz != 0))
+            if nz.size > 0:
+                vecs_c[nz] += (
+                    np.column_stack((sx[nz], sy[nz], sz[nz])).astype(float)
+                    @ cell
+                )
+            distance = np.sqrt(np.einsum("ij,ij->i", vecs_c, vecs_c))
+            phi, _ = solver.pair_terms(
+                distance,
+                species[s_c],
+                species[t_c],
+                kernel,
+                kparams,
+                context,
+                with_derivative=False,
+            )
+            flat_c = s_c * n + t_c
+            if use_half_c:
+                half_m = np.bincount(
+                    flat_c, weights=phi, minlength=n * n
+                ).reshape(n, n)
+                coulomb = half_m + half_m.T
+            else:
+                coulomb = np.bincount(
+                    flat_c, weights=phi, minlength=n * n
+                ).reshape(n, n)
+        else:
+            coulomb = np.zeros((n, n), dtype=float)
     frame: dict[str, Any] = {
         "atoms": atoms,
         "n": n,
@@ -224,10 +271,13 @@ def build_relax_frame(model: Any, atoms: Atoms) -> dict[str, Any]:
         coulomb[np.diag_indices(n)] -= self_term
         frame["lattice"] = (k, weight, volume, cos, sin, background, self_term)
     frame["coulomb"] = coulomb
-    matrix = np.diag(frame["hardness"]) + model.ke * coulomb
+    matrix = model.ke * coulomb
+    matrix[np.diag_indices(n)] += frame["hardness"]
     frame["matrix"] = matrix
     ones = np.ones(n)
-    if model.solver_method == "dense":
+    use_dense = model.solver_method in ("auto", "dense")
+    frame["use_dense"] = use_dense
+    if use_dense:
         from scipy.linalg import (
             LinAlgError,
             cho_factor,
@@ -237,12 +287,12 @@ def build_relax_frame(model: Any, atoms: Atoms) -> dict[str, Any]:
         )
 
         try:
-            c_fac = cho_factor(matrix)
-            h_inv_1 = cho_solve(c_fac, ones)
+            c_fac = cho_factor(matrix, check_finite=False)
+            h_inv_1 = cho_solve(c_fac, ones, check_finite=False)
             denom = float(h_inv_1.sum())
 
             def _solve_cho(chi: np.ndarray) -> np.ndarray:
-                y = cho_solve(c_fac, -chi)
+                y = cho_solve(c_fac, -chi, check_finite=False)
                 scale = (float(y.sum()) - model.q_total) / denom
                 return y - scale * h_inv_1
 
@@ -265,13 +315,18 @@ def build_relax_frame(model: Any, atoms: Atoms) -> dict[str, Any]:
 
 
 def shell_pairs(
-    model: Any, frame: dict[str, Any], positions: np.ndarray
+    model: Any,
+    frame: dict[str, Any],
+    positions: np.ndarray,
+    *,
+    half: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """``(source, target, vectors)`` of the filtered pairs touching a shell."""
     atoms = frame["atoms"]
     n = frame["n"]
     cutoff = frame["cutoff"]
-    rows = frame.get("shell_rows")
+    cache_key = "shell_rows_half" if half else "shell_rows"
+    rows = frame.get(cache_key)
     if rows is not None and rows[4] is not None:
         diff = positions - rows[4]
         if (
@@ -292,18 +347,27 @@ def shell_pairs(
     if rows is None or rows[0] != tag:
         source = np.asarray(pairs.source)
         target = np.asarray(pairs.target)
-        shift = np.stack(
-            [
-                np.asarray(pairs.shift_x),
-                np.asarray(pairs.shift_y),
-                np.asarray(pairs.shift_z),
-            ],
-            axis=1,
-        )
+        sx = np.asarray(pairs.shift_x)
+        sy = np.asarray(pairs.shift_y)
+        sz = np.asarray(pairs.shift_z)
         partner = np.concatenate([np.arange(n) + n, np.arange(n)])
-        own = (partner[source] == target) & np.all(shift == 0, axis=1)
+        own = (partner[source] == target) & (sx == 0) & (sy == 0) & (sz == 0)
         touch = ((source >= n) | (target >= n)) & ~own
-        offset = shift[touch] @ np.asarray(atoms.cell.array, dtype=float)
+        if half:
+            pos_shift = (
+                (sx > 0)
+                | ((sx == 0) & (sy > 0))
+                | ((sx == 0) & (sy == 0) & (sz > 0))
+            )
+            is_canon = (source < target) | ((source == target) & pos_shift)
+            touch = touch & is_canon
+        src_t = source[touch]
+        tgt_t = target[touch]
+        cell = np.asarray(atoms.cell.array, dtype=float)
+        offset = (
+            np.column_stack((sx[touch], sy[touch], sz[touch])).astype(float)
+            @ cell
+        )
         ref_pos = (
             model._site_neighbors._positions
             if model.site_skin > 0.0
@@ -311,8 +375,8 @@ def shell_pairs(
             else None
         )
         limit2 = (0.5 * model.site_skin) ** 2
-        rows = (tag, source[touch], target[touch], offset, ref_pos, limit2)
-        frame["shell_rows"] = rows
+        rows = (tag, src_t, tgt_t, offset, ref_pos, limit2)
+        frame[cache_key] = rows
     _, source, target, offset, _, _ = rows
     vectors = positions[target] - positions[source] + offset
     if cutoff is not None and model.site_skin > 0.0:
@@ -334,31 +398,32 @@ def relax_trial(
     cores = frame["cores"]
     shells = cores + displacement
     positions = np.vstack([cores, shells])
-    source, target, vectors = shell_pairs(model, frame, positions)
-    distance = np.linalg.norm(vectors, axis=1)
-    phi, dphi = solver.pair_terms(
-        distance,
-        sites[source],
-        sites[target],
-        frame["kernel"],
-        frame["kparams"],
-        frame["context"],
-    )
-    # v = M_cs Z and w = Z^T M_ss Z: the shell charges -Z are fixed.
-    mixed = source < n
-    v = np.bincount(
-        source[mixed],
-        weights=phi[mixed] * zeta[target[mixed] - n],
-        minlength=n,
-    )
-    pair_ss = ~mixed & (target >= n)
-    w = float(
-        np.sum(
-            zeta[source[pair_ss] - n]
-            * zeta[target[pair_ss] - n]
-            * phi[pair_ss]
+    source, target, vectors = shell_pairs(model, frame, positions, half=True)
+    distance = np.sqrt(np.einsum("ij,ij->i", vectors, vectors))
+    if distance.size > 0:
+        phi, dphi = solver.pair_terms(
+            distance,
+            sites[source],
+            sites[target],
+            frame["kernel"],
+            frame["kparams"],
+            frame["context"],
         )
-    )
+    else:
+        phi = np.empty((0,), dtype=float)
+        dphi = np.empty((0,), dtype=float)
+    # Canonical half-pairs touching a shell:
+    # - mixed (source < n, target >= n): each core-shell pair appears once.
+    # - pair_ss (source >= n, target >= n): each unordered shell-shell pair
+    #   appears once, so its contribution to w = Z^T M_ss Z is doubled.
+    mixed = source < n
+    s_m = source[mixed]
+    t_m = target[mixed] - n
+    v = np.bincount(s_m, weights=phi[mixed] * zeta[t_m], minlength=n)
+    pair_ss = ~mixed
+    s_ss = source[pair_ss] - n
+    t_ss = target[pair_ss] - n
+    w = 2.0 * float(np.sum(zeta[s_ss] * zeta[t_ss] * phi[pair_ss]))
     reciprocal = frame["context"].reciprocal
     value, first, second = model._intra_terms(atoms, displacement, reciprocal)
     v = v + value * zeta
@@ -379,7 +444,7 @@ def relax_trial(
         w -= background * total**2 + self_term * float(zeta @ zeta)
     coulomb = frame["coulomb"]
     chi = frame["chi"] + model.ke * (coulomb @ zeta - v)
-    if model.solver_method == "dense":
+    if frame.get("use_dense", model.solver_method in ("auto", "dense")):
         charges = frame["solve"](chi)
     else:
         guess = None
@@ -401,26 +466,27 @@ def relax_trial(
     if model.field is not None:
         energy -= float(core_q @ (cores @ model.field))
         energy += float(zeta @ (shells @ model.field))
-    # Coulomb force on the shells at fixed charges.
-    site_q = np.concatenate([core_q, -zeta])
-    own_rows = source >= n
-    coefficient = (
-        model.ke
-        * site_q[source[own_rows]]
-        * site_q[target[own_rows]]
-        * dphi[own_rows]
-        / distance[own_rows]
-    )
-    weighted = coefficient[:, None] * vectors[own_rows]
-    force = np.stack(
-        [
-            np.bincount(
-                source[own_rows] - n, weights=weighted[:, a], minlength=n
-            )
-            for a in range(3)
-        ],
-        axis=1,
-    )
+    # Coulomb force on the shells at fixed charges from canonical half-pairs.
+    force = np.zeros((n, 3), dtype=float)
+    if s_m.size > 0:
+        coeff_m = (
+            model.ke
+            * core_q[s_m]
+            * (-zeta[t_m])
+            * dphi[mixed]
+            / distance[mixed]
+        )
+        force -= segment_sum(coeff_m[:, None] * vectors[mixed], t_m, n)
+    if s_ss.size > 0:
+        coeff_ss = (
+            model.ke
+            * zeta[s_ss]
+            * zeta[t_ss]
+            * dphi[pair_ss]
+            / distance[pair_ss]
+        )
+        g_ss = coeff_ss[:, None] * vectors[pair_ss]
+        force += segment_sum(g_ss, s_ss, n) - segment_sum(g_ss, t_ss, n)
     if lattice is not None:
         assert cos_s is not None and sin_s is not None
         assert shell_cos is not None and shell_sin is not None
@@ -458,8 +524,20 @@ def relax_shells(model: Any, atoms: Atoms) -> tuple[np.ndarray, np.ndarray]:
     )
     history: list[tuple[np.ndarray, np.ndarray, float]] = []
     model.iterations = 0
+    ewald_floor = (
+        0.0
+        if frame["lattice"] is None
+        else 100.0
+        * float(model._ewald.accuracy)
+        * max(1.0, float(np.max(frame["zeta"])))
+    )
+    pos_scale = max(
+        1.0,
+        float(np.max(np.abs(frame["cores"]))) if len(atoms) > 0 else 1.0,
+    )
     for _ in range(model.max_iter):
-        if float(np.max(np.abs(gradient))) < model.tol:
+        max_grad = float(np.max(np.abs(gradient)))
+        if max_grad < model.tol:
             break
         step = _lbfgs_direction(gradient, hessian, history)
         slope = -float(np.sum(gradient * step))
@@ -471,13 +549,21 @@ def relax_shells(model: Any, atoms: Atoms) -> tuple[np.ndarray, np.ndarray]:
         # the Armijo test is meaningless; accept a smaller gradient.
         resolvable = -slope > 1e-12 * max(1.0, abs(energy))
         norm = float(np.linalg.norm(gradient))
+        step_max = float(np.max(np.abs(step))) if step.size > 0 else 0.0
         scale = 1.0
         trial = displacement
         trial_energy = energy
         trial_charges = charges
         trial_gradient = gradient
         trial_hessian = hessian
-        for _ in range(30):
+        accepted = False
+        for ls_it in range(30):
+            if (
+                ls_it > 0
+                and not resolvable
+                and scale * step_max < 1e-15 * pos_scale
+            ):
+                break
             trial = displacement - scale * step
             (
                 trial_energy,
@@ -487,10 +573,18 @@ def relax_shells(model: Any, atoms: Atoms) -> tuple[np.ndarray, np.ndarray]:
             ) = model._relax_trial(frame, trial)
             if resolvable:
                 if trial_energy <= energy + 1e-4 * scale * slope:
+                    accepted = True
                     break
             elif float(np.linalg.norm(trial_gradient)) < norm:
+                accepted = True
                 break
             scale *= 0.5
+        if (
+            not accepted
+            and not resolvable
+            and max_grad <= max(model.tol, ewald_floor)
+        ):
+            break
         s = (trial - displacement).ravel()
         y = (trial_gradient - gradient).ravel()
         curvature = float(s @ y)
@@ -507,6 +601,7 @@ def relax_shells(model: Any, atoms: Atoms) -> tuple[np.ndarray, np.ndarray]:
             f"(max |shell gradient| = {np.max(np.abs(gradient)):.3e})"
         )
     model.shell_displacements = displacement.copy()
+    model._last_relaxed_energy = float(energy)
     return charges, displacement
 
 
@@ -526,7 +621,14 @@ def forces_and_stress(
         return None, (np.zeros((1, 3, 3)) if want_stress else None)
     system, nbrs, kernel, params, solver = model._ghost(atoms, displacement)
     sites = model._site_charges(atoms, charges)
-    view, _phi, dphi = solver.real_space(system, nbrs, kernel, params)
+    half_tbl = half_edge_table(nbrs.pairs)
+    is_half = half_tbl is not None
+    view = pair_view(system, half_tbl if is_half else nbrs.pairs)
+    si = view.gather_i(system.species)
+    sj = view.gather_j(system.species)
+    _, dphi = solver.pair_terms(
+        view.r, si, sj, kernel, params, nbrs, with_derivative=True
+    )
     product = view.gather_i(sites) * view.gather_j(sites)
     coefficient = model.ke * product * dphi / view.r
     lattice_f, lattice_v = solver.lattice_derivatives(
@@ -537,9 +639,16 @@ def forces_and_stress(
         want_stress=need_stress,
     )
     n = len(atoms)
+    g_vec = coefficient[:, None] * view.vectors if is_half else None
     forces: np.ndarray | None = None
     if want_forces:
-        site_f = np.asarray(to_numpy(view.forces(coefficient)), dtype=float)
+        if is_half:
+            assert g_vec is not None
+            site_f = segment_sum(g_vec, view.centre, 2 * n) - segment_sum(
+                g_vec, view.neighbour, 2 * n
+            )
+        else:
+            site_f = np.asarray(to_numpy(view.forces(coefficient)), dtype=float)
         if lattice_f is not None:
             site_f = site_f + model.ke * np.asarray(
                 to_numpy(lattice_f), dtype=float
@@ -552,7 +661,13 @@ def forces_and_stress(
         if not periodic:
             stress = np.zeros((1, 3, 3))
         else:
-            virial = np.asarray(to_numpy(view.virial(coefficient, system)))[0]
+            if is_half:
+                assert g_vec is not None
+                virial = g_vec.T @ view.vectors
+            else:
+                virial = np.asarray(
+                    to_numpy(view.virial(coefficient, system))
+                )[0]
             if lattice_v is not None:
                 virial = virial + model.ke * np.asarray(to_numpy(lattice_v))
             _value, first, _ = model._intra(atoms, displacement, nbrs)

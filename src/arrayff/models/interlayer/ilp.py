@@ -22,9 +22,19 @@ from arrayff.models.interlayer.normals import (
     taper_terms,
 )
 from arrayff.neighbors.container import Neighbors
-from arrayff.neighbors.pairs import pair_view
+from arrayff.neighbors.pairs import half_edge_table, pair_view
 
 __all__ = ["ILP"]
+
+
+def _ilp_half_table(system: System, pairs: Any, is_sym: bool) -> Any:
+    if (
+        not is_sym
+        or type(system.positions) is not np.ndarray
+        or system.positions.dtype != np.float64
+    ):
+        return None
+    return half_edge_table(pairs)
 
 
 class ILP(_InterlayerPotential):
@@ -117,6 +127,10 @@ class ILP(_InterlayerPotential):
                 C6[i, j] = e.C6 * MEV_TO_EV
                 S[i, j] = e.S
 
+        is_sym = all(
+            np.allclose(arr, arr.T, rtol=0.0, atol=0.0)
+            for arr in (beta, alpha, delta, eps, C_val, d_val, sr_reff, C6, S)
+        )
         return {
             "beta": self._to_backend(beta),
             "alpha": self._to_backend(alpha),
@@ -127,6 +141,7 @@ class ILP(_InterlayerPotential):
             "sr_reff": self._to_backend(sr_reff),
             "C6": self._to_backend(C6),
             "S": self._to_backend(S),
+            "is_sym": is_sym,
         }
 
     def _ilp_terms(
@@ -149,11 +164,16 @@ class ILP(_InterlayerPotential):
         normal_pairs = extras.get(
             "normal_pairs", params.get("normal_pairs", nbrs.pairs)
         )
-        view = pair_view(system, inter_pairs)
+        half_tbl = _ilp_half_table(
+            system, inter_pairs, bool(params.get("is_sym", False))
+        )
+        is_half = half_tbl is not None
+        use_pairs = half_tbl if is_half else inter_pairs
+        view = pair_view(system, use_pairs)
         n_atoms = int(system.positions.shape[0])
-        assert isinstance(inter_pairs, NeighborEdgeList)
-        src = inter_pairs.source
-        tgt = inter_pairs.target
+        assert isinstance(use_pairs, NeighborEdgeList)
+        src = use_pairs.source
+        tgt = use_pairs.target
         si = species[src]
         sj = species[tgt]
 
@@ -177,7 +197,7 @@ class ILP(_InterlayerPotential):
 
         normal_vec = (
             pair_view(system, normal_pairs).vectors
-            if normal_pairs is not inter_pairs
+            if normal_pairs is not use_pairs
             else vec
         )
         nb_edges = extras.get("nb_edges", params.get("nb_edges"))
@@ -270,18 +290,25 @@ class ILP(_InterlayerPotential):
             dtap = r_safe * 0.0
 
         v_pair = do("where", inside, tap * v_raw, 0.0)
-        energies = 0.5 * segment_sum(v_pair, src, n_atoms)
+        if is_half:
+            half_e = 0.5 * v_pair
+            energies = segment_sum(half_e, src, n_atoms) + segment_sum(
+                half_e, tgt, n_atoms
+            )
+        else:
+            energies = 0.5 * segment_sum(v_pair, src, n_atoms)
         if not with_derivatives:
             return energies, None, None, view
 
+        w_pair = 1.0 if is_half else 0.5
         drep_dr = -(alpha / beta) * rep
         dfd_dr = (d_val / sr_reff) * fd * (1.0 - fd)
         datt_dr = -dfd_dr * C6 * inv_r6 + 6.0 * fd * C6 * inv_r6 * inv_r
         dv_dr = S * (drep_dr + datt_dr)
 
-        dE_dr = 0.5 * (dtap * v_raw + tap * dv_dr)
-        w_rho_i = -0.5 * tap * S * exp_r * C_val * fi * inv_d2
-        w_rho_j = -0.5 * tap * S * exp_r * C_val * fj * inv_d2
+        dE_dr = w_pair * (dtap * v_raw + tap * dv_dr)
+        w_rho_i = -w_pair * tap * S * exp_r * C_val * fi * inv_d2
+        w_rho_j = -w_pair * tap * S * exp_r * C_val * fj * inv_d2
 
         g_vec = (
             (dE_dr * inv_r + 2.0 * (w_rho_i + w_rho_j))[:, None] * vec
@@ -293,11 +320,19 @@ class ILP(_InterlayerPotential):
         forces = segment_sum(g_vec, src, n_atoms) - segment_sum(
             g_vec, tgt, n_atoms
         )
-        virial_atom = None
+        virial = None
         if with_stress:
-            virial_atom = segment_sum(
-                vec[:, :, None] * g_vec[:, None, :], src, n_atoms
-            )
+            if system.n_graphs == 1:
+                virial = do(
+                    "reshape", do("einsum", "ei,ej->ij", vec, g_vec), (1, 3, 3)
+                )
+            else:
+                virial = graph_sum(
+                    segment_sum(
+                        vec[:, :, None] * g_vec[:, None, :], src, n_atoms
+                    ),
+                    system,
+                )
 
         if n_cache is not None:
             gn_i = do(
@@ -324,10 +359,14 @@ class ILP(_InterlayerPotential):
                 with_stress=with_stress,
             )
             forces = forces + f_n
-            if with_stress and virial_atom is not None and v_n is not None:
-                virial_atom = virial_atom + v_n
+            if with_stress and virial is not None and v_n is not None:
+                virial = virial + (
+                    do("reshape", do("sum", v_n, axis=0), (1, 3, 3))
+                    if system.n_graphs == 1
+                    else graph_sum(v_n, system)
+                )
 
-        return energies, forces, virial_atom, view
+        return energies, forces, virial, view
 
     def per_atom_energy(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
@@ -360,7 +399,8 @@ class ILP(_InterlayerPotential):
         if "forces" in want:
             out["forces"] = forces
         if "stress" in want:
-            virial = graph_sum(virial_atom, system)
-            virial = 0.5 * (virial + do("swapaxes", virial, -1, -2))
+            virial = 0.5 * (
+                virial_atom + do("swapaxes", virial_atom, -1, -2)
+            )
             out["stress"] = virial / graph_volume(system)[:, None, None]
         return out

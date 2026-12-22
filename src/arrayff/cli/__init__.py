@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Sequence
 from typing import Any
@@ -148,6 +149,28 @@ def _parser() -> argparse.ArgumentParser:
         help="comma-separated atomic numbers for GCMC, e.g. 29 or 1,8",
     )
     mc.add_argument(
+        "--de-broglie",
+        type=float,
+        default=None,
+        help="thermal de Broglie wavelength in Angstrom for GCMC",
+    )
+    mc.add_argument(
+        "--min-n",
+        type=int,
+        default=0,
+        help="minimum exchangeable atom count for GCMC (default: 0)",
+    )
+    mc.add_argument(
+        "--max-n",
+        type=int,
+        default=None,
+        help="maximum exchangeable atom count for GCMC",
+    )
+    mc.add_argument(
+        "--z-bounds",
+        help="optional GCMC exchange slab z range as 'z_lo,z_hi' in Angstrom",
+    )
+    mc.add_argument(
         "--demon-energy",
         type=float,
         default=0.1,
@@ -203,7 +226,10 @@ def _parser() -> argparse.ArgumentParser:
     mc.add_argument(
         "--swap-bonded",
         action="store_true",
-        help="restrict SwapMove to bonded neighbour pairs",
+        help=(
+            "restrict SwapMove to heteronuclear bonded neighbour pairs "
+            "(implies --swap-distinct)"
+        ),
     )
     mc.add_argument(
         "--swap-cutoff",
@@ -216,7 +242,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     mc.add_argument(
         "--logfile",
-        help="log file path ('-' for stdout; relative to --workdir)",
+        help="log file path ('-' for stderr; relative to --workdir)",
     )
     mc.add_argument(
         "--workdir",
@@ -380,9 +406,22 @@ def _mc(args: argparse.Namespace) -> int:
         DisplacementMove(args.max_step, shape=args.disp_shape, weight=1.0)
     ]
     swap_weight = float(args.swap_weight)
-    if swap_weight <= 0.0 and int(args.swap_interval) > 0:
-        interval = max(2, int(args.swap_interval))
-        swap_weight = 1.0 / float(interval - 1)
+    if swap_weight < 0.0:
+        raise ValueError("--swap-weight must be non-negative")
+    swap_interval = int(args.swap_interval)
+    if swap_interval < 0 or swap_interval == 1:
+        raise ValueError("--swap-interval must be 0 (disabled) or >= 2")
+    if swap_weight == 0.0 and swap_interval >= 2:
+        swap_weight = 1.0 / float(swap_interval - 1)
+    if swap_weight == 0.0 and (
+        args.swap_distinct
+        or args.swap_bonded
+        or args.swap_cutoff is not None
+    ):
+        raise ValueError(
+            "--swap-distinct/--swap-bonded/--swap-cutoff require "
+            "--swap-weight > 0 or --swap-interval >= 2"
+        )
     if swap_weight > 0.0:
         distinct = bool(args.swap_distinct or args.swap_bonded)
         moves.append(
@@ -399,10 +438,14 @@ def _mc(args: argparse.Namespace) -> int:
         if args.trajectory is None
         else _resolve_mc_path(args.trajectory, workdir)
     )
-    log = (
+    log: Any = (
         None
         if args.logfile is None
-        else _resolve_mc_path(args.logfile, workdir)
+        else (
+            sys.stderr
+            if args.logfile == "-"
+            else _resolve_mc_path(args.logfile, workdir)
+        )
     )
     if args.ensemble == "nvt":
         sampler: Any = NVT(
@@ -440,25 +483,45 @@ def _mc(args: argparse.Namespace) -> int:
         elements = _species(args.elements)
         if not elements:
             raise ValueError("--elements is required for ensemble='gcmc'")
-        moves.append(InsertDeleteMove(elements))
+        z_bounds: tuple[float, float] | None = None
+        if args.z_bounds is not None:
+            parts = [float(x.strip()) for x in str(args.z_bounds).split(",")]
+            if len(parts) != 2:
+                raise ValueError("--z-bounds must be formatted as 'z_lo,z_hi'")
+            z_bounds = (parts[0], parts[1])
+        moves.append(
+            InsertDeleteMove(
+                elements,
+                min_n=int(args.min_n),
+                max_n=args.max_n,
+                z_bounds=z_bounds,
+                de_broglie=args.de_broglie,
+            )
+        )
+        gcmc_kw: dict[str, Any] = {
+            "elements": elements,
+            "moves": moves,
+            "rng": args.seed,
+            "logfile": log,
+            "trajectory": traj,
+        }
+        if args.de_broglie is not None:
+            gcmc_kw["de_broglie"] = float(args.de_broglie)
         sampler = GrandCanonical(
             atoms,
             potential,
             args.temperature,
             args.chemical_potential,
-            elements=elements,
-            moves=moves,
-            rng=args.seed,
-            logfile=log,
-            trajectory=traj,
+            **gcmc_kw,
         )
 
     result = sampler.run(args.steps, n_equil=args.n_equil)
+    mean_e = result.mean_energy
     summary = {
         "ensemble": args.ensemble,
         "steps": int(args.steps),
         "n_equil": int(args.n_equil),
-        "mean_energy": float(result.mean_energy),
+        "mean_energy": None if not math.isfinite(mean_e) else float(mean_e),
         "current_energy": float(result.current_energy),
         "accepted": dict(result.accepted),
         "attempted": dict(result.attempted),

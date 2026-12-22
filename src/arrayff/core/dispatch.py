@@ -45,6 +45,8 @@ def register_function(backend: str, name: str, fn: Any) -> None:
     """Register ``fn`` as ``name`` for ``backend`` (also with autoray)."""
     _FUNCTIONS[backend, name] = fn
     _DO_CACHE.pop((backend, name), None)
+    if backend == "numpy":
+        _NUMPY_FUNCS.pop(name, None)
     if backend == "torch":
         _TORCH_FUNCS.pop(name, None)
     if ar is not None:
@@ -248,6 +250,8 @@ def _is_plain(value: Any) -> bool:
 #: ``(backend, name) -> implementation``.  Cleared when a function is
 #: registered, so a lookup happens once per operation instead of on every call.
 _DO_CACHE: dict[tuple[str, str], Any] = {}
+#: ``name -> implementation`` for the numpy fast path of :func:`do`.
+_NUMPY_FUNCS: dict[str, Any] = {}
 #: ``name -> implementation`` for the torch fast path of :func:`do`.
 _TORCH_FUNCS: dict[str, Any] = {}
 _TORCH_TENSOR: Any = None
@@ -279,6 +283,13 @@ def do(fn: str, *args: Any, like: Any = None, **kwargs: Any) -> Any:
     """
     if like is None and args:
         first = args[0]
+        if type(first) is np.ndarray and len(args) == 1:
+            impl = _NUMPY_FUNCS.get(fn)
+            if impl is None:
+                register_autograd_alias()
+                impl = get_function("numpy", fn)
+                _NUMPY_FUNCS[fn] = impl
+            return impl(first, **kwargs)
         if type(first) is str and len(args) > 1:
             first = args[1]
         elif type(first) in (list, tuple) and first:
@@ -293,11 +304,11 @@ def do(fn: str, *args: Any, like: Any = None, **kwargs: Any) -> Any:
                 # NumPy fast path: kernels issue hundreds of small calls per
                 # evaluation, and autoray's inference plus the autograd probe
                 # cost more than the operation itself on small arrays.
-                impl = _DO_CACHE.get(("numpy", fn))
+                impl = _NUMPY_FUNCS.get(fn)
                 if impl is None:
                     register_autograd_alias()
                     impl = get_function("numpy", fn)
-                    _DO_CACHE["numpy", fn] = impl
+                    _NUMPY_FUNCS[fn] = impl
                 return impl(*args, **kwargs)
         tensor = _torch_tensor()
         if tensor is not None and isinstance(first, tensor):
@@ -598,6 +609,14 @@ def segment_sum(data: Any, segment_ids: Any, num_segments: int) -> Any:
             ids = torch.as_tensor(segment_ids, device=data.device)
         data_t: Any = data
         out = data_t.new_zeros((num_segments,) + tuple(data_t.shape[1:]))
+        torch = sys.modules["torch"]
+        compiler = getattr(torch, "compiler", None)
+        if (
+            not torch.jit.is_tracing()
+            and not (compiler is not None and compiler.is_compiling())
+            and not torch._C._functorch.is_functorch_wrapped_tensor(data_t)
+        ):
+            return out.index_add_(0, ids, data_t)
         return out.index_add(0, ids, data_t)
     register_autograd_alias()
     backend = backend_name(data)

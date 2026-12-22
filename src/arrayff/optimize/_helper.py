@@ -181,36 +181,36 @@ def call_optimization(
     }
     if trajectory is not None:
         opt_kwargs["append_trajectory"] = append_trajectory
-    optimizer: Optimizer = opt_cls(atoms, **opt_kwargs)  # type: ignore[arg-type]
-    recorded_at = [-1]
+    with opt_cls(atoms, **opt_kwargs) as optimizer:  # type: ignore[arg-type]
+        recorded_at = [-1]
 
-    def record() -> None:
-        if optimizer.nsteps == recorded_at[0]:
-            return
-        _trajectory_record(container=result_lst, object=optimizer)
-        recorded_at[0] = optimizer.nsteps
+        def record() -> None:
+            if optimizer.nsteps == recorded_at[0]:
+                return
+            _trajectory_record(container=result_lst, object=optimizer)
+            recorded_at[0] = optimizer.nsteps
 
-    def record_every() -> None:
-        if optimizer.nsteps % record_interval == 0:
-            record()
+        def record_every() -> None:
+            if optimizer.nsteps % record_interval == 0:
+                record()
 
-    if record_trajectory:
-        optimizer.attach(record_every, interval=1)
-    for converged in optimizer.irun(fmax=fmax, steps=max_steps):
-        if is_band:
-            positions = np.concatenate(
-                [img.positions for img in atoms.images]  # type: ignore[union-attr]
-            )
+        if record_trajectory:
+            optimizer.attach(record_every, interval=1)
+        for converged in optimizer.irun(fmax=fmax, steps=max_steps):
+            if is_band:
+                positions = np.concatenate(
+                    [img.positions for img in atoms.images]  # type: ignore[union-attr]
+                )
+            else:
+                positions = atoms.positions
+            if not np.all(np.isfinite(positions)):
+                raise RuntimeError(_ERR_MSG)
+            if converged:
+                break
+        if not record_trajectory:
+            _trajectory_record(container=result_lst, object=optimizer)
         else:
-            positions = atoms.positions
-        if not np.all(np.isfinite(positions)):
-            raise RuntimeError(_ERR_MSG)
-        if converged:
-            break
-    if not record_trajectory and not result_lst:
-        _trajectory_record(container=result_lst, object=optimizer)
-    else:
-        record()
+            record()
     return OptimizationResult(
         converged=bool(converged),
         lst=result_lst,

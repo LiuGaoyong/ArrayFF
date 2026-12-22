@@ -185,6 +185,29 @@ class Vashishta(Potential[dict[str, Any]]):
                     C3[i, j, k] = e.C
                     cos0_3[i, j, k] = e.cos0
 
+        rc_safe = np.where(rc > 0.0, rc, 1.0)
+        u_rc_grid, du_rc_grid = _raw_pair(
+            rc_safe, H, eta, qq, inv_l1, D, inv_l4, W
+        )
+        # Check whether active 3B entries share one (r0, gamma) per centre
+        # species so exp(gamma/(r-r0)) can be factored onto edges.
+        r0_c = np.zeros(s)
+        gamma_c = np.zeros(s)
+        factor3 = True
+        for i in range(s):
+            act_m = B3[i] != 0.0
+            if np.any(act_m):
+                r0_vals = r0_3[i][act_m]
+                g_vals = gamma3[i][act_m]
+                if np.all(r0_vals == r0_vals[0]) and np.all(
+                    g_vals == g_vals[0]
+                ):
+                    r0_c[i] = float(r0_vals[0])
+                    gamma_c[i] = float(g_vals[0])
+                else:
+                    factor3 = False
+                    break
+
         return {
             "H": self._to_backend(H),
             "eta": self._to_backend(eta),
@@ -194,11 +217,16 @@ class Vashishta(Potential[dict[str, Any]]):
             "inv_l4": self._to_backend(inv_l4),
             "W": self._to_backend(W),
             "rc": self._to_backend(rc),
+            "u_rc": self._to_backend(u_rc_grid),
+            "du_rc": self._to_backend(du_rc_grid),
             "B3": self._to_backend(B3),
             "gamma3": self._to_backend(gamma3),
             "r0_3": self._to_backend(r0_3),
             "C3": self._to_backend(C3),
             "cos0_3": self._to_backend(cos0_3),
+            "factor3": factor3,
+            "r0_c": self._to_backend(r0_c),
+            "gamma_c": self._to_backend(gamma_c),
         }
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
@@ -227,51 +255,82 @@ class Vashishta(Potential[dict[str, Any]]):
 
         rc = params["rc"][si, sj]
         inside2 = view.valid(do("logical_and", view.r < rc, view.r > 0.0))
-        r_safe = do("where", inside2, view.r, 1.0)
-        rc_safe = do("where", rc > 0.0, rc, 1.0)
+        n_edges = int(view.r.shape[0])
+        u_rc_grid = params.get("u_rc")
+        du_rc_grid = params.get("du_rc")
+        if u_rc_grid is None or du_rc_grid is None:
+            rc_grid = params["rc"]
+            rc_grid_safe = do("where", rc_grid > 0.0, rc_grid, 1.0)
+            u_rc_grid, du_rc_grid = _raw_pair(
+                rc_grid_safe,
+                params["H"],
+                params["eta"],
+                params["qq"],
+                params["inv_l1"],
+                params["D"],
+                params["inv_l4"],
+                params["W"],
+            )
 
-        H = params["H"][si, sj]
-        eta = params["eta"][si, sj]
-        qq = params["qq"][si, sj]
-        inv_l1 = params["inv_l1"][si, sj]
-        D = params["D"][si, sj]
-        inv_l4 = params["inv_l4"][si, sj]
-        W = params["W"][si, sj]
-
-        u_r, du_r = _raw_pair(
-            r_safe,
-            H,
-            eta,
-            qq,
-            inv_l1,
-            D,
-            inv_l4,
-            W,
-            with_derivative=with_derivatives,
+        act2 = (
+            active_indices(inside2, keep_empty=True)
+            if not view.padded
+            else None
         )
-        rc_grid = params["rc"]
-        rc_grid_safe = do("where", rc_grid > 0.0, rc_grid, 1.0)
-        u_rc_grid, du_rc_grid = _raw_pair(
-            rc_grid_safe,
-            params["H"],
-            params["eta"],
-            params["qq"],
-            params["inv_l1"],
-            params["D"],
-            params["inv_l4"],
-            params["W"],
-        )
-        u_rc = u_rc_grid[si, sj]
-        du_rc = du_rc_grid[si, sj]
-
-        phi2 = do(
-            "where", inside2, u_r - u_rc - (r_safe - rc_safe) * du_rc, 0.0
-        )
-        energies = 0.5 * view.to_atoms(phi2)
-
-        pair_coeff = None
-        if with_derivatives:
-            pair_coeff = do("where", inside2, (du_r - du_rc) / r_safe, 0.0)
+        if act2 is not None:
+            if int(act2.shape[0]) == 0:
+                zeros_n = do("zeros", (n_atoms,), like=view.r)
+                pair_coeff = (
+                    do("zeros", (n_edges,), like=view.r)
+                    if with_derivatives
+                    else None
+                )
+                return zeros_n, view, pair_coeff, None, None
+            r_2 = view.r[act2]
+            si_2 = si[act2]
+            sj_2 = sj[act2]
+            rc_2 = rc[act2]
+            u_r, du_r = _raw_pair(
+                r_2,
+                params["H"][si_2, sj_2],
+                params["eta"][si_2, sj_2],
+                params["qq"][si_2, sj_2],
+                params["inv_l1"][si_2, sj_2],
+                params["D"][si_2, sj_2],
+                params["inv_l4"][si_2, sj_2],
+                params["W"][si_2, sj_2],
+                with_derivative=with_derivatives,
+            )
+            u_rc = u_rc_grid[si_2, sj_2]
+            du_rc = du_rc_grid[si_2, sj_2]
+            phi2_a = u_r - u_rc - (r_2 - rc_2) * du_rc
+            energies = 0.5 * segment_sum(phi2_a, view.centre[act2], n_atoms)
+            pair_coeff = None
+            if with_derivatives:
+                pair_coeff = segment_sum((du_r - du_rc) / r_2, act2, n_edges)
+        else:
+            r_safe = do("where", inside2, view.r, 1.0)
+            rc_safe = do("where", rc > 0.0, rc, 1.0)
+            u_r, du_r = _raw_pair(
+                r_safe,
+                params["H"][si, sj],
+                params["eta"][si, sj],
+                params["qq"][si, sj],
+                params["inv_l1"][si, sj],
+                params["D"][si, sj],
+                params["inv_l4"][si, sj],
+                params["W"][si, sj],
+                with_derivative=with_derivatives,
+            )
+            u_rc = u_rc_grid[si, sj]
+            du_rc = du_rc_grid[si, sj]
+            phi2 = do(
+                "where", inside2, u_r - u_rc - (r_safe - rc_safe) * du_rc, 0.0
+            )
+            energies = 0.5 * view.to_atoms(phi2)
+            pair_coeff = None
+            if with_derivatives:
+                pair_coeff = do("where", inside2, (du_r - du_rc) / r_safe, 0.0)
 
         triplets = nbrs.triplets
         if triplets is None or len(triplets) == 0:
@@ -299,9 +358,9 @@ class Vashishta(Potential[dict[str, Any]]):
         if triplets.mask is not None:
             inside3 = do("logical_and", inside3, triplets.mask)
 
-        active = active_indices(inside3)
+        active = active_indices(inside3, keep_empty=True)
         if active is not None:
-            if len(active) == 0:
+            if int(active.shape[0]) == 0:
                 return energies, view, pair_coeff, None, None
             e_ij = e_ij[active]
             e_ik = e_ik[active]
@@ -319,24 +378,67 @@ class Vashishta(Potential[dict[str, Any]]):
 
         vec_ij = view.vectors[e_ij]
         vec_ik = view.vectors[e_ik]
-        gamma = params["gamma3"][sc, sf, ss]
         C3 = params["C3"][sc, sf, ss]
         cos0 = params["cos0_3"][sc, sf, ss]
 
-        rij_s = do("where", inside3, r_ij, 1.0)
-        rik_s = do("where", inside3, r_ik, 1.0)
-        dij = do("where", inside3, r_ij - r0, -1.0)
-        dik = do("where", inside3, r_ik - r0, -1.0)
-        inv_dij = 1.0 / dij
-        inv_dik = 1.0 / dik
+        if bool(params.get("factor3", False)) and not view.padded:
+            r0_e = params["r0_c"][si]
+            gam_e = params["gamma_c"][si]
+            in_e3 = do("logical_and", view.r < r0_e - 1e-12, view.r > 0.0)
+            in_e3 = do("logical_and", in_e3, r0_e > 0.0)
+            e3_act = active_indices(in_e3, keep_empty=True)
+            if e3_act is not None and int(e3_act.shape[0]) > 0:
+                re_a = view.r[e3_act]
+                inv_re_a = 1.0 / re_a
+                u_e_a = view.vectors[e3_act] * inv_re_a[:, None]
+                inv_de_a = 1.0 / (re_a - r0_e[e3_act])
+                gam_a = gam_e[e3_act]
+                exp_e_a = do("exp", gam_a * inv_de_a)
+                gid2_a = gam_a * (inv_de_a * inv_de_a)
+                remap3 = do("cumsum", do("astype", in_e3, "int64"), 0) - 1
+                ri = remap3[e_ij]
+                rk = remap3[e_ik]
+                exp3 = exp_e_a[ri] * exp_e_a[rk]
+                inv_rij = inv_re_a[ri]
+                inv_rik = inv_re_a[rk]
+                u_ij = u_e_a[ri]
+                u_ik = u_e_a[rk]
+                gid2_ij = gid2_a[ri]
+                gid2_ik = gid2_a[rk]
+            else:
+                gamma = params["gamma3"][sc, sf, ss]
+                rij_s = do("where", inside3, r_ij, 1.0)
+                rik_s = do("where", inside3, r_ik, 1.0)
+                inv_dij = 1.0 / do("where", inside3, r_ij - r0, -1.0)
+                inv_dik = 1.0 / do("where", inside3, r_ik - r0, -1.0)
+                exp3 = do(
+                    "where",
+                    inside3,
+                    do("exp", gamma * (inv_dij + inv_dik)),
+                    0.0,
+                )
+                inv_rij = 1.0 / rij_s
+                inv_rik = 1.0 / rik_s
+                u_ij = vec_ij * inv_rij[:, None]
+                u_ik = vec_ik * inv_rik[:, None]
+                gid2_ij = gamma * (inv_dij * inv_dij)
+                gid2_ik = gamma * (inv_dik * inv_dik)
+        else:
+            gamma = params["gamma3"][sc, sf, ss]
+            rij_s = do("where", inside3, r_ij, 1.0)
+            rik_s = do("where", inside3, r_ik, 1.0)
+            inv_dij = 1.0 / do("where", inside3, r_ij - r0, -1.0)
+            inv_dik = 1.0 / do("where", inside3, r_ik - r0, -1.0)
+            exp3 = do(
+                "where", inside3, do("exp", gamma * (inv_dij + inv_dik)), 0.0
+            )
+            inv_rij = 1.0 / rij_s
+            inv_rik = 1.0 / rik_s
+            u_ij = vec_ij * inv_rij[:, None]
+            u_ik = vec_ik * inv_rik[:, None]
+            gid2_ij = gamma * (inv_dij * inv_dij)
+            gid2_ik = gamma * (inv_dik * inv_dik)
 
-        exp3 = do(
-            "where", inside3, do("exp", gamma * (inv_dij + inv_dik)), 0.0
-        )
-        inv_rij = 1.0 / rij_s
-        inv_rik = 1.0 / rik_s
-        u_ij = vec_ij * inv_rij[:, None]
-        u_ik = vec_ik * inv_rik[:, None]
         cos_t = do("sum", u_ij * u_ik, axis=-1)
         dcos = cos_t - cos0
         dcos2 = dcos * dcos
@@ -348,8 +450,8 @@ class Vashishta(Potential[dict[str, Any]]):
         if not with_derivatives:
             return energies, view, pair_coeff, None, None
 
-        dh_drij = -h3 * gamma * (inv_dij * inv_dij)
-        dh_drik = -h3 * gamma * (inv_dik * inv_dik)
+        dh_drij = -h3 * gid2_ij
+        dh_drik = -h3 * gid2_ik
         dh_dcos = do(
             "where",
             inside3,
@@ -373,14 +475,20 @@ class Vashishta(Potential[dict[str, Any]]):
             - segment_sum(g_ij, first, n_atoms)
             - segment_sum(g_ik, second, n_atoms)
         )
-        v3_atom = None
+        v3 = None
         if with_stress:
-            v3_tri = (
-                vec_ij[:, :, None] * g_ij[:, None, :]
-                + vec_ik[:, :, None] * g_ik[:, None, :]
-            )
-            v3_atom = segment_sum(v3_tri, center, n_atoms)
-        return energies, view, pair_coeff, f3, v3_atom
+            if system.n_graphs == 1:
+                v3_tot = do("einsum", "ei,ej->ij", vec_ij, g_ij) + do(
+                    "einsum", "ei,ej->ij", vec_ik, g_ik
+                )
+                v3 = do("reshape", v3_tot, (1, 3, 3))
+            else:
+                v3_tri = (
+                    vec_ij[:, :, None] * g_ij[:, None, :]
+                    + vec_ik[:, :, None] * g_ik[:, None, :]
+                )
+                v3 = graph_sum(segment_sum(v3_tri, center, n_atoms), system)
+        return energies, view, pair_coeff, f3, v3
 
     def per_atom_energy(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
@@ -418,6 +526,6 @@ class Vashishta(Potential[dict[str, Any]]):
         if "stress" in want:
             virial = view.virial(pair_coeff, system)
             if v3_atom is not None:
-                virial = virial + graph_sum(v3_atom, system)
+                virial = virial + v3_atom
             out["stress"] = virial / graph_volume(system)[:, None, None]
         return out

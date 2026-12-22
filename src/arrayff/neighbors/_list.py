@@ -167,6 +167,14 @@ def _tree_get_distance_pairs(
     pbc = np.asarray(pbc, dtype=bool)
     p1 = np.asarray(p1, dtype=float)
     p2_arr = p1 if p2 is None else np.asarray(p2, dtype=float)
+    if len(p1) == 0 or len(p2_arr) == 0:
+        empty_i = np.empty(0, dtype=int)
+        return (
+            empty_i,
+            empty_i,
+            np.empty((0, 3), dtype=int),
+            np.empty(0, dtype=float) if return_distance else None,
+        )
     if not pbc.any():
         source, target, dist = query(
             p1, p2, max_distance, bool(return_distance)
@@ -183,23 +191,33 @@ def _tree_get_distance_pairs(
         work_cell = cell
     # The Minkowski-reduced cell is used for the periodic expansion,
     # while the returned shift vectors are expressed in the original cell.
-    rcell, op = minkowski_reduce(work_cell)
+    rcell, op = minkowski_reduce(work_cell, pbc=pbc)  # type: ignore[arg-type]
     rcell = np.asarray(rcell, dtype=float)
     op = np.asarray(op, dtype=int)
     p2 = p2_arr
     l1 = p1.shape[0]
-    # Wrap the points into the reduced cell and record the integer cell
-    # offsets, i.e. p_wrapped = p + offset @ rcell.
+    # Wrap the points into the reduced cell along periodic axes and record the
+    # integer cell offsets, i.e. p_wrapped = p + offset @ rcell.
     inv_rcell = np.linalg.pinv(rcell)
-    offset1 = -np.floor(p1 @ inv_rcell).astype(int)
-    offset2 = -np.floor(p2 @ inv_rcell).astype(int)
+    offset1 = np.zeros((l1, 3), dtype=int)
+    offset2 = np.zeros((len(p2), 3), dtype=int)
+    per_idx = np.flatnonzero(pbc)
+    if per_idx.size:
+        offset1[:, per_idx] = -np.floor(
+            p1 @ inv_rcell[:, per_idx]
+        ).astype(int)
+        offset2[:, per_idx] = -np.floor(
+            p2 @ inv_rcell[:, per_idx]
+        ).astype(int)
     p1_wrapped = p1 + offset1 @ rcell
     p2_wrapped = p2 + offset2 @ rcell
     # Enumerate periodic images of p1, keeping only atoms whose fractional
     # coordinates lie within the ghost-layer margin of [0, 1)^3.
-    pbc_full = np.asarray([True, True, True])
-    n = __ase_calc_expansion(rcell, pbc_full, max_distance / 2)
-    nrange3 = [range(-i, i + 1) for i in n]
+    n = __ase_calc_expansion(rcell, pbc, max_distance / 2)
+    nrange3 = [
+        range(-int(i), int(i) + 1) if pbc[a] else range(1)
+        for a, i in enumerate(n)
+    ]
     shift_vectors = np.array(list(itertools.product(*nrange3)), dtype=int)
     frac1 = p1_wrapped @ inv_rcell
     margin = max_distance * np.linalg.norm(inv_rcell, axis=0) + 1e-9
@@ -404,6 +422,7 @@ def distance_pairs(
         pairs is not guaranteed.
     """
     p1 = np.asarray(p1, dtype=float)
+    same_set = p2 is None or p2 is p1
     if p2 is None:
         p2 = p1
     else:
@@ -429,6 +448,23 @@ def distance_pairs(
             pbc=pbc,
             query=_QUERIES[backend.lower()],
         )
+        if not self_interaction and len(i) > 0:
+            zero_s = (S[:, 0] == 0) & (S[:, 1] == 0) & (S[:, 2] == 0)
+            self_cand = (i == j) & zero_s
+            if np.any(self_cand):
+                if not same_set:
+                    cand_idx = np.flatnonzero(self_cand)
+                    diff = p2[j[cand_idx]] - p1[i[cand_idx]]
+                    near0 = np.einsum("ij,ij->i", diff, diff) <= 1e-10
+                    self_cand = np.zeros(len(i), dtype=bool)
+                    self_cand[cand_idx[near0]] = True
+                if np.any(self_cand):
+                    keep = ~self_cand
+                    i = i[keep]
+                    j = j[keep]
+                    S = S[keep]
+                    if d is not None:
+                        d = d[keep]
     elif backend.lower() in ("pmg", "pymatgen"):
         j, i, S, d = _pymatgen_get_distance_pairs(
             p1=p2,
@@ -712,7 +748,14 @@ def neighbor_list(
         indices = np.asarray(indices, dtype=int)
         indices = np.unique(indices.flatten())
         if len(indices) == 0:
-            indices = None
+            empty_map: dict[str, np.ndarray] = {
+                "i": np.empty(0, dtype=int),
+                "j": np.empty(0, dtype=int),
+                "d": np.empty(0, dtype=float),
+                "D": np.empty((0, 3), dtype=float),
+                "S": np.empty((0, 3), dtype=int),
+            }
+            return tuple(empty_map[k] for k in old_quantities)
         else:
             if not (0 <= indices.min() <= indices.max() < len(a)):
                 raise ValueError("indices must be in range [0, len(a))")
@@ -798,7 +841,9 @@ def neighbor_list(
                 cutoff=cutoff,
                 backend=backend,
                 pbc=pbc,
-                self_interaction=self_interaction,
+                self_interaction=(
+                    True if selected is not None else self_interaction
+                ),
             )
             if selected is not None:
                 result = list(result)
@@ -849,21 +894,24 @@ def neighbor_list(
     dct = {k: result[i] for i, k in enumerate(quantities)}
     assert set(dct.keys()) >= set("ijS"), "Impossible."
     i, j, (Sx, Sy, Sz) = dct["i"], dct["j"], dct["S"].T
-    cond = np.ones(len(i), dtype=bool)
-    if not self_interaction:
-        self_interaction_cond = (Sx == 0) & (Sy == 0) & (Sz == 0)
-        self_interaction_cond = self_interaction_cond & (i == j)
-        cond[self_interaction_cond] = False
-    if not bothways:
-        bothways_cond_1 = Sx < 0
-        bothways_cond_2 = (Sx == 0) & (Sy < 0)
-        bothways_cond_3 = (Sx == 0) & (Sy == 0) & (Sz < 0)
-        bothways_cond_4 = (Sx == 0) & (Sy == 0) & (Sz == 0) & (i > j)
-        cond[bothways_cond_4] = False
-        cond[bothways_cond_3] = False
-        cond[bothways_cond_2] = False
-        cond[bothways_cond_1] = False
-    dct = {k: v[cond] for k, v in dct.items()}
+    drop = None
+    if not self_interaction and len(i) > 0:
+        same_ij = i == j
+        if np.any(same_ij):
+            drop = same_ij & (Sx == 0) & (Sy == 0) & (Sz == 0)
+            if not np.any(drop):
+                drop = None
+    if not bothways and len(i) > 0:
+        bw_drop = (
+            (Sx < 0)
+            | ((Sx == 0) & (Sy < 0))
+            | ((Sx == 0) & (Sy == 0) & (Sz < 0))
+            | ((Sx == 0) & (Sy == 0) & (Sz == 0) & (i > j))
+        )
+        drop = bw_drop if drop is None else (drop | bw_drop)
+    if drop is not None and np.any(drop):
+        keep = ~drop
+        dct = {k: v[keep] for k, v in dct.items()}
     if sorted:
         i, j, (Sx, Sy, Sz) = dct["i"], dct["j"], dct["S"].T
         idx: np.ndarray = np.lexsort((Sx, Sy, Sz, j, i))

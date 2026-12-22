@@ -78,9 +78,34 @@ def _taper_polynomial(r: Any, swa: Any, swb: Any) -> tuple[Any, Any]:
     return value, derivative
 
 
+def _cbrt(x: Any) -> Any:
+    """Fast cube root on NumPy, power fallback on other backends."""
+    if type(x) is np.ndarray:
+        return np.cbrt(x)
+    return x ** (1.0 / 3.0)
+
+
 def taper(view: PairView, swa: Any, swb: Any) -> tuple[Any, Any, Any]:
     """``(r, Tap, dTap/dr)`` with both zero outside ``(0, swb)``."""
     inside = do("logical_and", view.r < swb, view.r > 0.0)
+    rows = active_indices(inside, keep_empty=True)
+    if (
+        rows is not None
+        and type(view.r) is np.ndarray
+        and isinstance(swa, float)
+        and isinstance(swb, float)
+    ):
+        n = int(view.r.shape[0])
+        r_out = np.full(n, swb, dtype=view.r.dtype)
+        v_out = np.zeros(n, dtype=view.r.dtype)
+        s_out = np.zeros(n, dtype=view.r.dtype)
+        if int(rows.shape[0]) > 0:
+            r_act = view.r[rows]
+            val_act, slp_act = reaxff_taper(r_act, swb, swa)
+            r_out[rows] = r_act
+            v_out[rows] = val_act
+            s_out[rows] = slp_act
+        return r_out, v_out, s_out
     r = do("where", inside, view.r, swb)
     value, slope = _taper_polynomial(r, swa, swb)
     return (
@@ -106,8 +131,21 @@ def shielded(
     sj = view.gather_j(system.species)
     r, value, slope = tapered
     screening_grid = (gamma[:, None] * gamma[None, :]) ** -1.5
+    if type(r) is np.ndarray and type(value) is np.ndarray:
+        n = int(r.shape[0])
+        rows = np.flatnonzero(value > 0.0)
+        denom = np.ones(n, dtype=r.dtype)
+        phi = np.zeros(n, dtype=r.dtype)
+        if rows.size > 0:
+            ra = r[rows]
+            da = np.cbrt(ra * ra * ra + screening_grid[si[rows], sj[rows]])
+            denom[rows] = da
+            phi[rows] = value[rows] / da
+        return Shielded(
+            taper=value, dtaper=slope, r=r, denominator=denom, phi=phi
+        )
     screening = screening_grid[si, sj]
-    denominator = (r * r * r + screening) ** (1.0 / 3.0)
+    denominator = _cbrt(r * r * r + screening)
     return Shielded(
         taper=value,
         dtaper=slope,
@@ -119,9 +157,22 @@ def shielded(
 
 def shielded_slope(kernel: Shielded) -> Any:
     """``d phi / dr`` of every pair."""
+    if type(kernel.taper) is np.ndarray:
+        out = np.zeros_like(kernel.taper)
+        rows = np.flatnonzero(kernel.taper > 0.0)
+        if rows.size > 0:
+            inv = 1.0 / kernel.denominator[rows]
+            inv2 = inv * inv
+            ra = kernel.r[rows]
+            out[rows] = (
+                kernel.dtaper[rows] * inv
+                - kernel.taper[rows] * (ra * ra) * (inv2 * inv2)
+            )
+        return out
     inverse = 1.0 / kernel.denominator
+    inv2 = inverse * inverse
     return kernel.dtaper * inverse - kernel.taper * kernel.r * kernel.r * (
-        inverse**4
+        inv2 * inv2
     )
 
 

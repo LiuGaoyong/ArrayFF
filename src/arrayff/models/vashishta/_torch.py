@@ -62,8 +62,21 @@ class VashishtaTorch(Vashishta, TorchPotential):
         self.cos0_param = nn.Parameter(base["cos0_3"].detach().clone())
 
         self._static_keys: list[str] = []
+        skip_keys = (
+            "H",
+            "D",
+            "W",
+            "B3",
+            "C3",
+            "cos0_3",
+            "u_rc",
+            "du_rc",
+            "factor3",
+            "r0_c",
+            "gamma_c",
+        )
         for key, val in base.items():
-            if key not in ("H", "D", "W", "B3", "C3", "cos0_3"):
+            if key not in skip_keys and isinstance(val, torch.Tensor):
                 self.register_buffer(f"_buf_{key}", val.detach().clone())
                 self._static_keys.append(key)
         self._init_placement(dtype, device)

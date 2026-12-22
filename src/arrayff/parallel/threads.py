@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
+import threading
 from collections.abc import Iterator, Sequence
+from typing import Any
 
 __all__ = [
     "DEFAULT_THREAD_ENV",
@@ -25,35 +27,121 @@ DEFAULT_THREAD_ENV: tuple[str, ...] = (
 )
 
 _THREAD_BUDGET: int | None = None
+_APPLIED_TPCTL_BUDGET: int | None = None
+_APPLIED_TORCH_BUDGET: tuple[int, int] | None = None
+_GUARD_LOCK = threading.Lock()
+_GUARD_REFCOUNTS: dict[int, int] = {}
+_GUARD_LIMITER: Any = None
+_GUARD_ACTIVE_LIMIT: int | None = None
 
 
 def _apply_torch_threads(threads: int, interop_threads: int = 1) -> None:
     """Apply thread settings to PyTorch only if it is already imported."""
+    global _APPLIED_TORCH_BUDGET
     torch = sys.modules.get("torch")
     if torch is None:
         return
+    target = (int(threads), int(interop_threads))
+    if _APPLIED_TORCH_BUDGET == target:
+        return
     try:
-        torch.set_num_threads(int(threads))
+        torch.set_num_threads(target[0])
     except Exception:
         pass
     try:
-        torch.set_num_interop_threads(int(interop_threads))
+        torch.set_num_interop_threads(target[1])
     except RuntimeError:
         pass
     except Exception:
         pass
+    _APPLIED_TORCH_BUDGET = target
 
 
 def _apply_threadpoolctl(threads: int) -> None:
     """Apply thread limits to loaded BLAS/OpenMP pools when available."""
+    global _APPLIED_TPCTL_BUDGET
+    target = int(threads)
+    if _APPLIED_TPCTL_BUDGET == target:
+        return
     try:
         from threadpoolctl import threadpool_limits  # type: ignore[import]
     except ImportError:
+        _APPLIED_TPCTL_BUDGET = target
         return
     try:
-        threadpool_limits(limits=int(threads))
+        threadpool_limits(limits=target)
     except Exception:
         pass
+    _APPLIED_TPCTL_BUDGET = target
+
+
+def _acquire_process_thread_limit(threads: int) -> None:
+    """Ref-counted process-wide BLAS/OpenMP limit for pooled thread workers.
+
+    Avoids per-task ``threadpool_limits`` scanning (which costs ~0.5-1.4 ms
+    per call) and eliminates concurrent enter/exit races across threads.
+    """
+    global _GUARD_LIMITER, _GUARD_ACTIVE_LIMIT
+    budget = int(threads)
+    if budget < 1:
+        raise ValueError(f"threads must be >= 1, got {threads}")
+    with _GUARD_LOCK:
+        _GUARD_REFCOUNTS[budget] = _GUARD_REFCOUNTS.get(budget, 0) + 1
+        desired = min(_GUARD_REFCOUNTS)
+        if _GUARD_ACTIVE_LIMIT == desired:
+            return
+        try:
+            from threadpoolctl import threadpool_limits  # type: ignore[import]
+        except ImportError:
+            _GUARD_ACTIVE_LIMIT = desired
+            return
+        if _GUARD_LIMITER is None:
+            try:
+                _GUARD_LIMITER = threadpool_limits(limits=desired)
+            except Exception:
+                _GUARD_LIMITER = None
+            _GUARD_ACTIVE_LIMIT = desired
+            return
+        # Update active limit while preserving the original restore state.
+        try:
+            threadpool_limits(limits=desired)
+        except Exception:
+            pass
+        _GUARD_ACTIVE_LIMIT = desired
+
+
+def _release_process_thread_limit(threads: int) -> None:
+    """Release one reference acquired by _acquire_process_thread_limit."""
+    global _GUARD_LIMITER, _GUARD_ACTIVE_LIMIT, _APPLIED_TPCTL_BUDGET
+    budget = int(threads)
+    with _GUARD_LOCK:
+        count = _GUARD_REFCOUNTS.get(budget, 0)
+        if count <= 1:
+            _GUARD_REFCOUNTS.pop(budget, None)
+        else:
+            _GUARD_REFCOUNTS[budget] = count - 1
+        if not _GUARD_REFCOUNTS:
+            limiter = _GUARD_LIMITER
+            _GUARD_LIMITER = None
+            _GUARD_ACTIVE_LIMIT = None
+            _APPLIED_TPCTL_BUDGET = None
+            if limiter is not None:
+                try:
+                    limiter.unregister()
+                except Exception:
+                    pass
+            return
+        desired = min(_GUARD_REFCOUNTS)
+        if desired != _GUARD_ACTIVE_LIMIT:
+            try:
+                from threadpoolctl import (  # type: ignore[import]
+                    threadpool_limits,
+                )
+
+                threadpool_limits(limits=desired)
+            except Exception:
+                pass
+            _GUARD_ACTIVE_LIMIT = desired
 
 
 def limit_threads(
@@ -67,7 +155,8 @@ def limit_threads(
 
     Never eagerly imports ``torch``; instead records the chosen budget so a
     subsequent call to :func:`apply_thread_budget` can enforce it once a
-    downstream MLIP lazily imports PyTorch.
+    downstream MLIP lazily imports PyTorch. Repeated calls with the same
+    budget are memoized so worker loops pay near-zero overhead.
 
     Args:
         threads: Maximum threads per worker (must be ``>= 1``).
@@ -83,8 +172,20 @@ def limit_threads(
     budget = int(threads)
     if budget < 1:
         raise ValueError(f"threads must be >= 1, got {threads}")
-    _THREAD_BUDGET = budget
     value = str(budget)
+    if (
+        overwrite
+        and env_names is DEFAULT_THREAD_ENV
+        and _THREAD_BUDGET == budget
+        and _APPLIED_TPCTL_BUDGET == budget
+        and (
+            "torch" not in sys.modules
+            or _APPLIED_TORCH_BUDGET == (budget, int(interop_threads))
+        )
+        and os.environ.get("OMP_NUM_THREADS") == value
+    ):
+        return budget
+    _THREAD_BUDGET = budget
     for name in env_names:
         if overwrite:
             os.environ[name] = value
@@ -131,10 +232,8 @@ def thread_limit_context(threads: int = 1) -> Iterator[None]:
     budget = int(threads)
     if budget < 1:
         raise ValueError(f"threads must be >= 1, got {threads}")
+    _acquire_process_thread_limit(budget)
     try:
-        from threadpoolctl import threadpool_limits  # type: ignore[import]
-    except ImportError:
         yield
-        return
-    with threadpool_limits(limits=budget):
-        yield
+    finally:
+        _release_process_thread_limit(budget)

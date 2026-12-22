@@ -16,9 +16,12 @@ import numpy as np
 from ase import Atoms
 from ase.stress import voigt_6_to_full_3x3_stress
 
+from arrayff.core.exceptions import ScopeError
 from arrayff.models.base import Capabilities, PotentialBase
 
 __all__ = ["ExternalASEPotential", "ExternalPotential"]
+
+_ALL_CHANGES = ["positions", "numbers", "cell", "pbc"]
 
 
 class ExternalPotential(PotentialBase):
@@ -52,17 +55,19 @@ class ExternalASEPotential(ExternalPotential):
     """
 
     name = "external_ase"
+    _backend_agnostic = True
 
     def __init__(
         self,
         calculator: Any,
         *,
-        backend: str = "auto",
+        backend: str = "numpy",
         dtype: Any = None,
         device: Any = None,
     ) -> None:
         super().__init__(backend=backend, dtype=dtype, device=device)
         self.calculator = calculator
+        self._work: Atoms | None = None
         implemented = set(getattr(calculator, "implemented_properties", ()))
         self.supports_charges = "charges" in implemented
         self.capabilities = Capabilities(
@@ -73,6 +78,24 @@ class ExternalASEPotential(ExternalPotential):
             batched=False,
         )
 
+    def _sync_work(self, atoms: Atoms) -> Atoms:
+        """Reuse a detached ``Atoms`` buffer so ASE caches survive steps."""
+        work = self._work
+        if work is None or len(work) != len(atoms):
+            work = Atoms(
+                numbers=np.array(atoms.numbers, copy=True),
+                positions=np.array(atoms.positions, dtype=float, copy=True),
+                cell=np.array(atoms.cell.array, dtype=float, copy=True),
+                pbc=np.array(atoms.pbc, dtype=bool, copy=True),
+            )
+            self._work = work
+            return work
+        work.numbers[:] = atoms.numbers
+        work.positions[:] = atoms.positions
+        work.set_cell(atoms.cell.array, scale_atoms=False)
+        work.set_pbc(atoms.pbc)
+        return work
+
     def evaluate(
         self,
         atoms: Atoms,
@@ -82,26 +105,39 @@ class ExternalASEPotential(ExternalPotential):
     ) -> dict[str, Any]:
         del method
         props = list(dict.fromkeys(properties))
-        work = atoms.copy()
-        work.calc = None
-        self.calculator.calculate(
-            work, props, ["positions", "numbers", "cell", "pbc"]
-        )
-        raw = self.calculator.results
+        work = self._sync_work(atoms)
+        check_state: Any = getattr(self.calculator, "check_state", None)
+        if check_state is not None:
+            changes = list(check_state(work))
+        else:
+            changes = list(_ALL_CHANGES)
+        raw = getattr(self.calculator, "results", {})
+        missing = [p for p in props if p not in raw]
+        if changes or missing:
+            self.calculator.calculate(work, props, changes)
+            raw = self.calculator.results
         out: dict[str, Any] = {}
+        for prop in props:
+            if prop not in raw:
+                raise ScopeError(
+                    f"External ASE calculator {type(self.calculator).__name__} "
+                    f"did not provide property {prop!r}"
+                )
         if "energy" in props:
             out["energy"] = float(raw["energy"])
         if "forces" in props:
-            out["forces"] = np.asarray(raw["forces"], dtype=float)
+            out["forces"] = np.array(raw["forces"], dtype=float, copy=True)
         if "stress" in props:
-            stress = np.asarray(raw["stress"], dtype=float)
+            stress = np.array(raw["stress"], dtype=float, copy=True)
             if stress.size == 6:
                 stress = voigt_6_to_full_3x3_stress(stress)
             else:
                 stress = stress.reshape(3, 3)
             out["stress"] = stress
-        if "energies" in props and "energies" in raw:
-            out["energies"] = np.asarray(raw["energies"], dtype=float)
-        if "charges" in props and "charges" in raw:
-            out["charges"] = np.asarray(raw["charges"], dtype=float)
+        if "energies" in props:
+            out["energies"] = np.array(
+                raw["energies"], dtype=float, copy=True
+            )
+        if "charges" in props:
+            out["charges"] = np.array(raw["charges"], dtype=float, copy=True)
         return out

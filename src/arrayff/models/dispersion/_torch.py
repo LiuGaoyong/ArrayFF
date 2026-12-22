@@ -93,14 +93,25 @@ class DFTD3Torch(DFTD3, TorchPotential):
             self.raw_rs6 = nn.Parameter(
                 torch.log(torch.tensor(max(float(self.rs6), 1e-6), dtype=dtype))
             )
-            self.rs8_param = nn.Parameter(
-                torch.tensor(float(self.rs8), dtype=dtype)
-            )
+            if self.damping == "zero":
+                self.raw_rs8 = nn.Parameter(
+                    torch.log(
+                        torch.tensor(max(float(self.rs8), 1e-6), dtype=dtype)
+                    )
+                )
+            else:
+                self.rs8_param = nn.Parameter(
+                    torch.tensor(float(self.rs8), dtype=dtype)
+                )
             self.register_buffer(
                 "_alp", torch.tensor(float(self.alp), dtype=dtype)
             )
         self._table_cache: dict[tuple[int, ...], dict[str, Any]] = {}
         self._init_placement(dtype, device)
+
+    def clear_cache(self) -> None:
+        super().clear_cache()
+        self._table_cache.clear()
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
         key = tuple(int(z) for z in elements)
@@ -113,10 +124,20 @@ class DFTD3Torch(DFTD3, TorchPotential):
             or tables["rcov"].dtype != dt
         ):
             raw = self._element_tables_numpy(elements)
-            tables = {
-                name: torch.as_tensor(val, dtype=dt, device=dev)
-                for name, val in raw.items()
-            }
+            tables = {}
+            for name, val in raw.items():
+                if isinstance(val, np.ndarray):
+                    tables[name] = torch.as_tensor(
+                        val,
+                        dtype=(
+                            torch.bool
+                            if val.dtype == np.bool_
+                            else dt
+                        ),
+                        device=dev,
+                    )
+                else:
+                    tables[name] = val
             self._table_cache[key] = tables
         params: dict[str, Any] = dict(tables)
         params["s6"] = self.s6_param
@@ -126,6 +147,73 @@ class DFTD3Torch(DFTD3, TorchPotential):
             params["a2"] = self.a2_param
         else:
             params["rs6"] = torch.exp(self.raw_rs6)
-            params["rs8"] = self.rs8_param
+            if self.damping == "zero":
+                params["rs8"] = torch.exp(self.raw_rs8)
+            else:
+                params["rs8"] = self.rs8_param
             params["alp"] = self._alp
         return params
+
+    def as_parameters(self) -> dict[str, Any]:
+        """Return plain Python scalar damping parameters."""
+        out: dict[str, Any] = {
+            "damping": self.damping,
+            "functional": self.functional,
+            "s6": float(self.s6_param.detach().item()),
+            "s8": float(self.s8_param.detach().item()),
+            "cutoff": float(self.cutoff),
+            "cuton": float(self.cuton),
+            "cn_cutoff": float(self.cn_cutoff),
+            "cn_cuton": float(self.cn_cuton),
+            "smoothing": bool(self.smoothing),
+        }
+        if self.damping in ("bj", "bjm"):
+            out["a1"] = float(self.a1_param.detach().item())
+            out["a2"] = float(self.a2_param.detach().item())
+        else:
+            out["rs6"] = float(torch.exp(self.raw_rs6.detach()).item())
+            if self.damping == "zero":
+                out["rs8"] = float(torch.exp(self.raw_rs8.detach()).item())
+            else:
+                out["rs8"] = float(self.rs8_param.detach().item())
+            alp_buf: Any = self._alp
+            out["alp"] = float(alp_buf.detach().item())
+        return out
+
+    def as_potential(
+        self,
+        *,
+        backend: str = "numpy",
+        dtype: Any = None,
+        device: Any = None,
+        **kwargs: Any,
+    ) -> DFTD3:
+        """Plain :class:`DFTD3` holding the current trained parameters."""
+        p = self.as_parameters()
+        init_kw: dict[str, Any] = {
+            "damping": p["damping"],
+            "functional": p["functional"],
+            "s6": p["s6"],
+            "s8": p["s8"],
+            "cutoff": p["cutoff"],
+            "cuton": p["cuton"],
+            "cn_cutoff": p["cn_cutoff"],
+            "cn_cuton": p["cn_cuton"],
+            "smoothing": p["smoothing"],
+            "params_file": self._table_path,
+            "builder": self.builder,
+            "skin": self.skin,
+            "element_map": self._element_map,
+            "backend": backend,
+            "dtype": dtype,
+            "device": device,
+        }
+        if p["damping"] in ("bj", "bjm"):
+            init_kw["a1"] = p["a1"]
+            init_kw["a2"] = p["a2"]
+        else:
+            init_kw["rs6"] = p["rs6"]
+            init_kw["rs8"] = p["rs8"]
+            init_kw["alp"] = p["alp"]
+        init_kw.update(kwargs)
+        return DFTD3(**init_kw)

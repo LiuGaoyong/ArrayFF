@@ -34,7 +34,14 @@ class ReorderBuffer[T]:
 
     def push(self, ordinal: int, value: T) -> None:
         """Insert a completed item at ``ordinal``."""
-        self._buf[int(ordinal)] = value
+        idx = int(ordinal)
+        if idx < self._next:
+            raise ValueError(
+                f"Ordinal {idx} is behind next expected ordinal {self._next}."
+            )
+        if idx in self._buf:
+            raise ValueError(f"Duplicate ordinal {idx} pushed to buffer.")
+        self._buf[idx] = value
 
     def drain_ready(self) -> list[T]:
         """Pop and return contiguous ready items from ``next_ordinal``."""
@@ -73,6 +80,7 @@ def iter_ordered_joblib[T](
     backend: str = "loky",
     batch_size: int | str = 1,
     pre_dispatch: int | str | None = None,
+    buffer_limit: int | None = None,
 ) -> Iterator[T]:
     """Stream unordered joblib execution while yielding strictly in input order.
 
@@ -86,6 +94,8 @@ def iter_ordered_joblib[T](
         backend: Joblib backend used when ``prefer`` is None.
         batch_size: Joblib ``batch_size``.
         pre_dispatch: Joblib ``pre_dispatch`` (defaults to ``2 * workers``).
+        buffer_limit: Optional maximum out-of-order results buffered before
+            capping dispatch window (defaults to ``4 * workers``).
 
     Yields:
         Results in exact input ordinal order.
@@ -93,6 +103,13 @@ def iter_ordered_joblib[T](
     joblib = require_joblib()
     n_jobs = max(1, int(workers))
     dispatch = 2 * n_jobs if pre_dispatch is None else pre_dispatch
+    buf_cap = (
+        max(n_jobs, 4 * n_jobs)
+        if buffer_limit is None
+        else max(1, int(buffer_limit))
+    )
+    if isinstance(dispatch, int):
+        dispatch = min(dispatch, buf_cap)
     parallel_kwargs: dict[str, Any] = {
         "n_jobs": n_jobs,
         "batch_size": batch_size,
@@ -109,10 +126,15 @@ def iter_ordered_joblib[T](
         joblib.delayed(_joblib_ordinal_call)(fn, idx, item, worker_threads)
         for idx, item in enumerate(items)
     )
-    for ordinal, value in gen:
-        reorder.push(ordinal, value)
-        yield from reorder.drain_ready()
-    yield from reorder.drain_remaining()
+    try:
+        for ordinal, value in gen:
+            reorder.push(ordinal, value)
+            yield from reorder.drain_ready()
+        yield from reorder.drain_remaining()
+    finally:
+        close_fn = getattr(gen, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
 def iter_ordered_ray_pool(
@@ -173,10 +195,19 @@ def iter_ordered_ray_pool(
             pending += 1
 
     _refill()
-    while pending > 0:
-        ordinal, value = pool.get_next_unordered()
-        pending -= 1
-        reorder.push(ordinal, value)
-        yield from reorder.drain_ready()
-        _refill()
-    yield from reorder.drain_remaining()
+    try:
+        while pending > 0:
+            ordinal, value = pool.get_next_unordered()
+            pending -= 1
+            reorder.push(ordinal, value)
+            yield from reorder.drain_ready()
+            _refill()
+        yield from reorder.drain_remaining()
+    finally:
+        # Drain remaining submitted tasks so shared actors are not left dirty.
+        while pending > 0:
+            try:
+                pool.get_next_unordered()
+            except Exception:
+                break
+            pending -= 1

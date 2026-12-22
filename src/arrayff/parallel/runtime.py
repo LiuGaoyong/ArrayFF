@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Callable, Mapping, Sequence
 from types import TracebackType
@@ -122,13 +123,17 @@ def resolve_engine(
                 f"install with: {ray_install_hint}"
             )
         return "ray"
-    if workers == 1:
+    if workers == 1 and "serial" in allowed:
         return "serial"
     if choice == "auto":
         if prefer_ray_in_auto and "ray" in allowed and check_ray():
             return "ray"
         fallback = default_backend.lower()
         if fallback == "joblib" and not check_joblib():
+            return (
+                "multiprocessing" if "multiprocessing" in allowed else "serial"
+            )
+        if fallback == "ray" and not check_ray():
             return (
                 "multiprocessing" if "multiprocessing" in allowed else "serial"
             )
@@ -176,14 +181,18 @@ def compute_worker_slots(
     per_gpu = float(gpus_per_worker)
     if per_gpu > 0.0:
         gpus = float(total_gpus)
-        if gpus > 0.0:
-            gpu_slots = int(gpus // per_gpu)
-            if gpu_slots < 1:
-                raise ValueError(
-                    f"gpus_per_worker={per_gpu} exceeds available "
-                    f"total_gpus={gpus}."
-                )
-            slots = min(slots, gpu_slots)
+        if gpus <= 0.0:
+            raise ValueError(
+                f"gpus_per_worker={per_gpu} exceeds available "
+                f"total_gpus={gpus}."
+            )
+        gpu_slots = int(math.floor(gpus / per_gpu + 1e-9))
+        if gpu_slots < 1:
+            raise ValueError(
+                f"gpus_per_worker={per_gpu} exceeds available "
+                f"total_gpus={gpus}."
+            )
+        slots = min(slots, gpu_slots)
 
     if requested_workers is not None and int(requested_workers) > 0:
         slots = min(slots, int(requested_workers))

@@ -464,6 +464,12 @@ class NVE(MonteCarlo):
         )
 
     def _accept(self, move: Any, trial: Any, de: float) -> bool:
+        bias = float(move.log_bias(trial, self))
+        if bias != 0.0:
+            raise ValueError(
+                f"NVE ensemble does not support biased move "
+                f"{type(move).__name__} (log_bias={bias:.6g})"
+            )
         if de <= self.demon_energy:
             self.demon_energy -= de
             return True

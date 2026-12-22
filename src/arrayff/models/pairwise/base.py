@@ -12,14 +12,14 @@ from typing import Any
 
 import numpy as np
 
-from arrayff.core.dispatch import do
+from arrayff.core.dispatch import do, segment_sum
 from arrayff.core.switching import quintic_switch
 from arrayff.core.system import System, graph_sum, graph_volume
 from arrayff.models.base import Potential
 from arrayff.models.pairwise.forms import MIXERS, PairForm
 from arrayff.models.pairwise.params import PairParameters
 from arrayff.neighbors.container import Neighbors
-from arrayff.neighbors.pairs import PairView, pair_view
+from arrayff.neighbors.pairs import PairView, half_edge_table, pair_view
 
 __all__ = ["PairwisePotential"]
 
@@ -172,9 +172,149 @@ class PairwisePotential(Potential[PairParameters]):
             derivative = do("where", inside, derivative / r_safe, 0.0)
         return view, value, derivative
 
+    def _try_half_numpy(
+        self,
+        system: System,
+        nbrs: Neighbors,
+        params: PairParameters,
+        want: tuple[str, ...],
+    ) -> dict[str, Any] | None:
+        """Eager NumPy canonical half-edge fast path with cutoff compaction."""
+        if system.n_graphs != 1:
+            return None
+        positions = system.positions
+        species = system.species
+        if type(positions) is not np.ndarray or type(species) is not np.ndarray:
+            return None
+        half = half_edge_table(nbrs.pairs)
+        if half is None:
+            return None
+        mixed_grid, cutoff_grid, shift_grid = self._pair_tables(params)
+        for val in mixed_grid.values():
+            if type(val) is not np.ndarray:
+                return None
+            if val.shape[0] > 1 and not np.array_equal(val, val.T):
+                return None
+        if params.cutoff is not None:
+            if type(cutoff_grid) is not np.ndarray:
+                return None
+            if (
+                cutoff_grid.shape[0] > 1
+                and not np.array_equal(cutoff_grid, cutoff_grid.T)
+            ):
+                return None
+
+        view = pair_view(system, half)
+        n_atoms = view.n_atoms
+        dtype = positions.dtype
+        first_val = next(iter(mixed_grid.values()))
+        single_species = int(first_val.shape[0]) == 1
+
+        if single_species:
+            cutoff_val: Any = (
+                cutoff_grid if params.cutoff is None else cutoff_grid[0, 0]
+            )
+            inside = (view.r < cutoff_val) & (view.r > 0.0)
+        else:
+            first_all = species[half.source]
+            second_all = species[half.target]
+            cutoff_all = (
+                cutoff_grid
+                if params.cutoff is None
+                else cutoff_grid[first_all, second_all]
+            )
+            inside = (view.r < cutoff_all) & (view.r > 0.0)
+
+        idx = np.flatnonzero(inside)
+        with_derivative = "forces" in want or "stress" in want
+        if idx.size == 0:
+            out_empty: dict[str, Any] = {}
+            if "energy" in want:
+                out_empty["energy"] = np.zeros((1,), dtype=dtype)
+            if "energies" in want:
+                out_empty["energies"] = np.zeros(n_atoms, dtype=dtype)
+            if "forces" in want:
+                out_empty["forces"] = np.zeros((n_atoms, 3), dtype=dtype)
+            if "stress" in want:
+                out_empty["stress"] = np.zeros((1, 3, 3), dtype=dtype)
+            return out_empty
+
+        r_in = view.r[idx]
+        src_in = half.source[idx]
+        tgt_in = half.target[idx]
+        if single_species:
+            mixed = {name: val[0, 0] for name, val in mixed_grid.items()}
+            cutoff_in: Any = (
+                cutoff_grid if params.cutoff is None else cutoff_grid[0, 0]
+            )
+            shift_in = None if shift_grid is None else shift_grid[0, 0]
+        else:
+            first = first_all[idx]  # type: ignore[possibly-undefined]
+            second = second_all[idx]  # type: ignore[possibly-undefined]
+            mixed = {
+                name: val[first, second] for name, val in mixed_grid.items()
+            }
+            cutoff_in = (
+                cutoff_grid
+                if params.cutoff is None
+                else cutoff_all[idx]  # type: ignore[possibly-undefined]
+            )
+            shift_in = (
+                None if shift_grid is None else shift_grid[first, second]
+            )
+
+        form = self.form
+        if with_derivative:
+            if hasattr(form, "energy_and_derivative"):
+                value, derivative = form.energy_and_derivative(r_in, mixed)
+            else:
+                value = form.energy(r_in, mixed)
+                derivative = form.d_energy_dr(r_in, mixed)
+        else:
+            value = form.energy(r_in, mixed)
+            derivative = None
+        if shift_in is not None:
+            value = value - shift_in
+        if self.smooth:
+            switch, d_switch = quintic_switch(
+                r_in, _SWITCH_START * cutoff_in, cutoff_in
+            )
+            if with_derivative:
+                derivative = derivative * switch + value * d_switch
+            value = value * switch
+
+        out: dict[str, Any] = {}
+        if "energies" in want:
+            half_val = 0.5 * value
+            energies = (
+                np.bincount(src_in, weights=half_val, minlength=n_atoms)
+                + np.bincount(tgt_in, weights=half_val, minlength=n_atoms)
+            ).astype(dtype, copy=False)
+            out["energies"] = energies
+            if "energy" in want:
+                out["energy"] = np.array([energies.sum()], dtype=dtype)
+        elif "energy" in want:
+            out["energy"] = np.array([value.sum()], dtype=dtype)
+
+        if with_derivative:
+            coeff = derivative / r_in
+            vec_in = view.vectors[idx]
+            g = coeff[:, None] * vec_in
+            if "forces" in want:
+                out["forces"] = segment_sum(g, src_in, n_atoms) - segment_sum(
+                    g, tgt_in, n_atoms
+                )
+            if "stress" in want:
+                virial = (g.T @ vec_in).reshape(1, 3, 3)
+                out["stress"] = virial / graph_volume(system)[:, None, None]
+        return out
+
     def per_atom_energy(
         self, system: System, nbrs: Neighbors, params: PairParameters
     ) -> Any:
+        fast = self._try_half_numpy(system, nbrs, params, ("energies",))
+        if fast is not None:
+            return fast["energies"]
         view, value, _ = self._pairs(
             system, nbrs, params, with_derivative=False
         )
@@ -187,6 +327,9 @@ class PairwisePotential(Potential[PairParameters]):
         params: PairParameters,
         want: tuple[str, ...],
     ) -> dict[str, Any]:
+        fast = self._try_half_numpy(system, nbrs, params, want)
+        if fast is not None:
+            return fast
         with_derivative = "forces" in want or "stress" in want
         view, value, coefficient = self._pairs(
             system, nbrs, params, with_derivative=with_derivative

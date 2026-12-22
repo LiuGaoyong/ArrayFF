@@ -105,6 +105,7 @@ def test_distance_pairs_supports_mixed_pbc_and_singular_slab():
         cutoff=3.5,
         backend="scipy",
         pbc=slab.pbc,
+        self_interaction=True,
     )
     assert len(i) > 0
     assert np.all(S[:, 2] == 0)
@@ -161,3 +162,53 @@ def test_mic_self_pairs_aabb_and_shifts():
     assert int_s.shape[1] == 3 and cart_s.shape[1] == 3
     with pytest.raises(ValueError):
         complete_cell(np.zeros((3, 3)), np.array([True, False, False]))
+
+
+def test_displacements_mic_skewed_cell_matches_exact_shortest():
+    """Skewed cell where unreduced 0.5*min(||cell||) bound fails."""
+    cell = np.array([[10.0, 0.0, 0.0], [9.9, 0.1, 0.0], [0.0, 0.0, 10.0]])
+    v = np.array([[2.02, -0.02, 0.0]])
+    got = displacements_mic(v, cell, [True, True, True])
+    # True shortest image is v - 10*(a - b) = [1.02, 0.98, 0.0], norm ~1.4145.
+    assert float(np.linalg.norm(got[0])) == pytest.approx(
+        float(np.linalg.norm([1.02, 0.98, 0.0])), abs=1e-12
+    )
+
+
+def test_mic_self_pairs_half_space_and_inf_cutoff_guards():
+    # Single atom in cubic box a=3.0, cutoff=3.5: 3 undirected axes (+x,+y,+z).
+    pos = np.array([[0.0, 0.0, 0.0]])
+    cell = np.diag([3.0, 3.0, 3.0])
+    i, j, d = mic_self_pairs_within(pos, cell=cell, pbc=True, cutoff=3.5)
+    assert len(i) == 3
+    assert np.all(i == 0) and np.all(j == 0)
+    np.testing.assert_allclose(d, 3.0, atol=1e-12)
+
+    # Non-periodic inf cutoff must succeed; periodic inf cutoff must raise.
+    pts = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    mi, mj, md = mic_pairs_within(pts, pts, cell=None, pbc=False, cutoff=np.inf)
+    assert len(mi) == 4
+    with pytest.raises(ValueError, match="finite"):
+        mic_pairs_within(pts, pts, cell=cell, pbc=None, cutoff=np.inf)
+    with pytest.raises(ValueError, match="finite"):
+        mic_self_pairs_within(pts, cell=cell, pbc=True, cutoff=np.inf)
+
+
+def test_distance_pairs_self_interaction_and_empty_indices():
+    from arrayff.neighbors import neighbor_list
+
+    pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    i_no, j_no, _ = distance_pairs(
+        "ijd", pos, pos, cutoff=1.5, backend="scipy", self_interaction=False
+    )
+    assert not np.any(i_no == j_no)
+    assert len(i_no) == 2
+
+    i_yes, j_yes, _ = distance_pairs(
+        "ijd", pos, pos, cutoff=1.5, backend="scipy", self_interaction=True
+    )
+    assert int(np.sum(i_yes == j_yes)) == 2
+
+    atoms = Atoms("H2", positions=pos)
+    ei, ej, ed = neighbor_list("ijd", atoms, cutoff=1.5, indices=[])
+    assert len(ei) == 0 and len(ej) == 0 and len(ed) == 0

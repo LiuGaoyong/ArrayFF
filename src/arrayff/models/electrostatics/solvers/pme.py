@@ -433,6 +433,83 @@ class PMESolver(CoulombSolver):
         cols = [matvec(eye[i]) for i in range(n)]
         return do("stack", cols, axis=1)
 
+    def fixed_charge_lattice(
+        self,
+        q: Any,
+        system: System,
+        nbrs: Any,
+        *,
+        want_energy: bool,
+        want_forces: bool,
+        want_stress: bool,
+    ) -> tuple[Any, Any, Any]:
+        """Single-FFT reciprocal ``(energy, forces, virial)`` for fixed ``q``.
+
+        Skips CSR matrix construction (which only pays off over multiple
+        iterative matvecs) and shares one 3D RFFT/IRFFT across energy,
+        forces and stress.
+        """
+        structure = self._structure(system, nbrs)
+        (
+            alpha,
+            inv_cell,
+            volume,
+            mesh,
+            k,
+            k2_safe,
+            influence,
+            rfft_mult,
+            flat_idx,
+            w3,
+            wx,
+            wy,
+            wz,
+            dwx,
+            dwy,
+            dwz,
+        ) = structure
+        nx, ny, nz = mesh
+        q_k, phi_grid = self._spread_and_convolve(
+            q, flat_idx, w3, influence, mesh, csr_pair=None
+        )
+        energy = None
+        sq = None
+        e_k = None
+        if want_energy or want_stress:
+            sq = do("real", q_k * do("conj", q_k))
+            e_k = 0.5 * rfft_mult[None, None, :] * influence * sq
+        if want_energy:
+            assert e_k is not None
+            total_q = do("sum", q)
+            bg_e = -0.5 * pi * total_q * total_q / (volume * alpha * alpha)
+            self_e = -(alpha / _SQRT_PI) * do("sum", q * q)
+            energy = do("sum", e_k) + bg_e + self_e
+        forces = None
+        if want_forces:
+            phi_flat = do("reshape", phi_grid, (-1,))
+            phi_64 = do("reshape", phi_flat[flat_idx], (-1, 4, 4, 4))
+            p_xy = do("einsum", "nijk,nk->nij", phi_64, wz)
+            p_x = do("einsum", "nij,nj->ni", p_xy, wy)
+            fx_u = -q * float(nx) * do("sum", p_x * dwx, axis=-1)
+            p_y = do("einsum", "nij,ni->nj", p_xy, wx)
+            fy_u = -q * float(ny) * do("sum", p_y * dwy, axis=-1)
+            p_yz = do("einsum", "nijk,ni->njk", phi_64, wx)
+            p_z = do("einsum", "njk,nj->nk", p_yz, wy)
+            fz_u = -q * float(nz) * do("sum", p_z * dwz, axis=-1)
+            f_frac = do("stack", [fx_u, fy_u, fz_u], axis=-1)
+            forces = do("matmul", f_frac, do("transpose", inv_cell))
+        virial = None
+        if want_stress:
+            assert e_k is not None
+            eye = do("eye", 3, like=system.positions)
+            factor = 2.0 * e_k * (1.0 / k2_safe + 1.0 / (4.0 * alpha * alpha))
+            virial = do("einsum", "xyz,xyzi,xyzj->ij", factor, k, k)
+            virial = virial - do("sum", e_k) * eye
+            total = do("sum", q)
+            background = -0.5 * pi * total * total / (volume * alpha * alpha)
+            virial = virial - background * eye
+        return energy, forces, virial
+
     def lattice_derivatives(
         self,
         q: Any,
@@ -479,7 +556,8 @@ class PMESolver(CoulombSolver):
             fx_u = -q * float(nx) * do("sum", p_x * dwx, axis=-1)
             p_y = do("einsum", "nij,ni->nj", p_xy, wx)
             fy_u = -q * float(ny) * do("sum", p_y * dwy, axis=-1)
-            p_z = do("einsum", "nijk,ni,nj->nk", phi_64, wx, wy)
+            p_yz = do("einsum", "nijk,ni->njk", phi_64, wx)
+            p_z = do("einsum", "njk,nj->nk", p_yz, wy)
             fz_u = -q * float(nz) * do("sum", p_z * dwz, axis=-1)
             f_frac = do("stack", [fx_u, fy_u, fz_u], axis=-1)
             forces = do("matmul", f_frac, do("transpose", inv_cell))

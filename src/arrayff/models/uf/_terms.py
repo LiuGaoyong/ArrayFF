@@ -88,14 +88,59 @@ def two_body(
     view = pair_view(system, nbrs.pairs)
     si = view.gather_i(system.species)
     sj = view.gather_j(system.species)
+    cutoff2 = params.get("cutoff2")
+    inside = view.valid(
+        do("logical_and", view.r < cutoff2, view.r > 0.0)
+        if cutoff2 is not None
+        else view.r > 0.0
+    )
+    act = (
+        active_indices(inside, keep_empty=True)
+        if (not view.padded and cutoff2 is not None)
+        else None
+    )
+    pair_coeff = params["pair_coeff"]
+    flat = do("reshape", pair_coeff, (-1,))
+    if act is not None:
+        n_edges = int(view.r.shape[0])
+        if int(act.shape[0]) == 0:
+            zeros_e = do("zeros", (n_edges,), like=view.r)
+            return TwoBody(view, zeros_e, zeros_e if with_derivative else None)
+        r_a = view.r[act]
+        rows_a = params["pair_row"][si[act], sj[act]]
+        first, basis, slope = bspline_basis(
+            r_a, params["pair_knots"], rows_a, with_derivative=with_derivative
+        )
+        base = rows_a * pair_coeff.shape[1] + first
+        c0, c1, c2, c3 = (
+            flat[base],
+            flat[base + 1],
+            flat[base + 2],
+            flat[base + 3],
+        )
+        val_a = (
+            c0 * basis[..., 0]
+            + c1 * basis[..., 1]
+            + c2 * basis[..., 2]
+            + c3 * basis[..., 3]
+        )
+        value = segment_sum(val_a, act, n_edges)
+        coefficient = None
+        if with_derivative:
+            deriv_a = (
+                c0 * slope[..., 0]
+                + c1 * slope[..., 1]
+                + c2 * slope[..., 2]
+                + c3 * slope[..., 3]
+            )
+            coefficient = segment_sum(2.0 * deriv_a / r_a, act, n_edges)
+        return TwoBody(view, value, coefficient)
+
     rows = params["pair_row"][si, sj]
-    inside = view.valid(view.r > 0.0)
     r = do("where", inside, view.r, 1.0)
     first, basis, slope = bspline_basis(
         r, params["pair_knots"], rows, with_derivative=with_derivative
     )
-    pair_coeff = params["pair_coeff"]
-    flat = do("reshape", pair_coeff, (-1,))
     base = rows * pair_coeff.shape[1] + first
     c0, c1, c2, c3 = flat[base], flat[base + 1], flat[base + 2], flat[base + 3]
     value = do(
@@ -221,6 +266,45 @@ def three_body(
     d_jk = d_ik - d_ij
 
     sq_jk = do("sum", d_jk * d_jk, axis=-1)
+    cutoff3_jk = params.get("cutoff3_jk")
+    if (
+        mask is None
+        and cutoff3_jk is not None
+        and params.get("filter_active", True)
+    ):
+        jk_act = active_indices(
+            do("logical_and", sq_jk < cutoff3_jk * cutoff3_jk, sq_jk > 0.0),
+            keep_empty=True,
+        )
+        if jk_act is not None:
+            if int(jk_act.shape[0]) == 0:
+                empty_v = do("zeros", (0,), like=edge_r)
+                empty_g = (
+                    do("zeros", (0, 3), like=edge_r)
+                    if with_derivative
+                    else None
+                )
+                return ThreeBody(
+                    empty_v,
+                    empty_g,
+                    empty_g,
+                    d_ij[jk_act],
+                    d_ik[jk_act],
+                    center[jk_act],
+                    first_atom[jk_act],
+                    second_atom[jk_act],
+                )
+            edge_first = edge_first[jk_act]
+            edge_second = edge_second[jk_act]
+            center = center[jk_act]
+            first_atom = first_atom[jk_act]
+            second_atom = second_atom[jk_act]
+            r_ij = r_ij[jk_act]
+            r_ik = r_ik[jk_act]
+            d_ij = d_ij[jk_act]
+            d_ik = d_ik[jk_act]
+            d_jk = d_jk[jk_act]
+            sq_jk = sq_jk[jk_act]
     if mask is not None:
         valid_jk = do("logical_and", mask, sq_jk > 0.0)
         valid_ij = do("logical_and", mask, r_ij > 0.0)
@@ -397,10 +481,13 @@ def three_body_forces(terms: ThreeBody, nbrs: Neighbors, n_atoms: int) -> Any:
 def three_body_virial(terms: ThreeBody, nbrs: Neighbors, system: System) -> Any:
     """``(B, 3, 3)`` virial ``sum d (x) dE/dd`` of the triplets."""
     del nbrs
+    if system.n_graphs == 1:
+        total = do("einsum", "ei,ej->ij", terms.d_ij, terms.grad_ij) + do(
+            "einsum", "ei,ej->ij", terms.d_ik, terms.grad_ik
+        )
+        return do("reshape", total, (1, 3, 3))
     outer = terms.d_ij[:, :, None] * terms.grad_ij[:, None, :] + (
         terms.d_ik[:, :, None] * terms.grad_ik[:, None, :]
     )
-    if system.n_graphs == 1:
-        return do("reshape", do("sum", outer, axis=0), (1, 3, 3))
     per_atom = segment_sum(outer, terms.center, system.n_atoms)
     return graph_sum(per_atom, system)

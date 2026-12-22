@@ -1,6 +1,6 @@
 """Minimum-image neighbour and distance queries with arbitrary PBC.
 
-Provides a unified ghost-image ``cKDTree`` implementation and cached
+Provides a unified ghost-image ``KDTree`` implementation and cached
 minimum-image displacement helpers handling non-periodic structures, fully
 periodic triclinic cells, singular low-dimensional cells and mixed PBC
 (such as slabs with ``pbc=[True, True, False]``).
@@ -9,16 +9,14 @@ periodic triclinic cells, singular low-dimensional cells and mixed PBC
 from __future__ import annotations
 
 import itertools
-from typing import Literal
+import threading
+from collections import OrderedDict
+from typing import Any, Literal, cast
 
 import numpy as np
-from ase.geometry import (
-    complete_cell as _ase_complete_cell,
-)
-from ase.geometry import (
-    minkowski_reduce,
-    wrap_positions,
-)
+from ase.geometry import complete_cell as _ase_complete_cell
+from ase.geometry import minkowski_reduce
+from scipy.spatial import KDTree
 
 __all__ = [
     "MICKDTree",
@@ -35,14 +33,25 @@ __all__ = [
 ]
 
 _DIST_CHUNK = 32_768
-_REDUCED: dict[bytes, tuple[np.ndarray, np.ndarray]] = {}
+_REDUCED_LOCK = threading.Lock()
+_REDUCED: OrderedDict[
+    bytes, tuple[np.ndarray, np.ndarray, np.ndarray, float]
+] = OrderedDict()
 _REDUCED_LIMIT = 64
 
 
-def _is_orthorhombic(cell: np.ndarray, tol: float = 1e-10) -> bool:
-    """Return whether ``cell`` is diagonal with positive lengths."""
-    off = cell - np.diag(np.diag(cell))
-    return bool(np.all(np.abs(off) < tol) and np.all(np.diag(cell) > tol))
+def _is_orthorhombic_axes(
+    cell: np.ndarray, axes: np.ndarray, tol: float = 1e-10
+) -> bool:
+    """Return whether all periodic rows of ``cell`` are axis-aligned."""
+    for axis in np.flatnonzero(axes):
+        row = cell[axis]
+        if row[axis] <= tol:
+            return False
+        for k in range(3):
+            if k != axis and abs(row[k]) >= tol:
+                return False
+    return True
 
 
 def is_periodic(
@@ -120,40 +129,75 @@ def complete_cell(cell: np.ndarray, periodic: np.ndarray) -> np.ndarray:
 
 def _reduced_cell(
     cell: np.ndarray, pbc: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return the cached Minkowski-reduced cell and its Voronoi translations."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Return cached ``(rcell, inv_rcell, vrvecs, half_min_len)``."""
     key = cell.tobytes() + pbc.tobytes()
-    hit = _REDUCED.get(key)
-    if hit is not None:
-        return hit
-    rcell, _ = minkowski_reduce(_ase_complete_cell(cell), pbc=pbc)
-    ranges = [np.arange(-1 * int(p), int(p) + 1) for p in pbc]
-    hkls = np.array([(0, 0, 0), *itertools.product(*ranges)])
-    if len(_REDUCED) >= _REDUCED_LIMIT:
-        _REDUCED.clear()
-    _REDUCED[key] = (rcell, hkls @ rcell)
-    return _REDUCED[key]
+    with _REDUCED_LOCK:
+        hit = _REDUCED.get(key)
+        if hit is not None:
+            _REDUCED.move_to_end(key)
+            return hit
+    pbc_arg = cast(Any, tuple(bool(x) for x in pbc))
+    rcell_raw, _ = minkowski_reduce(_ase_complete_cell(cell), pbc=pbc_arg)
+    rcell = np.asarray(rcell_raw, dtype=float)
+    inv_rcell = np.linalg.inv(rcell)
+    ranges = [range(-int(p), int(p) + 1) for p in pbc]
+    hkls = np.array(list(itertools.product(*ranges)), dtype=float)
+    vrvecs = hkls @ rcell
+    per_lengths = np.linalg.norm(rcell[pbc], axis=1)
+    half_min_len = 0.5 * float(per_lengths.min()) if per_lengths.size else 0.0
+    entry = (rcell, inv_rcell, vrvecs, half_min_len)
+    with _REDUCED_LOCK:
+        _REDUCED[key] = entry
+        _REDUCED.move_to_end(key)
+        while len(_REDUCED) > _REDUCED_LIMIT:
+            _REDUCED.popitem(last=False)
+    return entry
 
 
 def _general_mic(
     v: np.ndarray, cell: np.ndarray, axes: np.ndarray
 ) -> np.ndarray:
-    """Return ``ase.geometry.find_mic(v, cell, axes)[0]`` using a cell cache."""
+    """Return exact minimum-image displacements using a Minkowski cell cache."""
     pbc = np.asarray(cell, dtype=bool).any(1) & np.asarray(axes, dtype=bool)
     if not pbc.any() or len(v) == 0:
         return v.copy()
+    rcell, inv_rcell, vrvecs, half_min_len = _reduced_cell(cell, pbc)
+    frac = v @ inv_rcell
+    frac[:, pbc] -= np.floor(frac[:, pbc] + 0.5)
+    vmin = frac @ rcell
     if pbc.all():
-        frac = np.linalg.solve(cell.T, v.T).T
-        frac -= np.floor(frac + 0.5)
-        vmin = frac @ cell
-        lengths = np.linalg.norm(cell, axis=1)
-        if (np.linalg.norm(vmin, axis=1) < 0.5 * lengths.min()).all():
+        # In 3D a Minkowski-reduced basis contains the shortest nonzero lattice
+        # vector, so any vector inside the inscribed sphere of radius
+        # 0.5 * min(||rcell||) is guaranteed to lie inside the Voronoi cell.
+        d2 = np.einsum("ij,ij->i", vmin, vmin)
+        thresh2 = max(0.0, half_min_len - 1e-12) ** 2
+        if bool((d2 < thresh2).all()):
             return vmin
-    rcell, vrvecs = _reduced_cell(cell, pbc)
-    positions = wrap_positions(v, rcell, pbc=pbc, eps=0)
-    x = positions + vrvecs[:, None]
-    indices = np.argmin(np.linalg.norm(x, axis=2), axis=0)
-    return x[indices, np.arange(len(positions)), :]
+        need = np.flatnonzero(d2 >= thresh2)
+        out = vmin.copy()
+        for start in range(0, len(need), _DIST_CHUNK):
+            idx_chunk = need[start : start + _DIST_CHUNK]
+            sub = vmin[idx_chunk]
+            x = sub[None, :, :] + vrvecs[:, None, :]
+            best = np.argmin(np.einsum("ijk,ijk->ij", x, x), axis=0)
+            out[idx_chunk] = x[best, np.arange(len(sub)), :]
+        return out
+
+    # Mixed PBC: evaluate the 3^d <= 9 Voronoi translations in bounded chunks.
+    n = len(vmin)
+    if n <= _DIST_CHUNK:
+        x = vmin[None, :, :] + vrvecs[:, None, :]
+        best = np.argmin(np.einsum("ijk,ijk->ij", x, x), axis=0)
+        return x[best, np.arange(n), :]
+    out = np.empty_like(vmin)
+    for start in range(0, n, _DIST_CHUNK):
+        end = min(start + _DIST_CHUNK, n)
+        sub = vmin[start:end]
+        x = sub[None, :, :] + vrvecs[:, None, :]
+        best = np.argmin(np.einsum("ijk,ijk->ij", x, x), axis=0)
+        out[start:end] = x[best, np.arange(end - start), :]
+    return out
 
 
 def displacements_mic(
@@ -184,14 +228,13 @@ def displacements_mic(
     c, axes = _normalize_cell_pbc(cell, pbc)
     if not axes.any():
         return v.copy()
-    full = complete_cell(c, axes)
-    if _is_orthorhombic(full):
-        lengths = np.diag(full)
+    if _is_orthorhombic_axes(c, axes):
         out = v.copy()
         for axis in np.flatnonzero(axes):
-            length = lengths[axis]
+            length = float(c[axis, axis])
             out[..., axis] -= length * np.round(out[..., axis] / length)
         return out
+    full = complete_cell(c, axes)
     flat = v.reshape(-1, 3)
     out = _general_mic(flat, full, axes)
     return out.reshape(v.shape)
@@ -225,7 +268,7 @@ def lattice_shifts(
         ``(n_shifts, 3)`` float array of integer lattice shifts.
     """
     reciprocal = np.linalg.inv(cell).T
-    nmax = np.ceil(reach * np.linalg.norm(reciprocal, axis=1) + 0.5)
+    nmax = 1 + np.floor(float(reach) * np.linalg.norm(reciprocal, axis=1))
     nmax = np.where(periodic, nmax, 0).astype(int)
     grid = np.meshgrid(*[np.arange(-k, k + 1) for k in nmax], indexing="ij")
     return np.column_stack([g.reshape(-1) for g in grid]).astype(float)
@@ -261,7 +304,7 @@ def cartesian_lattice_shifts(
         inv = inverse
     spacing = 1.0 / np.linalg.norm(inv.T, axis=1)
     counts = np.where(
-        mask, 1 + np.ceil(float(reach) / spacing).astype(int), 0
+        mask, 1 + np.floor(float(reach) / spacing).astype(int), 0
     )
     ranges = [
         np.arange(-int(count), int(count) + 1, dtype=int) for count in counts
@@ -286,7 +329,9 @@ def _flatten_hits(
         empty = np.empty(0, dtype=np.intp)
         return empty, empty, counts
     i = np.repeat(np.arange(len(hits), dtype=np.intp), counts)
-    j = np.fromiter((x for h in hits for x in h), dtype=np.intp, count=total)
+    j = np.fromiter(
+        itertools.chain.from_iterable(hits), dtype=np.intp, count=total
+    )
     return i, j, counts
 
 
@@ -304,11 +349,14 @@ def _chunked_distances_and_filter(
     if total == 0:
         empty = np.empty(0, dtype=np.intp)
         return empty, empty, np.empty(0, dtype=float)
+    cutoff2 = cutoff * cutoff
     if total <= _DIST_CHUNK:
-        d = np.linalg.norm(p2[j] - p1[i], axis=1)
-        keep = d <= cutoff
+        diff = p2[j] - p1[i]
+        d2 = np.einsum("ij,ij->i", diff, diff)
+        keep = d2 <= cutoff2
+        d = np.sqrt(d2[keep])
         j_out = orig2[j[keep]] if orig2 is not None else j[keep]
-        return i[keep], j_out, d[keep]
+        return i[keep], j_out, d
     i_parts: list[np.ndarray] = []
     j_parts: list[np.ndarray] = []
     d_parts: list[np.ndarray] = []
@@ -316,12 +364,13 @@ def _chunked_distances_and_filter(
         e = min(s + _DIST_CHUNK, total)
         ii = i[s:e]
         jj = j[s:e]
-        d = np.linalg.norm(p2[jj] - p1[ii], axis=1)
-        keep = d <= cutoff
+        diff = p2[jj] - p1[ii]
+        d2 = np.einsum("ij,ij->i", diff, diff)
+        keep = d2 <= cutoff2
         if np.any(keep):
             i_parts.append(ii[keep])
             j_parts.append(orig2[jj[keep]] if orig2 is not None else jj[keep])
-            d_parts.append(d[keep])
+            d_parts.append(np.sqrt(d2[keep]))
     if not i_parts:
         empty = np.empty(0, dtype=np.intp)
         return empty, empty, np.empty(0, dtype=float)
@@ -339,7 +388,7 @@ def _collapse_closest_pairs(
     n_targets: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Keep the shortest periodic image for each ``(i, j)`` pair."""
-    if i.size == 0:
+    if i.size <= 1:
         return i, j, d
     key = i.astype(np.int64) * int(n_targets) + j.astype(np.int64)
     order = np.lexsort((d, key))
@@ -351,27 +400,55 @@ def _collapse_closest_pairs(
     return i[sel], j[sel], d[sel]
 
 
+def _reduce_for_ghosts(
+    full: np.ndarray, periodic: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return a Minkowski-reduced work cell and its inverse for ghost tiling."""
+    if _is_orthorhombic_axes(full, periodic):
+        return full, np.linalg.inv(full)
+    pbc_arg = cast(Any, tuple(bool(x) for x in periodic))
+    rcell_raw, _ = minkowski_reduce(full, pbc=pbc_arg)
+    rcell = np.asarray(rcell_raw, dtype=float)
+    return rcell, np.linalg.inv(rcell)
+
+
 def _wrap_with_ghosts(
     points: np.ndarray,
     full: np.ndarray,
     periodic: np.ndarray,
     cutoff: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Wrap ``points`` and generate boundary-skin periodic ghost images."""
-    n = len(points)
-    inv_full = np.linalg.inv(full)
-    frac = points @ inv_full
-    wrapped_frac = np.where(periodic, frac % 1.0, frac)
-    wrapped_pos = wrapped_frac @ full
-    if not np.any(periodic):
-        return wrapped_pos, wrapped_pos, np.arange(n, dtype=np.intp)
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]:
+    """Wrap ``points`` into a reduced cell and generate boundary-skin ghosts.
 
-    recip_norms = np.linalg.norm(inv_full, axis=0)
+    Returns ``(wrapped_pos, all_pts, orig, ghost_shifts, work_cell, inv_work)``.
+    ``ghost_shifts`` has shape ``(len(all_pts) - n, 3)`` of integer shifts for
+    the ghost atoms only.
+    """
+    n = len(points)
+    work_cell, inv_work = _reduce_for_ghosts(full, periodic)
+    frac = points @ inv_work
+    wrapped_frac = np.where(periodic, frac % 1.0, frac)
+    wrapped_pos = wrapped_frac @ work_cell
+    empty_shifts = np.empty((0, 3), dtype=np.int64)
+    if not np.any(periodic):
+        return (
+            wrapped_pos,
+            wrapped_pos,
+            np.arange(n, dtype=np.intp),
+            empty_shifts,
+            work_cell,
+            inv_work,
+        )
+
+    recip_norms = np.linalg.norm(inv_work, axis=0)
     skin = np.where(periodic, cutoff * recip_norms + 1e-7, 0.0)
-    shifts = lattice_shifts(full, periodic, cutoff + 1e-6)
+    shifts = lattice_shifts(work_cell, periodic, cutoff + 1e-6)
 
     pts_list = [wrapped_pos]
     orig_list = [np.arange(n, dtype=np.intp)]
+    shift_list: list[np.ndarray] = []
     for s in shifts:
         if not np.any(s):
             continue
@@ -386,15 +463,33 @@ def _wrap_with_ghosts(
                 mask &= wrapped_frac[:, k] >= -skin[k] - sk
         idx = np.flatnonzero(mask)
         if idx.size:
-            pts_list.append(wrapped_pos[idx] + (s @ full))
+            pts_list.append(wrapped_pos[idx] + (s @ work_cell))
             orig_list.append(idx)
+            s_int = s.astype(np.int64)
+            shift_list.append(
+                np.broadcast_to(s_int, (len(idx), 3)).copy()
+            )
     if len(pts_list) == 1:
-        return wrapped_pos, wrapped_pos, orig_list[0]
-    return wrapped_pos, np.vstack(pts_list), np.concatenate(orig_list)
+        return (
+            wrapped_pos,
+            wrapped_pos,
+            orig_list[0],
+            empty_shifts,
+            work_cell,
+            inv_work,
+        )
+    return (
+        wrapped_pos,
+        np.vstack(pts_list),
+        np.concatenate(orig_list),
+        np.vstack(shift_list),
+        work_cell,
+        inv_work,
+    )
 
 
 class MICKDTree:
-    """Reusable ghost-image ``cKDTree`` for repeated MIC distance queries.
+    """Reusable ghost-image ``KDTree`` for repeated MIC distance queries.
 
     Handles non-periodic, fully periodic triclinic and mixed-PBC cells while
     keeping only the small boundary skin of ghost atoms needed for ``cutoff``.
@@ -403,10 +498,11 @@ class MICKDTree:
     __slots__ = (
         "_all_pts",
         "_full",
-        "_inv_full",
+        "_inv_work",
         "_orig",
         "_periodic",
         "_tree",
+        "_work_cell",
         "cutoff",
         "natoms",
     )
@@ -433,28 +529,30 @@ class MICKDTree:
         self._periodic = periodic
         if self.natoms == 0:
             self._full: np.ndarray | None = None
-            self._inv_full: np.ndarray | None = None
+            self._work_cell: np.ndarray | None = None
+            self._inv_work: np.ndarray | None = None
             self._all_pts = pos
             self._orig = np.empty(0, dtype=np.intp)
-            self._tree: object | None = None
+            self._tree: KDTree | None = None
             return
-        from scipy.spatial import cKDTree  # type: ignore[attr-defined]
 
         if np.any(periodic):
             full = complete_cell(cell_array, periodic)
             self._full = full
-            self._inv_full = np.linalg.inv(full)
-            _, all_pts, orig = _wrap_with_ghosts(
+            _, all_pts, orig, _, work_cell, inv_work = _wrap_with_ghosts(
                 pos, full, periodic, self.cutoff
             )
+            self._work_cell = work_cell
+            self._inv_work = inv_work
             self._all_pts = all_pts
             self._orig = orig
         else:
             self._full = None
-            self._inv_full = None
+            self._work_cell = None
+            self._inv_work = None
             self._all_pts = pos
             self._orig = np.arange(self.natoms, dtype=np.intp)
-        self._tree = cKDTree(self._all_pts)
+        self._tree = KDTree(self._all_pts)
 
     @property
     def periodic(self) -> bool:
@@ -472,13 +570,13 @@ class MICKDTree:
         return self._full
 
     def wrap(self, positions: np.ndarray) -> np.ndarray:
-        """Wrap Cartesian ``positions`` into the cell along periodic axes."""
+        """Wrap Cartesian ``positions`` into the work cell on periodic axes."""
         pts = np.asarray(positions, dtype=float)
-        if self._full is None or self._inv_full is None:
+        if self._work_cell is None or self._inv_work is None:
             return pts
-        frac = pts @ self._inv_full
+        frac = pts @ self._inv_work
         wrapped_frac = np.where(self._periodic, frac % 1.0, frac)
-        return wrapped_frac @ self._full
+        return wrapped_frac @ self._work_cell
 
     def query_points(
         self,
@@ -494,7 +592,7 @@ class MICKDTree:
             p1: ``(m, 3)`` query coordinates.
             cutoff: Search radius (``<= self.cutoff``). Defaults to
                 ``self.cutoff``.
-            workers: Threads passed to ``cKDTree.query_ball_point``.
+            workers: Threads passed to ``KDTree.query_ball_point``.
             wrapped: Set ``True`` if ``p1`` was already wrapped via
                 :meth:`wrap`.
         """
@@ -511,16 +609,26 @@ class MICKDTree:
             )
         q_pts = p1_arr if wrapped else self.wrap(p1_arr)
         assert self._tree is not None
-        hits = self._tree.query_ball_point(  # type: ignore[attr-defined]
-            q_pts, r=q_cut, workers=_kd_workers(workers)
-        )
-        i, idx_all, _ = _flatten_hits(hits)
-        if i.size == 0:
-            empty = np.empty(0, dtype=np.intp)
-            return empty, empty, np.empty(0, dtype=float)
-        i_f, j_f, d_f = _chunked_distances_and_filter(
-            q_pts, self._all_pts, i, idx_all, q_cut, orig2=self._orig
-        )
+        kd_w = _kd_workers(workers)
+        if kd_w == 1 and len(q_pts) >= 64 and np.isfinite(q_cut):
+            pairs = KDTree(q_pts).sparse_distance_matrix(
+                self._tree, q_cut, output_type="ndarray"
+            )
+            i_f = np.asarray(pairs["i"], dtype=np.intp)
+            idx_all = np.asarray(pairs["j"], dtype=np.intp)
+            d_f = np.asarray(pairs["v"], dtype=float)
+            j_f = self._orig[idx_all]
+        else:
+            hits = self._tree.query_ball_point(q_pts, r=q_cut, workers=kd_w)
+            i, idx_all, _ = _flatten_hits(hits)
+            if i.size == 0:
+                empty = np.empty(0, dtype=np.intp)
+                return empty, empty, np.empty(0, dtype=float)
+            i_f, j_f, d_f = _chunked_distances_and_filter(
+                q_pts, self._all_pts, i, idx_all, q_cut, orig2=self._orig
+            )
+        if not self.periodic or len(self._all_pts) == self.natoms:
+            return i_f, j_f, d_f
         return _collapse_closest_pairs(i_f, j_f, d_f, self.natoms)
 
     def query_all_images(
@@ -539,7 +647,7 @@ class MICKDTree:
         Args:
             p1: ``(m, 3)`` query coordinates.
             cutoff: Search radius (``<= self.cutoff``).
-            workers: Threads passed to ``cKDTree.query_ball_point``.
+            workers: Threads passed to ``KDTree.query_ball_point``.
             wrapped: Set ``True`` if ``p1`` was already wrapped via
                 :meth:`wrap`.
             vector_convention: Sign convention for returned displacements:
@@ -575,7 +683,7 @@ class MICKDTree:
             )
         q_pts = p1_arr if wrapped else self.wrap(p1_arr)
         assert self._tree is not None
-        hits = self._tree.query_ball_point(  # type: ignore[attr-defined]
+        hits = self._tree.query_ball_point(
             q_pts, r=q_cut, workers=_kd_workers(workers)
         )
         i, idx_all, _ = _flatten_hits(hits)
@@ -591,9 +699,14 @@ class MICKDTree:
             disp = self._all_pts[idx_all] - q_pts[i]
         else:
             disp = q_pts[i] - self._all_pts[idx_all]
-        d = np.linalg.norm(disp, axis=1)
-        keep = d <= q_cut
-        return i[keep], self._orig[idx_all[keep]], d[keep], disp[keep]
+        d2 = np.einsum("ij,ij->i", disp, disp)
+        keep = d2 <= q_cut * q_cut
+        return (
+            i[keep],
+            self._orig[idx_all[keep]],
+            np.sqrt(d2[keep]),
+            disp[keep],
+        )
 
 
 PeriodicImageTree = MICKDTree
@@ -631,10 +744,15 @@ def aabb_mic_candidates(
         )
         return np.flatnonzero(mask)
     if len(seeds) > 64:
-        _, j, _ = mic_pairs_within(
-            seeds, positions, cell=cell, pbc=periodic, cutoff=cutoff + 1e-6
+        tree = MICKDTree(
+            positions, cell=cell, pbc=periodic, cutoff=cutoff + 1e-6
         )
-        return np.unique(j)
+        assert tree._tree is not None
+        hits = tree._tree.query_ball_point(tree.wrap(seeds), r=cutoff + 1e-6)
+        _, idx_all, _ = _flatten_hits(hits)
+        if idx_all.size == 0:
+            return np.empty(0, dtype=np.intp)
+        return np.unique(tree._orig[idx_all])
     try:
         full = complete_cell(cell, periodic)
         inv_full = np.linalg.inv(full)
@@ -675,32 +793,55 @@ def _all_mic_pairs(
     periodic: np.ndarray,
     cutoff: float,
     workers: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return every minimum-image pair ``(i, j, d)`` within ``cutoff``."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Return ``(i, j, d, has_ghosts)`` for every image within ``cutoff``."""
     m, n = len(p1), len(p2)
     empty_i = np.empty(0, dtype=np.intp)
     if m == 0 or n == 0 or cutoff < 0:
-        return empty_i, empty_i, np.empty(0, dtype=float)
-    from scipy.spatial import cKDTree  # type: ignore[attr-defined]
+        return empty_i, empty_i, np.empty(0, dtype=float), False
 
     kd_workers = _kd_workers(workers)
     if not np.any(periodic):
-        tree = cKDTree(p2)
+        tree = KDTree(p2)
+        if kd_workers == 1 and m >= 64 and np.isfinite(cutoff):
+            pairs = KDTree(p1).sparse_distance_matrix(
+                tree, cutoff, output_type="ndarray"
+            )
+            return (
+                np.asarray(pairs["i"], dtype=np.intp),
+                np.asarray(pairs["j"], dtype=np.intp),
+                np.asarray(pairs["v"], dtype=float),
+                False,
+            )
         hits = tree.query_ball_point(p1, r=cutoff, workers=kd_workers)
         i, j, _ = _flatten_hits(hits)
-        return _chunked_distances_and_filter(p1, p2, i, j, cutoff)
+        ii, jj, dd = _chunked_distances_and_filter(p1, p2, i, j, cutoff)
+        return ii, jj, dd, False
 
     full = complete_cell(cell_array, periodic)
-    inv_full = np.linalg.inv(full)
-    frac1 = p1 @ inv_full
-    w1 = np.where(periodic, frac1 % 1.0, frac1) @ full
-    _, all_pts, orig2 = _wrap_with_ghosts(p2, full, periodic, cutoff)
-    tree = cKDTree(all_pts)
+    _, all_pts, orig2, _, work_cell, inv_work = _wrap_with_ghosts(
+        p2, full, periodic, cutoff
+    )
+    frac1 = p1 @ inv_work
+    w1 = np.where(periodic, frac1 % 1.0, frac1) @ work_cell
+    tree = KDTree(all_pts)
+    has_ghosts = len(all_pts) > n
+    if kd_workers == 1 and m >= 64 and np.isfinite(cutoff):
+        pairs = KDTree(w1).sparse_distance_matrix(
+            tree, cutoff, output_type="ndarray"
+        )
+        return (
+            np.asarray(pairs["i"], dtype=np.intp),
+            orig2[np.asarray(pairs["j"], dtype=np.intp)],
+            np.asarray(pairs["v"], dtype=float),
+            has_ghosts,
+        )
     hits = tree.query_ball_point(w1, r=cutoff, workers=kd_workers)
     i, idx_all, _ = _flatten_hits(hits)
-    return _chunked_distances_and_filter(
+    ii, jj, dd = _chunked_distances_and_filter(
         w1, all_pts, i, idx_all, cutoff, orig2=orig2
     )
+    return ii, jj, dd, has_ghosts
 
 
 def mic_pairs_within(
@@ -724,12 +865,14 @@ def mic_pairs_within(
     if p2_arr.ndim != 2 or p2_arr.shape[1] != 3:
         raise ValueError(f"p2 must have shape (n, 3); got {p2_arr.shape}.")
     cutoff = float(cutoff)
-    if not np.isfinite(cutoff) and pbc is not None:
-        raise ValueError("cutoff must be finite for periodic queries.")
     cell_array, periodic = _normalize_cell_pbc(cell, pbc)
-    i, j, d = _all_mic_pairs(
+    if not np.isfinite(cutoff) and np.any(periodic):
+        raise ValueError("cutoff must be finite for periodic queries.")
+    i, j, d, has_ghosts = _all_mic_pairs(
         p1_arr, p2_arr, cell_array, periodic, cutoff, workers
     )
+    if not has_ghosts:
+        return i, j, d
     return _collapse_closest_pairs(i, j, d, len(p2_arr))
 
 
@@ -741,23 +884,26 @@ def mic_self_pairs_within(
     *,
     workers: int = 1,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Find all periodic/non-periodic point pairs within ``cutoff``.
+    """Find all undirected periodic/non-periodic point pairs within ``cutoff``.
 
-    Preserves distinct periodic images (including self-images ``i == j`` with
-    non-zero lattice shift).
+    Preserves distinct periodic images (including half-space self-images
+    ``i == j`` with lexicographically positive lattice shift so each
+    undirected image pair is counted once).
     """
     pos = np.asarray(positions, dtype=float)
     if pos.ndim != 2 or pos.shape[1] != 3:
         raise ValueError(f"positions must have shape (n, 3); got {pos.shape}.")
     n = len(pos)
+    cutoff = float(cutoff)
+    cell_array, periodic = _normalize_cell_pbc(cell, pbc)
+    if not np.isfinite(cutoff) and np.any(periodic):
+        raise ValueError("cutoff must be finite for periodic queries.")
     empty_i = np.empty(0, dtype=np.intp)
     if n == 0 or cutoff < 0:
         return empty_i, empty_i, np.empty(0, dtype=float)
-    from scipy.spatial import cKDTree  # type: ignore[attr-defined]
 
-    cell_array, periodic = _normalize_cell_pbc(cell, pbc)
     if not np.any(periodic):
-        tree = cKDTree(pos)
+        tree = KDTree(pos)
         pairs = tree.query_pairs(r=cutoff, output_type="ndarray")
         if len(pairs) == 0:
             return empty_i, empty_i, np.empty(0, dtype=float)
@@ -766,8 +912,10 @@ def mic_self_pairs_within(
         return _chunked_distances_and_filter(pos, pos, i, j, cutoff)
 
     full = complete_cell(cell_array, periodic)
-    w, all_pts, orig = _wrap_with_ghosts(pos, full, periodic, cutoff)
-    tree_base = cKDTree(w)
+    w, all_pts, orig, ghost_shifts, _, _ = _wrap_with_ghosts(
+        pos, full, periodic, cutoff
+    )
+    tree_base = KDTree(w)
     pairs0 = tree_base.query_pairs(r=cutoff, output_type="ndarray")
     i0 = pairs0[:, 0].astype(np.intp, copy=False)
     j0 = pairs0[:, 1].astype(np.intp, copy=False)
@@ -786,7 +934,13 @@ def mic_self_pairs_within(
         g_idx, b_idx, _ = _flatten_hits(hits)
         if g_idx.size:
             og = ghost_orig[g_idx]
-            keep_dir = b_idx <= og
+            gs = ghost_shifts[g_idx]
+            pos_half = (
+                (gs[:, 0] > 0)
+                | ((gs[:, 0] == 0) & (gs[:, 1] > 0))
+                | ((gs[:, 0] == 0) & (gs[:, 1] == 0) & (gs[:, 2] > 0))
+            )
+            keep_dir = (b_idx < og) | ((b_idx == og) & pos_half)
             b_idx = b_idx[keep_dir]
             g_idx = g_idx[keep_dir]
             b_f, g_f, d1_f = _chunked_distances_and_filter(

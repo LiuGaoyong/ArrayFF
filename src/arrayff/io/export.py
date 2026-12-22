@@ -214,6 +214,8 @@ def _check_target(model: Any, path: pathlib.Path) -> None:
             "PQEq",
             "EMTTorch",
             "EMT",
+            "DFTD3Torch",
+            "DFTD3",
         }
         if name not in json_models:
             raise ValueError(f"{name} has no JSON parameter export")
@@ -480,18 +482,19 @@ def _json_parameters(model: Any) -> dict[str, Any]:
             "q_total": float(model.q_total),
         }
     if name == "PQEq":
-        from arrayff.models.electrostatics.pqeq import PQEQ_PARAMETERS
+        preset_table = model._preset_table
 
         def _pq_field(val: Any, col: int) -> Any:
             if val is None:
                 return {
                     str(z): float(row[col])
-                    for z, row in PQEQ_PARAMETERS.items()
+                    for z, row in preset_table.items()
                 }
             return _plain_value(val)
 
         return {
             "model": "pqeq",
+            "preset": model.preset,
             "chi": _pq_field(model._chi, 0),
             "J": _pq_field(model._J, 1),
             "radius": _pq_field(model._radius, 2),
@@ -500,6 +503,29 @@ def _json_parameters(model: Any) -> dict[str, Any]:
             "lam": float(model.lam),
             "q_total": float(model.q_total),
         }
+    if name == "DFTD3Torch":
+        return {"model": "dftd3", **model.as_parameters()}
+    if name == "DFTD3":
+        d3_out: dict[str, Any] = {
+            "model": "dftd3",
+            "damping": model.damping,
+            "functional": model.functional,
+            "s6": float(model.s6),
+            "s8": float(model.s8),
+            "cutoff": float(model.cutoff),
+            "cuton": float(model.cuton),
+            "cn_cutoff": float(model.cn_cutoff),
+            "cn_cuton": float(model.cn_cuton),
+            "smoothing": bool(model.smoothing),
+        }
+        if model.damping in ("bj", "bjm"):
+            d3_out["a1"] = float(model.a1)
+            d3_out["a2"] = float(model.a2)
+        else:
+            d3_out["rs6"] = float(model.rs6)
+            d3_out["rs8"] = float(model.rs8)
+            d3_out["alp"] = float(model.alp)
+        return d3_out
     if name in ("EMTTorch", "EMT"):
         return _emt_json(model)
     raise TypeError(f"{name} has no JSON parameter export")

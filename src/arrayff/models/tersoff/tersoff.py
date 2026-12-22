@@ -133,6 +133,7 @@ def _tersoff_zeta_forces(
     tri_cache: tuple[Any, ...],
     n_atoms: int,
     with_stress: bool,
+    system: System,
 ) -> tuple[Any, Any]:
     """Scatter three-body bond-order forces and optional per-atom virial."""
     (
@@ -157,21 +158,26 @@ def _tersoff_zeta_forces(
         exp_diff,
         ddiff_m,
         dzeta,
+        has_alpha3,
     ) = tri_cache
 
     w_edge = dE_dzeta[e_bond]
-    ddz_drb = dzeta * (alpha * ddiff_m)
-    ddz_dre = dfc_e * gamma * g_val * exp_diff - dzeta * (alpha * ddiff_m)
-    ddz_dcos = fc_e * gamma * dg_dcos * exp_diff
+    if has_alpha3:
+        term_diff = dzeta * (alpha * ddiff_m)
+        dE_drb = w_edge * term_diff
+        ddz_dre = dfc_e * gamma * g_val * exp_diff - term_diff
+        ddz_dcos = fc_e * gamma * dg_dcos * exp_diff
+    else:
+        dE_drb = None
+        ddz_dre = dfc_e * gamma * g_val
+        ddz_dcos = fc_e * gamma * dg_dcos
 
-    dE_drb = w_edge * ddz_drb
     dE_dre = w_edge * ddz_dre
     dE_dcos = w_edge * ddz_dcos
 
-    g_b = (
-        dE_drb[:, None] * u_b
-        + (dE_dcos * inv_rb)[:, None] * (u_e - cos_t[:, None] * u_b)
-    )
+    g_b = (dE_dcos * inv_rb)[:, None] * (u_e - cos_t[:, None] * u_b)
+    if dE_drb is not None:
+        g_b = g_b + dE_drb[:, None] * u_b
     g_e = (
         dE_dre[:, None] * u_e
         + (dE_dcos * inv_re)[:, None] * (u_b - cos_t[:, None] * u_e)
@@ -184,14 +190,20 @@ def _tersoff_zeta_forces(
         - segment_sum(g_b, bond_at, n_atoms)
         - segment_sum(g_e, env_at, n_atoms)
     )
-    v3_atom = None
+    v3 = None
     if with_stress:
-        v3_tri = (
-            vec_b[:, :, None] * g_b[:, None, :]
-            + vec_e[:, :, None] * g_e[:, None, :]
-        )
-        v3_atom = segment_sum(v3_tri, center, n_atoms)
-    return f3, v3_atom
+        if system.n_graphs == 1:
+            v3_tot = do("einsum", "ei,ej->ij", vec_b, g_b) + do(
+                "einsum", "ei,ej->ij", vec_e, g_e
+            )
+            v3 = do("reshape", v3_tot, (1, 3, 3))
+        else:
+            v3_tri = (
+                vec_b[:, :, None] * g_b[:, None, :]
+                + vec_e[:, :, None] * g_e[:, None, :]
+            )
+            v3 = graph_sum(segment_sum(v3_tri, center, n_atoms), system)
+    return f3, v3
 
 
 class Tersoff(Potential[dict[str, Any]]):
@@ -364,6 +376,10 @@ class Tersoff(Potential[dict[str, Any]]):
             "h3": self._to_backend(h3),
             "R3": self._to_backend(R3),
             "D3": self._to_backend(D3),
+            "has_alpha3": bool(np.any(alpha3 != 0.0)),
+            "same_cut3": bool(
+                np.all(R3 == R2[:, None, :]) and np.all(D3 == D2[:, None, :])
+            ),
         }
         if self.variant == "zbl":
             out.update(
@@ -417,148 +433,314 @@ class Tersoff(Potential[dict[str, Any]]):
         cut2 = R2 + D2
         inside2 = view.valid(do("logical_and", view.r < cut2, view.r > 0.0))
         r_safe = do("where", inside2, view.r, cut2 + 1.0)
-
         fc_fn = _fc_mod if self.variant == "mod" else _fc_standard
-        fc2, dfc2 = fc_fn(r_safe, R2, D2, with_derivatives)
-        fc2 = do("where", inside2, fc2, 0.0)
-        if with_derivatives:
-            dfc2 = do("where", inside2, dfc2, 0.0)
+        has_alpha3 = bool(params.get("has_alpha3", True))
+        same_cut3 = bool(params.get("same_cut3", False))
 
-        A = params["A"][si, sj]
-        B = params["B"][si, sj]
-        lam1 = params["lam1"][si, sj]
-        lam2 = params["lam2"][si, sj]
-        fR = A * do("exp", -lam1 * r_safe)
-        fA = -B * do("exp", -lam2 * r_safe)
+        # Eager 2B compaction: avoid evaluating exp/fc/pow on skin-margin edges.
+        act2 = (
+            active_indices(inside2, keep_empty=True)
+            if not view.padded
+            else None
+        )
+        if act2 is not None:
+            if int(act2.shape[0]) == 0:
+                zeros_n = do("zeros", (n_atoms,), like=view.r)
+                pair_coeff = (
+                    do("zeros", (n_edges,), like=view.r)
+                    if with_derivatives
+                    else None
+                )
+                return zeros_n, view, pair_coeff, None, None
+            r_2 = view.r[act2]
+            si_2 = si[act2]
+            sj_2 = sj[act2]
+            fc2_a, dfc2_a = fc_fn(r_2, R2[act2], D2[act2], with_derivatives)
+            inv_r2_a = 1.0 / r_2
+            u_e_a = view.vectors[act2] * inv_r2_a[:, None]
+            remap2 = do("cumsum", do("astype", inside2, "int64"), 0) - 1
+            fc2 = None
+            dfc2 = None
+        else:
+            r_2 = r_safe
+            si_2 = si
+            sj_2 = sj
+            fc2, dfc2 = fc_fn(r_safe, R2, D2, with_derivatives)
+            fc2 = do("where", inside2, fc2, 0.0)
+            if with_derivatives:
+                dfc2 = do("where", inside2, dfc2, 0.0)
+            fc2_a = fc2
+            dfc2_a = dfc2
+            inv_r2_a = None
+            u_e_a = None
+            remap2 = None
+
+        A = params["A"][si_2, sj_2]
+        B = params["B"][si_2, sj_2]
+        lam1 = params["lam1"][si_2, sj_2]
+        lam2 = params["lam2"][si_2, sj_2]
+        fR = A * do("exp", -lam1 * r_2)
+        fA = -B * do("exp", -lam2 * r_2)
 
         # Build zeta_{ij} over directed triplet pairs (i->j;k) and (i->k;j).
         triplets = nbrs.triplets
         has_tri = triplets is not None and len(triplets) > 0
-        zeta = do("zeros", (n_edges,), like=view.r)
+        zeta_a = do("zeros", (int(r_2.shape[0]),), like=view.r)
         tri_cache = None
 
         if has_tri:
             assert triplets is not None
             e_a = triplets.edge_first
             e_b = triplets.edge_second
-            e_bond = do("concatenate", [e_a, e_b], axis=0)
-            e_env = do("concatenate", [e_b, e_a], axis=0)
-            center = do(
-                "concatenate", [triplets.center, triplets.center], axis=0
-            )
-            bond_at = do(
-                "concatenate", [triplets.first, triplets.second], axis=0
-            )
-            env_at = do(
-                "concatenate", [triplets.second, triplets.first], axis=0
-            )
-
-            r_b = view.r[e_bond]
-            r_e = view.r[e_env]
-
-            sc = species[center]
-            sb = species[bond_at]
-            se = species[env_at]
-
-            R3 = params["R3"][sc, sb, se]
-            D3 = params["D3"][sc, sb, se]
-            cut3 = R3 + D3
-            in_b = inside2[e_bond]
-            in_e = do("logical_and", r_e < cut3, r_e > 0.0)
-            valid3 = do("logical_and", in_b, in_e)
-            if triplets.mask is not None:
-                m_cat = do(
-                    "concatenate", [triplets.mask, triplets.mask], axis=0
-                )
-                valid3 = do("logical_and", valid3, m_cat)
-
-            active3 = active_indices(valid3)
-            if active3 is not None:
-                if len(active3) == 0:
+            if same_cut3 and act2 is not None:
+                assert remap2 is not None and u_e_a is not None
+                assert inv_r2_a is not None
+                # Both edges must be inside2; share cos_t in both directions.
+                half_ok = do("logical_and", inside2[e_a], inside2[e_b])
+                if triplets.mask is not None:
+                    half_ok = do("logical_and", half_ok, triplets.mask)
+                h_act = active_indices(half_ok, keep_empty=True)
+                assert h_act is not None
+                if int(h_act.shape[0]) == 0:
                     has_tri = False
                 else:
-                    e_bond = e_bond[active3]
-                    e_env = e_env[active3]
-                    center = center[active3]
-                    bond_at = bond_at[active3]
-                    env_at = env_at[active3]
-                    r_b = r_b[active3]
-                    r_e = r_e[active3]
-                    sc = sc[active3]
-                    sb = sb[active3]
-                    se = se[active3]
-                    R3 = R3[active3]
-                    D3 = D3[active3]
-                    cut3 = cut3[active3]
-                    valid3 = valid3[active3]
+                    ea_h = e_a[h_act]
+                    eb_h = e_b[h_act]
+                    ra_h = remap2[ea_h]
+                    rb_h = remap2[eb_h]
+                    ua_h = u_e_a[ra_h]
+                    ub_h = u_e_a[rb_h]
+                    cos_h = do("sum", ua_h * ub_h, axis=-1)
+                    cen_h = triplets.center[h_act]
+                    fir_h = triplets.first[h_act]
+                    sec_h = triplets.second[h_act]
 
-        if has_tri:
-            vec_b = view.vectors[e_bond]
-            vec_e = view.vectors[e_env]
-
-            rb_s = do("where", valid3, r_b, 1.0)
-            re_s = do("where", valid3, r_e, cut3 + 1.0)
-            fc_e, dfc_e = fc_fn(re_s, R3, D3, with_derivatives)
-            fc_e = do("where", valid3, fc_e, 0.0)
-            if with_derivatives:
-                dfc_e = do("where", valid3, dfc_e, 0.0)
-
-            inv_rb = 1.0 / rb_s
-            inv_re = 1.0 / re_s
-            u_b = vec_b * inv_rb[:, None]
-            u_e = vec_e * inv_re[:, None]
-            cos_t = do("sum", u_b * u_e, axis=-1)
-
-            g_val, dg_dcos = _tersoff_angular(
-                self.variant, params, sc, sb, se, cos_t, with_derivatives
-            )
-
-            m_val = params["m3"][sc, sb, se]
-            alpha = params["alpha3"][sc, sb, se]
-            gamma = params["gamma3"][sc, sb, se]
-            diff = rb_s - re_s
-            is_cubic = m_val > 2.0
-            diff_m = do("where", is_cubic, diff * diff * diff, diff)
-            exp_diff = do("exp", alpha * diff_m)
-            dzeta = do("where", valid3, fc_e * gamma * g_val * exp_diff, 0.0)
-            zeta = segment_sum(dzeta, e_bond, n_edges)
-
-            if with_derivatives:
-                ddiff_m = do("where", is_cubic, 3.0 * diff * diff, 1.0)
-                tri_cache = (
-                    valid3,
-                    e_bond,
-                    center,
-                    bond_at,
-                    env_at,
-                    vec_b,
-                    vec_e,
-                    inv_rb,
-                    inv_re,
-                    u_b,
-                    u_e,
-                    cos_t,
-                    fc_e,
-                    dfc_e,
-                    gamma,
-                    g_val,
-                    dg_dcos,
-                    alpha,
-                    exp_diff,
-                    ddiff_m,
-                    dzeta,
+                    e_bond = do("concatenate", [ra_h, rb_h], axis=0)
+                    e_env = do("concatenate", [rb_h, ra_h], axis=0)
+                    center = do("concatenate", [cen_h, cen_h], axis=0)
+                    bond_at = do("concatenate", [fir_h, sec_h], axis=0)
+                    env_at = do("concatenate", [sec_h, fir_h], axis=0)
+                    cos_t = do("concatenate", [cos_h, cos_h], axis=0)
+                    u_b = do("concatenate", [ua_h, ub_h], axis=0)
+                    u_e = do("concatenate", [ub_h, ua_h], axis=0)
+                    inv_rb = inv_r2_a[e_bond]
+                    inv_re = inv_r2_a[e_env]
+                    vec_b = do(
+                        "concatenate",
+                        [view.vectors[ea_h], view.vectors[eb_h]],
+                        axis=0,
+                    )
+                    vec_e = do(
+                        "concatenate",
+                        [view.vectors[eb_h], view.vectors[ea_h]],
+                        axis=0,
+                    )
+                    rb_s = r_2[e_bond]
+                    re_s = r_2[e_env]
+                    fc_e = fc2_a[e_env]
+                    dfc_e = dfc2_a[e_env] if with_derivatives else None
+                    sc = species[center]
+                    sb = species[bond_at]
+                    se = species[env_at]
+                    valid3 = rb_s > 0.0
+                    g_val, dg_dcos = _tersoff_angular(
+                        self.variant,
+                        params,
+                        sc,
+                        sb,
+                        se,
+                        cos_t,
+                        with_derivatives,
+                    )
+                    gamma = params["gamma3"][sc, sb, se]
+                    if has_alpha3:
+                        m_val = params["m3"][sc, sb, se]
+                        alpha = params["alpha3"][sc, sb, se]
+                        diff = rb_s - re_s
+                        is_cubic = m_val > 2.0
+                        diff_m = do("where", is_cubic, diff * diff * diff, diff)
+                        exp_diff = do("exp", alpha * diff_m)
+                        dzeta = fc_e * gamma * g_val * exp_diff
+                        ddiff_m = (
+                            do("where", is_cubic, 3.0 * diff * diff, 1.0)
+                            if with_derivatives
+                            else None
+                        )
+                    else:
+                        alpha = None
+                        exp_diff = None
+                        ddiff_m = None
+                        dzeta = fc_e * gamma * g_val
+                    zeta_a = segment_sum(dzeta, e_bond, int(r_2.shape[0]))
+                    if with_derivatives:
+                        tri_cache = (
+                            valid3,
+                            e_bond,
+                            center,
+                            bond_at,
+                            env_at,
+                            vec_b,
+                            vec_e,
+                            inv_rb,
+                            inv_re,
+                            u_b,
+                            u_e,
+                            cos_t,
+                            fc_e,
+                            dfc_e,
+                            gamma,
+                            g_val,
+                            dg_dcos,
+                            alpha,
+                            exp_diff,
+                            ddiff_m,
+                            dzeta,
+                            has_alpha3,
+                        )
+            else:
+                e_bond_raw = do("concatenate", [e_a, e_b], axis=0)
+                e_env_raw = do("concatenate", [e_b, e_a], axis=0)
+                center = do(
+                    "concatenate", [triplets.center, triplets.center], axis=0
+                )
+                bond_at = do(
+                    "concatenate", [triplets.first, triplets.second], axis=0
+                )
+                env_at = do(
+                    "concatenate", [triplets.second, triplets.first], axis=0
                 )
 
+                r_b = view.r[e_bond_raw]
+                r_e = view.r[e_env_raw]
+
+                sc = species[center]
+                sb = species[bond_at]
+                se = species[env_at]
+
+                R3 = params["R3"][sc, sb, se]
+                D3 = params["D3"][sc, sb, se]
+                cut3 = R3 + D3
+                in_b = inside2[e_bond_raw]
+                in_e = do("logical_and", r_e < cut3, r_e > 0.0)
+                valid3 = do("logical_and", in_b, in_e)
+                if triplets.mask is not None:
+                    m_cat = do(
+                        "concatenate", [triplets.mask, triplets.mask], axis=0
+                    )
+                    valid3 = do("logical_and", valid3, m_cat)
+
+                active3 = active_indices(valid3, keep_empty=True)
+                if active3 is not None:
+                    if int(active3.shape[0]) == 0:
+                        has_tri = False
+                    else:
+                        e_bond_raw = e_bond_raw[active3]
+                        e_env_raw = e_env_raw[active3]
+                        center = center[active3]
+                        bond_at = bond_at[active3]
+                        env_at = env_at[active3]
+                        r_b = r_b[active3]
+                        r_e = r_e[active3]
+                        sc = sc[active3]
+                        sb = sb[active3]
+                        se = se[active3]
+                        R3 = R3[active3]
+                        D3 = D3[active3]
+                        cut3 = cut3[active3]
+                        valid3 = valid3[active3]
+
+                if has_tri:
+                    vec_b = view.vectors[e_bond_raw]
+                    vec_e = view.vectors[e_env_raw]
+                    rb_s = do("where", valid3, r_b, 1.0)
+                    re_s = do("where", valid3, r_e, cut3 + 1.0)
+                    fc_e, dfc_e = fc_fn(re_s, R3, D3, with_derivatives)
+                    fc_e = do("where", valid3, fc_e, 0.0)
+                    if with_derivatives:
+                        dfc_e = do("where", valid3, dfc_e, 0.0)
+
+                    inv_rb = 1.0 / rb_s
+                    inv_re = 1.0 / re_s
+                    u_b = vec_b * inv_rb[:, None]
+                    u_e = vec_e * inv_re[:, None]
+                    cos_t = do("sum", u_b * u_e, axis=-1)
+
+                    g_val, dg_dcos = _tersoff_angular(
+                        self.variant,
+                        params,
+                        sc,
+                        sb,
+                        se,
+                        cos_t,
+                        with_derivatives,
+                    )
+
+                    gamma = params["gamma3"][sc, sb, se]
+                    if has_alpha3:
+                        m_val = params["m3"][sc, sb, se]
+                        alpha = params["alpha3"][sc, sb, se]
+                        diff = rb_s - re_s
+                        is_cubic = m_val > 2.0
+                        diff_m = do("where", is_cubic, diff * diff * diff, diff)
+                        exp_diff = do("exp", alpha * diff_m)
+                        dzeta = do(
+                            "where",
+                            valid3,
+                            fc_e * gamma * g_val * exp_diff,
+                            0.0,
+                        )
+                        ddiff_m = (
+                            do("where", is_cubic, 3.0 * diff * diff, 1.0)
+                            if with_derivatives
+                            else None
+                        )
+                    else:
+                        alpha = None
+                        exp_diff = None
+                        ddiff_m = None
+                        dzeta = do("where", valid3, fc_e * gamma * g_val, 0.0)
+                    e_bond = (
+                        remap2[e_bond_raw]
+                        if remap2 is not None
+                        else e_bond_raw
+                    )
+                    zeta_a = segment_sum(dzeta, e_bond, int(r_2.shape[0]))
+                    if with_derivatives:
+                        tri_cache = (
+                            valid3,
+                            e_bond,
+                            center,
+                            bond_at,
+                            env_at,
+                            vec_b,
+                            vec_e,
+                            inv_rb,
+                            inv_re,
+                            u_b,
+                            u_e,
+                            cos_t,
+                            fc_e,
+                            dfc_e,
+                            gamma,
+                            g_val,
+                            dg_dcos,
+                            alpha,
+                            exp_diff,
+                            ddiff_m,
+                            dzeta,
+                            has_alpha3,
+                        )
+
         # Bond order b_{ij}
-        beta = params["beta"][si, sj]
-        n_exp = params["n"][si, sj]
+        beta = params["beta"][si_2, sj_2]
+        n_exp = params["n"][si_2, sj_2]
         if self.variant == "mod":
-            p_pow = params["eta"][si, sj]
-            x = zeta
+            p_pow = params["eta"][si_2, sj_2]
+            x = zeta_a
             dx_dzeta = 1.0
         else:
             p_pow = n_exp
-            x = beta * zeta
+            x = beta * zeta_a
             dx_dzeta = beta
 
         pos_x = x > 0.0
@@ -568,19 +750,17 @@ class Tersoff(Potential[dict[str, Any]]):
         q_exp = -0.5 / n_exp
         b_ij = do("where", pos_x, one_p**q_exp, 1.0)
 
-        ters_e = fc2 * (fR + b_ij * fA)
+        ters_e = fc2_a * (fR + b_ij * fA)
         if self.variant == "zbl":
             zbl_e, dzbl_dr = _zbl_raw(
-                r_safe,
-                params["zbl_pref"][si, sj],
-                params["zbl_inva"][si, sj],
+                r_2,
+                params["zbl_pref"][si_2, sj_2],
+                params["zbl_inva"][si_2, sj_2],
                 with_derivatives,
             )
-            af = params["zbl_scale"][si, sj]
-            rc_z = params["zbl_cut"][si, sj]
-            # Stable sigmoid 1 / (1 + exp(-af*(r - rc_z)))
-            arg_f = af * (r_safe - rc_z)
-            # Clamp exponent to avoid overflow on large distances.
+            af = params["zbl_scale"][si_2, sj_2]
+            rc_z = params["zbl_cut"][si_2, sj_2]
+            arg_f = af * (r_2 - rc_z)
             arg_c = do(
                 "where",
                 arg_f < -60.0,
@@ -596,17 +776,17 @@ class Tersoff(Potential[dict[str, Any]]):
             af = None
             pair_e = ters_e
 
-        pair_e = do("where", inside2, pair_e, 0.0)
-        energies = 0.5 * view.to_atoms(pair_e)
+        if act2 is not None:
+            energies = 0.5 * segment_sum(pair_e, view.centre[act2], n_atoms)
+        else:
+            pair_e = do("where", inside2, pair_e, 0.0)
+            energies = 0.5 * view.to_atoms(pair_e)
         if not with_derivatives:
             return energies, view, None, None, None
 
-        # Pair derivative d(0.5 * pair_e) / dr_ij (view.forces uses dV/dr / r,
-        # where total energy is 0.5 * sum_{directed} V_{ij}, so pair_coeff
-        # corresponds to V_{ij} directly).
         dfR = -lam1 * fR
         dfA = -lam2 * fA
-        dters_dr = dfc2 * (fR + b_ij * fA) + fc2 * (dfR + b_ij * dfA)
+        dters_dr = dfc2_a * (fR + b_ij * fA) + fc2_a * (dfR + b_ij * dfA)
         if self.variant == "zbl":
             assert (
                 f_fermi is not None
@@ -620,28 +800,35 @@ class Tersoff(Potential[dict[str, Any]]):
                 + f_fermi * dters_dr
                 + df_fermi * (ters_e - zbl_e)
             )
-            dE_db = 0.5 * f_fermi * fc2 * fA
+            dE_db = 0.5 * f_fermi * fc2_a * fA
         else:
             dpair_dr = dters_dr
-            dE_db = 0.5 * fc2 * fA
+            dE_db = 0.5 * fc2_a * fA
 
-        pair_coeff = do("where", inside2, dpair_dr / r_safe, 0.0)
+        if act2 is not None:
+            assert inv_r2_a is not None
+            pair_coeff = segment_sum(dpair_dr * inv_r2_a, act2, n_edges)
+        else:
+            pair_coeff = do("where", inside2, dpair_dr / r_safe, 0.0)
 
         if tri_cache is None:
             return energies, view, pair_coeff, None, None
 
-        # Chain rule: dE / dzeta_{ij}
         db_dx = do(
             "where",
             pos_x,
             q_exp * p_pow * (xp / x_safe) * (b_ij / one_p),
             0.0,
         )
-        dE_dzeta = do("where", inside2, dE_db * db_dx * dx_dzeta, 0.0)
-        f3, v3_atom = _tersoff_zeta_forces(
-            dE_dzeta, tri_cache, n_atoms, with_stress
+        dE_dzeta = (
+            dE_db * db_dx * dx_dzeta
+            if act2 is not None
+            else do("where", inside2, dE_db * db_dx * dx_dzeta, 0.0)
         )
-        return energies, view, pair_coeff, f3, v3_atom
+        f3, v3 = _tersoff_zeta_forces(
+            dE_dzeta, tri_cache, n_atoms, with_stress, system
+        )
+        return energies, view, pair_coeff, f3, v3
 
     def per_atom_energy(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
@@ -688,6 +875,6 @@ class Tersoff(Potential[dict[str, Any]]):
         if "stress" in want:
             virial = view.virial(pair_coeff, system)
             if v3_atom is not None:
-                virial = virial + graph_sum(v3_atom, system)
+                virial = virial + v3_atom
             out["stress"] = virial / graph_volume(system)[:, None, None]
         return out

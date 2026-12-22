@@ -102,6 +102,7 @@ class PotentialBase(abc.ABC):
     supports_charges: bool = False
     capabilities: Capabilities = Capabilities()
     _auto_jit: ClassVar[bool] = True
+    _backend_agnostic: ClassVar[bool] = False
 
     def __init__(
         self,

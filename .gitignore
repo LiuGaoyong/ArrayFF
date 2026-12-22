@@ -2,6 +2,8 @@ test.*
 **tmp**/
 **/.DS_Store
 **/plan.md
+.agents/
+.xi-cursor/
 kim.log
 log.lammps
 tutorial/0-Diffusion-tfMC/tfMC_zh.ipynb

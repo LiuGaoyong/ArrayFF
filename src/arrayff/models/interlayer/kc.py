@@ -23,9 +23,19 @@ from arrayff.models.interlayer.normals import (
     taper_terms,
 )
 from arrayff.neighbors.container import Neighbors
-from arrayff.neighbors.pairs import pair_view
+from arrayff.neighbors.pairs import half_edge_table, pair_view
 
 __all__ = ["KolmogorovCrespi"]
+
+
+def _kc_half_table(system: System, pairs: Any, is_sym: bool) -> Any:
+    if (
+        not is_sym
+        or type(system.positions) is not np.ndarray
+        or system.positions.dtype != np.float64
+    ):
+        return None
+    return half_edge_table(pairs)
 
 
 class KolmogorovCrespi(_InterlayerPotential):
@@ -131,6 +141,10 @@ class KolmogorovCrespi(_InterlayerPotential):
                 A[i, j] = e.A * MEV_TO_EV
                 S[i, j] = e.S
 
+        is_sym = all(
+            np.allclose(arr, arr.T, rtol=0.0, atol=0.0)
+            for arr in (z0, C0, C2, C4, C, delta, lam, A, S)
+        )
         return {
             "z0": self._to_backend(z0),
             "C0": self._to_backend(C0),
@@ -141,6 +155,7 @@ class KolmogorovCrespi(_InterlayerPotential):
             "lam": self._to_backend(lam),
             "A": self._to_backend(A),
             "S": self._to_backend(S),
+            "is_sym": is_sym,
         }
 
     def _kc_terms(
@@ -163,11 +178,16 @@ class KolmogorovCrespi(_InterlayerPotential):
         normal_pairs = extras.get(
             "normal_pairs", params.get("normal_pairs", nbrs.pairs)
         )
-        view = pair_view(system, inter_pairs)
+        half_tbl = _kc_half_table(
+            system, inter_pairs, bool(params.get("is_sym", False))
+        )
+        is_half = half_tbl is not None
+        use_pairs = half_tbl if is_half else inter_pairs
+        view = pair_view(system, use_pairs)
         n_atoms = int(system.positions.shape[0])
-        assert isinstance(inter_pairs, NeighborEdgeList)
-        src = inter_pairs.source
-        tgt = inter_pairs.target
+        assert isinstance(use_pairs, NeighborEdgeList)
+        src = use_pairs.source
+        tgt = use_pairs.target
         si = species[src]
         sj = species[tgt]
 
@@ -192,7 +212,7 @@ class KolmogorovCrespi(_InterlayerPotential):
         if self.mode == "full":
             normal_vec = (
                 pair_view(system, normal_pairs).vectors
-                if normal_pairs is not inter_pairs
+                if normal_pairs is not use_pairs
                 else vec
             )
             nb_edges = extras.get("nb_edges", params.get("nb_edges"))
@@ -298,12 +318,18 @@ class KolmogorovCrespi(_InterlayerPotential):
                 v_raw = v_raw + S * A * (zrc2 * zrc2 * zrc2)
 
         v_pair = do("where", inside, tap * v_raw, 0.0)
-        energies = 0.5 * segment_sum(v_pair, src, n_atoms)
+        if is_half:
+            half_e = 0.5 * v_pair
+            energies = segment_sum(half_e, src, n_atoms) + segment_sum(
+                half_e, tgt, n_atoms
+            )
+        else:
+            energies = 0.5 * segment_sum(v_pair, src, n_atoms)
         if not with_derivatives:
             return energies, None, None, view
 
-        # Directed edge carries 0.5 * v_pair.
-        # Differentiate w.r.t. r, rho2_i, rho2_j:
+        # Differentiate w.r.t. r, rho2_i, rho2_j (factor 1.0 on half-edges,
+        # 0.5 on full directed edges).
         dfi_drho2 = (
             ex_i * ((C2 - C0) + (2.0 * C4 - C2) * xi - C4 * xi * xi) * inv_d2
         )
@@ -311,10 +337,11 @@ class KolmogorovCrespi(_InterlayerPotential):
             ex_j * ((C2 - C0) + (2.0 * C4 - C2) * xj - C4 * xj * xj) * inv_d2
         )
 
+        w_pair = 1.0 if is_half else 0.5
         dv_dr = S * (-lam * rep + 6.0 * A * zr6 * inv_r)
-        dE_dr = 0.5 * (dtap * v_raw + tap * dv_dr)
-        w_rho_i = 0.5 * tap * S * exp_r * dfi_drho2
-        w_rho_j = 0.5 * tap * S * exp_r * dfj_drho2
+        dE_dr = w_pair * (dtap * v_raw + tap * dv_dr)
+        w_rho_i = w_pair * tap * S * exp_r * dfi_drho2
+        w_rho_j = w_pair * tap * S * exp_r * dfj_drho2
 
         # d(rho2_i)/d(vec) = 2*(vec - dot_i * n_i)
         # d(rho2_i)/d(n_i) = -2*dot_i * vec
@@ -328,11 +355,19 @@ class KolmogorovCrespi(_InterlayerPotential):
         forces = segment_sum(g_vec, src, n_atoms) - segment_sum(
             g_vec, tgt, n_atoms
         )
-        virial_atom = None
+        virial = None
         if with_stress:
-            virial_atom = segment_sum(
-                vec[:, :, None] * g_vec[:, None, :], src, n_atoms
-            )
+            if system.n_graphs == 1:
+                virial = do(
+                    "reshape", do("einsum", "ei,ej->ij", vec, g_vec), (1, 3, 3)
+                )
+            else:
+                virial = graph_sum(
+                    segment_sum(
+                        vec[:, :, None] * g_vec[:, None, :], src, n_atoms
+                    ),
+                    system,
+                )
 
         if self.mode == "full" and n_cache is not None:
             gn_i = do(
@@ -359,10 +394,14 @@ class KolmogorovCrespi(_InterlayerPotential):
                 with_stress=with_stress,
             )
             forces = forces + f_n
-            if with_stress and virial_atom is not None and v_n is not None:
-                virial_atom = virial_atom + v_n
+            if with_stress and virial is not None and v_n is not None:
+                virial = virial + (
+                    do("reshape", do("sum", v_n, axis=0), (1, 3, 3))
+                    if system.n_graphs == 1
+                    else graph_sum(v_n, system)
+                )
 
-        return energies, forces, virial_atom, view
+        return energies, forces, virial, view
 
     def per_atom_energy(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
@@ -395,7 +434,8 @@ class KolmogorovCrespi(_InterlayerPotential):
         if "forces" in want:
             out["forces"] = forces
         if "stress" in want:
-            virial = graph_sum(virial_atom, system)
-            virial = 0.5 * (virial + do("swapaxes", virial, -1, -2))
+            virial = 0.5 * (
+                virial_atom + do("swapaxes", virial_atom, -1, -2)
+            )
             out["stress"] = virial / graph_volume(system)[:, None, None]
         return out

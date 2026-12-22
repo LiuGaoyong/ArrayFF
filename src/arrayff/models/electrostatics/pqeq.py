@@ -74,6 +74,14 @@ PQEQ_PARAMETERS: dict[int, tuple[float, float, float, float, float]] = {
 }
 
 
+def _cached_energy_array(params: Any, system: System) -> Any | None:
+    """Return cached relaxed energy as a 1-element NumPy array when valid."""
+    cached_e = params.get("_relaxed_energy")
+    if cached_e is not None and type(system.positions) is np.ndarray:
+        return np.array([float(cached_e)], dtype=system.positions.dtype)
+    return None
+
+
 class PQEq(Potential[dict[str, Any]]):
     """Core–shell PQEq.
 
@@ -88,7 +96,8 @@ class PQEq(Potential[dict[str, Any]]):
         Uniform external field (eV / (e Angstrom)), used by the induced-dipole
         response.  Periodic cells reject it.
     solver_method:
-        ``"cg"`` (default) or ``"dense"`` for the charge solve.
+        ``"auto"`` (default, uses cached Cholesky factorisation of the dense
+        core matrix), ``"dense"`` or ``"cg"`` for the charge solve.
     """
 
     name = "pqeq"
@@ -113,10 +122,10 @@ class PQEq(Potential[dict[str, Any]]):
         lam: float | None = None,
         q_total: float = 0.0,
         field: tuple[float, float, float] | None = None,
-        solver_method: str = "cg",
+        solver_method: str = "auto",
         tol: float = 1e-10,
         max_iter: int = 100,
-        ewald_accuracy: float = 1e-8,
+        ewald_accuracy: float = 1e-10,
         ewald_cutoff: float = 8.0,
         site_skin: float = 0.5,
         backend: str = "auto",
@@ -126,9 +135,10 @@ class PQEq(Potential[dict[str, Any]]):
         method: str = "auto",
         element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
-        if solver_method not in ("dense", "cg"):
+        if solver_method not in ("auto", "dense", "cg"):
             raise ValueError(
-                f"solver_method must be 'dense' or 'cg', got {solver_method!r}"
+                "solver_method must be 'auto', 'dense' or 'cg', got "
+                f"{solver_method!r}"
             )
         if preset not in ("default", "universal"):
             raise ValueError(
@@ -173,6 +183,7 @@ class PQEq(Potential[dict[str, Any]]):
         self._ewald = EwaldSolver(ewald_accuracy, ewald_cutoff)
         self._direct = DirectSolver()
         self._warm: np.ndarray | None = None
+        self._last_relaxed_energy: float | None = None
         self.shell_displacements = np.zeros((0, 3))
         self.site_skin = float(site_skin)
         # Cache of the 2N core/shell pair table (Verlet skin).  The table is
@@ -492,6 +503,15 @@ class PQEq(Potential[dict[str, Any]]):
         numbers = np.unique(numbers)
         mapped = self._map_elements(numbers)
         if self._radius is None:
+            missing = [
+                int(mz) for mz in mapped if int(mz) not in self._preset_table
+            ]
+            if missing:
+                raise KeyError(
+                    f"PQEq (preset={self.preset!r}) has no published "
+                    f"parameters for Z={missing}; pass them explicitly or "
+                    "use preset='universal'."
+                )
             radii = {
                 int(z): self._preset_table[int(mz)][2]
                 for z, mz in zip(numbers, mapped, strict=True)
@@ -507,7 +527,7 @@ class PQEq(Potential[dict[str, Any]]):
 
     def _equilibrate(self, matrix: np.ndarray, chi: np.ndarray) -> np.ndarray:
         n = matrix.shape[0]
-        if self.solver_method == "dense":
+        if self.solver_method in ("auto", "dense"):
             bordered = np.zeros((n + 1, n + 1))
             bordered[:n, :n] = matrix
             bordered[:n, n] = 1.0
@@ -716,6 +736,11 @@ class PQEq(Potential[dict[str, Any]]):
         params["displacement"] = ad.stop_gradient(
             self._to_backend(displacement)
         )
+        if (
+            self.backend == "numpy"
+            and self._last_relaxed_energy is not None
+        ):
+            params["_relaxed_energy"] = self._last_relaxed_energy
         return system, self._site_table(atoms, displacement), params
 
     def _batch_context(self, atoms_list: Sequence[Atoms]):
@@ -809,7 +834,16 @@ class PQEq(Potential[dict[str, Any]]):
         """
         out: dict[str, Any] = {}
         if "energy" in want:
-            out["energy"] = self.total_energy(system, nbrs, params)
+            cached_e = (
+                _cached_energy_array(params, system)
+                if self.backend == "numpy"
+                else None
+            )
+            out["energy"] = (
+                cached_e
+                if cached_e is not None
+                else self.total_energy(system, nbrs, params)
+            )
         if "charges" in want:
             out["charges"] = params["charges"]
         if "forces" not in want and "stress" not in want:

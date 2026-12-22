@@ -5,7 +5,8 @@ from __future__ import annotations
 import dataclasses as dc
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from typing import Any, Protocol, runtime_checkable
+from types import TracebackType
+from typing import Any, Protocol, Self, runtime_checkable
 
 from arrayff.parallel.runtime import ray_wait_ready, require_ray
 
@@ -17,6 +18,8 @@ __all__ = [
     "StatelessRayPool",
     "WorkerCacheMixin",
 ]
+
+_MISSING = object()
 
 
 class _CacheSentinelType:
@@ -54,6 +57,14 @@ class MethodCacheSpec:
     latest_slots: Mapping[int, str] = dc.field(default_factory=dict)
     lru_slots: Mapping[int, tuple[str, int]] = dc.field(default_factory=dict)
     affinity_arg: int | None = None
+
+    def __post_init__(self) -> None:
+        overlap = set(self.latest_slots).intersection(self.lru_slots)
+        if overlap:
+            raise ValueError(
+                f"Argument indices cannot appear in both latest_slots and "
+                f"lru_slots: {sorted(overlap)}"
+            )
 
 
 class WorkerCacheMixin:
@@ -161,7 +172,7 @@ class _DriverSlotMirror:
 
     def has_key(self, spec: MethodCacheSpec, idx: int, key: Any) -> bool:
         if idx in spec.latest_slots:
-            return self.latest.get(spec.latest_slots[idx]) == key
+            return self.latest.get(spec.latest_slots[idx], _MISSING) == key
         if idx in spec.lru_slots:
             slot, _ = spec.lru_slots[idx]
             lru = self.lru.get(slot)
@@ -181,7 +192,7 @@ class _DriverSlotMirror:
             if idx >= len(out) or idx not in cache_keys:
                 continue
             key = cache_keys[idx]
-            if self.latest.get(slot) == key:
+            if self.latest.get(slot, _MISSING) == key:
                 out[idx] = CACHE_SENTINEL
             else:
                 self.latest[slot] = key
@@ -220,10 +231,23 @@ class RayActorPool:
         self._cache_specs = dict(method_cache_specs or {})
         self._actors: list[Any] = [actor_factory(i) for i in range(n)]
         self._inflight_per_actor: list[int] = [0] * n
+        self._generations: list[int] = [0] * n
         self._mirrors: list[_DriverSlotMirror] = [
             _DriverSlotMirror() for _ in range(n)
         ]
-        self._pending: dict[Any, int] = {}
+        self._pending: dict[Any, tuple[int, int]] = {}
+        self._closed = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     @property
     def size(self) -> int:
@@ -235,6 +259,8 @@ class RayActorPool:
 
     @property
     def has_idle(self) -> bool:
+        if self._closed:
+            return False
         return any(c < self._max_per_actor for c in self._inflight_per_actor)
 
     @property
@@ -269,13 +295,16 @@ class RayActorPool:
                     return i
         return best[0]
 
-    def _respawn(self, slot: int) -> None:
+    def _respawn(self, slot: int, expected_gen: int | None = None) -> None:
+        if expected_gen is not None and self._generations[slot] != expected_gen:
+            return
         ray = require_ray()
         try:
             ray.kill(self._actors[slot], no_restart=True)
         except Exception:
             pass
         self._actors[slot] = self._actor_factory(slot)
+        self._generations[slot] += 1
         self._mirrors[slot].reset()
         self._inflight_per_actor[slot] = 0
 
@@ -286,6 +315,8 @@ class RayActorPool:
         cache_keys: Mapping[int, Any] | None = None,
         **kwargs: Any,
     ) -> Any:
+        if self._closed:
+            raise RuntimeError("RayActorPool is closed.")
         spec = self._cache_specs.get(method)
         slot = self._pick_slot(spec, cache_keys)
         call_args = self._mirrors[slot].prepare_args(args, spec, cache_keys)
@@ -296,12 +327,13 @@ class RayActorPool:
             *call_args, **call_kwargs
         )
         self._inflight_per_actor[slot] += 1
-        self._pending[ref] = slot
+        self._pending[ref] = (slot, self._generations[slot])
         return ref
 
     def wait_batch(
         self, *, max_returns: int = 16, timeout: float | None = None
     ) -> list[tuple[Any, Any]]:
+        """Wait for up to ``max_returns`` tasks; errors give ``(ref, exc)``."""
         if not self._pending:
             return []
         ray = require_ray()
@@ -311,24 +343,26 @@ class RayActorPool:
             list(self._pending.keys()),
             max_returns=max_returns,
             timeout=timeout,
+            fetch_local=False,
         )
         if not done:
             return []
-        slots_done = [self._pending.pop(ref) for ref in done]
-        for slot in slots_done:
-            self._inflight_per_actor[slot] = max(
-                0, self._inflight_per_actor[slot] - 1
-            )
+        entries = [self._pending.pop(ref) for ref in done]
+        for slot, gen in entries:
+            if gen == self._generations[slot]:
+                self._inflight_per_actor[slot] = max(
+                    0, self._inflight_per_actor[slot] - 1
+                )
         try:
             values = ray.get(done)
             return list(zip(done, values, strict=True))
         except Exception:
             out: list[tuple[Any, Any]] = []
-            for ref, slot in zip(done, slots_done, strict=True):
+            for ref, (slot, gen) in zip(done, entries, strict=True):
                 try:
                     out.append((ref, ray.get(ref)))
                 except RayActorError as exc:
-                    self._respawn(slot)
+                    self._respawn(slot, expected_gen=gen)
                     out.append((ref, exc))
                 except Exception as exc:
                     out.append((ref, exc))
@@ -342,14 +376,25 @@ class RayActorPool:
 
     def run_one(self, method: str, *args: Any, **kwargs: Any) -> Any:
         ray = require_ray()
+        from ray.exceptions import RayActorError  # type: ignore[import]
+
         ref = self.submit(method, *args, **kwargs)
-        slot = self._pending.pop(ref)
-        self._inflight_per_actor[slot] = max(
-            0, self._inflight_per_actor[slot] - 1
-        )
-        return ray.get(ref)
+        slot, gen = self._pending.pop(ref)
+        try:
+            return ray.get(ref)
+        except RayActorError:
+            self._respawn(slot, expected_gen=gen)
+            raise
+        finally:
+            if gen == self._generations[slot]:
+                self._inflight_per_actor[slot] = max(
+                    0, self._inflight_per_actor[slot] - 1
+                )
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         ray = require_ray()
         self._pending.clear()
         for actor in self._actors:
@@ -358,6 +403,9 @@ class RayActorPool:
             except Exception:
                 pass
         self._actors.clear()
+        self._inflight_per_actor = [0] * self._size
+        for m in self._mirrors:
+            m.reset()
 
 
 class StatelessRayPool:
@@ -372,6 +420,18 @@ class StatelessRayPool:
         self._task_map = dict(task_map)
         self._size = max(1, int(size))
         self._pending: set[Any] = set()
+        self._closed = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
 
     @property
     def size(self) -> int:
@@ -383,7 +443,7 @@ class StatelessRayPool:
 
     @property
     def has_idle(self) -> bool:
-        return len(self._pending) < self._size
+        return (not self._closed) and (len(self._pending) < self._size)
 
     def submit(
         self,
@@ -393,6 +453,8 @@ class StatelessRayPool:
         **kwargs: Any,
     ) -> Any:
         del cache_keys
+        if self._closed:
+            raise RuntimeError("StatelessRayPool is closed.")
         if method not in self._task_map:
             raise KeyError(f"Unknown stateless task {method!r}")
         ref = self._task_map[method].remote(*args, **kwargs)
@@ -402,11 +464,15 @@ class StatelessRayPool:
     def wait_batch(
         self, *, max_returns: int = 16, timeout: float | None = None
     ) -> list[tuple[Any, Any]]:
+        """Wait for up to ``max_returns`` tasks; errors give ``(ref, exc)``."""
         if not self._pending:
             return []
         ray = require_ray()
         done, _ = ray_wait_ready(
-            list(self._pending), max_returns=max_returns, timeout=timeout
+            list(self._pending),
+            max_returns=max_returns,
+            timeout=timeout,
+            fetch_local=False,
         )
         if not done:
             return []
@@ -437,4 +503,14 @@ class StatelessRayPool:
         return ray.get(ref)
 
     def close(self) -> None:
-        self._pending.clear()
+        if self._closed:
+            return
+        self._closed = True
+        if self._pending:
+            ray = require_ray()
+            for ref in list(self._pending):
+                try:
+                    ray.cancel(ref, force=False)
+                except Exception:
+                    pass
+            self._pending.clear()

@@ -14,11 +14,13 @@ import os
 import pickle
 import sys
 import tempfile
+import threading
 import uuid
 import weakref
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from types import TracebackType
-from typing import Any
+from typing import Any, Self
 
 from arrayff.parallel.runtime import (
     compute_worker_slots,
@@ -27,7 +29,11 @@ from arrayff.parallel.runtime import (
     require_joblib,
     require_ray,
 )
-from arrayff.parallel.threads import limit_threads, thread_limit_context
+from arrayff.parallel.threads import (
+    _acquire_process_thread_limit,
+    _release_process_thread_limit,
+    limit_threads,
+)
 
 __all__ = [
     "EXECUTOR_BACKENDS",
@@ -51,8 +57,35 @@ EXECUTOR_BACKENDS: tuple[str, ...] = (
     "ray",
 )
 
+_VALID_RETURN_WHEN = ("FIRST_COMPLETED", "ALL_COMPLETED")
+_MAX_AUTO_CHUNKSIZE = 64
+_FALLBACK_CACHE_LIMIT = 256
+
 _WORKER_SHARED_STATE: Any = None
+_WORKER_FN: Callable[..., Any] | None = None
+_JOBLIB_CACHE_LOCK = threading.Lock()
 _JOBLIB_FILE_CACHE: dict[str, Any] = {}
+
+
+def _resolve_nworkers(nworkers: int | None) -> int:
+    if nworkers is None or int(nworkers) <= 0:
+        return max(1, os.cpu_count() or 1)
+    return int(nworkers)
+
+
+def _auto_chunksize(n_items: int, n_workers: int, chunksize: int | None) -> int:
+    if chunksize is not None:
+        return max(1, int(chunksize))
+    return min(_MAX_AUTO_CHUNKSIZE, max(1, n_items // max(1, n_workers * 4)))
+
+
+def _validate_return_when(return_when: str) -> str:
+    if return_when not in _VALID_RETURN_WHEN:
+        raise ValueError(
+            f"Unknown return_when={return_when!r}; expected one of "
+            f"{_VALID_RETURN_WHEN}."
+        )
+    return return_when
 
 
 def get_worker_state() -> Any:
@@ -72,10 +105,12 @@ def _process_worker_init(
     shared_state: Any,
     user_init: Callable[..., Any] | None,
     user_initargs: tuple[Any, ...],
+    worker_fn: Callable[..., Any] | None = None,
 ) -> None:
-    global _WORKER_SHARED_STATE
+    global _WORKER_SHARED_STATE, _WORKER_FN
     limit_threads(worker_threads, overwrite=True)
     _WORKER_SHARED_STATE = shared_state
+    _WORKER_FN = worker_fn
     if user_init is not None:
         user_init(*user_initargs)
 
@@ -84,6 +119,18 @@ def _invoke_with_shared_state(
     fn: Callable[..., Any], item: Any
 ) -> Any:
     return fn(item, _WORKER_SHARED_STATE)
+
+
+def _invoke_bound_shared(item: Any) -> Any:
+    assert _WORKER_FN is not None
+    return _WORKER_FN(item, _WORKER_SHARED_STATE)
+
+
+def _invoke_shared_chunk(
+    fn: Callable[..., Any], chunk: list[Any]
+) -> list[Any]:
+    state = _WORKER_SHARED_STATE
+    return [fn(item, state) for item in chunk]
 
 
 def _joblib_run_item(
@@ -96,13 +143,24 @@ def _joblib_run_item(
     limit_threads(worker_threads, overwrite=True)
     if state_run_id is None or state_path is None:
         return fn(item)
-    state = _JOBLIB_FILE_CACHE.get(state_run_id)
+    with _JOBLIB_CACHE_LOCK:
+        state = _JOBLIB_FILE_CACHE.get(state_run_id)
     if state is None:
         with open(state_path, "rb") as fh:
-            state = pickle.load(fh)
-        _JOBLIB_FILE_CACHE.clear()
-        _JOBLIB_FILE_CACHE[state_run_id] = state
+            loaded = pickle.load(fh)
+        with _JOBLIB_CACHE_LOCK:
+            _JOBLIB_FILE_CACHE.clear()
+            _JOBLIB_FILE_CACHE[state_run_id] = loaded
+            state = loaded
     return fn(item, state)
+
+
+def _joblib_run_item_inmem(
+    fn: Callable[..., Any],
+    item: Any,
+    shared_state: Any,
+) -> Any:
+    return fn(item, shared_state)
 
 
 def _joblib_call(
@@ -214,12 +272,13 @@ class ParallelExecutor(abc.ABC):
         timeout: float | None = None,
     ) -> tuple[list[Any], list[Any]]:
         """Return up to ``max_returns`` completed futures and remaining ones."""
+        limit = max(1, int(max_returns))
         done, pending = self.wait(
             futures, return_when="FIRST_COMPLETED", timeout=timeout
         )
-        if len(done) > max_returns:
-            extra = done[max_returns:]
-            done = done[:max_returns]
+        if len(done) > limit:
+            extra = done[limit:]
+            done = done[:limit]
             pending = extra + pending
         return done, pending
 
@@ -242,7 +301,7 @@ class ParallelExecutor(abc.ABC):
     def shutdown(self, wait: bool = True) -> None:
         """Release underlying worker resources."""
 
-    def __enter__(self) -> ParallelExecutor:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(
@@ -280,6 +339,7 @@ class SerialExecutor(ParallelExecutor):
         timeout: float | None = None,
     ) -> tuple[list[Any], list[Any]]:
         del timeout
+        _validate_return_when(return_when)
         futs = list(futures)
         if not futs:
             return [], []
@@ -287,6 +347,10 @@ class SerialExecutor(ParallelExecutor):
             for f in futs:
                 f._run()
             return futs, []
+        already = [f for f in futs if f.done()]
+        if already:
+            pending = [f for f in futs if not f.done()]
+            return already, pending
         first = futs[0]
         first._run()
         return [first], futs[1:]
@@ -298,8 +362,13 @@ class SerialExecutor(ParallelExecutor):
         max_returns: int = 16,
         timeout: float | None = None,
     ) -> tuple[list[Any], list[Any]]:
-        del max_returns, timeout
-        return self.wait(futures, return_when="FIRST_COMPLETED")
+        del timeout
+        limit = max(1, int(max_returns))
+        done, pending = self.wait(futures, return_when="FIRST_COMPLETED")
+        if len(done) > limit:
+            pending = done[limit:] + pending
+            done = done[:limit]
+        return done, pending
 
     def map(
         self,
@@ -316,7 +385,12 @@ class SerialExecutor(ParallelExecutor):
 
 
 class ThreadExecutor(ParallelExecutor):
-    """Thread-pool executor suited to GIL-releasing C/C++/I/O workloads."""
+    """Thread-pool executor suited to GIL-releasing C/C++/I/O workloads.
+
+    Applies ``thread_limit`` once across the executor's lifetime via a
+    reference-counted process guard rather than per-task ``threadpoolctl``
+    scanning, avoiding both per-task overhead and concurrent BLAS limit races.
+    """
 
     def __init__(
         self,
@@ -324,9 +398,24 @@ class ThreadExecutor(ParallelExecutor):
         *,
         thread_limit: int | None = 1,
     ) -> None:
-        self._nworkers = max(1, int(nworkers or os.cpu_count() or 1))
-        self._thread_limit = thread_limit
-        self._pool = cf.ThreadPoolExecutor(max_workers=self._nworkers)
+        self._nworkers = _resolve_nworkers(nworkers)
+        self._thread_limit = (
+            None if thread_limit is None else max(1, int(thread_limit))
+        )
+        self._limit_held = False
+        if self._thread_limit is not None:
+            _acquire_process_thread_limit(self._thread_limit)
+            self._limit_held = True
+        try:
+            self._pool = cf.ThreadPoolExecutor(max_workers=self._nworkers)
+        except Exception:
+            self._release_limit()
+            raise
+
+    def _release_limit(self) -> None:
+        if self._limit_held and self._thread_limit is not None:
+            self._limit_held = False
+            _release_process_thread_limit(self._thread_limit)
 
     @property
     def nworkers(self) -> int:
@@ -335,15 +424,7 @@ class ThreadExecutor(ParallelExecutor):
     def submit(
         self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
     ) -> cf.Future[Any]:
-        if self._thread_limit is None:
-            return self._pool.submit(fn, *args, **kwargs)
-        limit = self._thread_limit
-
-        def _wrapped() -> Any:
-            with thread_limit_context(limit):
-                return fn(*args, **kwargs)
-
-        return self._pool.submit(_wrapped)
+        return self._pool.submit(fn, *args, **kwargs)
 
     def get(self, future: Any) -> Any:
         return future.result()
@@ -358,6 +439,7 @@ class ThreadExecutor(ParallelExecutor):
         return_when: str = "FIRST_COMPLETED",
         timeout: float | None = None,
     ) -> tuple[list[Any], list[Any]]:
+        _validate_return_when(return_when)
         futs = list(futures)
         if not futs:
             return [], []
@@ -382,13 +464,19 @@ class ThreadExecutor(ParallelExecutor):
         items = list(iterable)
         if not items:
             return []
-        if self._thread_limit is not None:
-            with thread_limit_context(self._thread_limit):
-                return list(self._pool.map(fn, items))
         return list(self._pool.map(fn, items))
 
     def shutdown(self, wait: bool = True) -> None:
-        self._pool.shutdown(wait=wait)
+        try:
+            self._pool.shutdown(wait=wait)
+        finally:
+            self._release_limit()
+
+    def __del__(self) -> None:
+        try:
+            self._release_limit()
+        except Exception:
+            pass
 
 
 class ProcessExecutor(ParallelExecutor):
@@ -403,9 +491,11 @@ class ProcessExecutor(ParallelExecutor):
         initializer: Callable[..., Any] | None = None,
         initargs: tuple[Any, ...] = (),
         mp_context: str | None = None,
+        _worker_fn: Callable[..., Any] | None = None,
     ) -> None:
-        self._nworkers = max(1, int(nworkers or os.cpu_count() or 1))
+        self._nworkers = _resolve_nworkers(nworkers)
         self._worker_threads = max(1, int(worker_threads))
+        self._bound_fn = _worker_fn
         ctx_name = mp_context or _default_mp_context_name()
         ctx = mp.get_context(ctx_name)
         self._pool = cf.ProcessPoolExecutor(
@@ -417,6 +507,7 @@ class ProcessExecutor(ParallelExecutor):
                 shared_state,
                 initializer,
                 tuple(initargs),
+                _worker_fn,
             ),
         )
 
@@ -442,6 +533,7 @@ class ProcessExecutor(ParallelExecutor):
         return_when: str = "FIRST_COMPLETED",
         timeout: float | None = None,
     ) -> tuple[list[Any], list[Any]]:
+        _validate_return_when(return_when)
         futs = list(futures)
         if not futs:
             return [], []
@@ -465,19 +557,45 @@ class ProcessExecutor(ParallelExecutor):
         items = list(iterable)
         if not items:
             return []
-        cs = (
-            max(1, len(items) // (self._nworkers * 4))
-            if chunksize is None
-            else max(1, int(chunksize))
-        )
+        cs = _auto_chunksize(len(items), self._nworkers, chunksize)
         return list(self._pool.map(fn, items, chunksize=cs))
+
+    def map_shared(
+        self,
+        fn: Callable[..., Any],
+        iterable: Iterable[Any],
+        *,
+        chunksize: int | None = None,
+    ) -> list[Any]:
+        """Map ``fn(item, shared_state)`` without pickling ``fn`` per item."""
+        items = list(iterable)
+        if not items:
+            return []
+        cs = _auto_chunksize(len(items), self._nworkers, chunksize)
+        if self._bound_fn is fn:
+            return list(
+                self._pool.map(_invoke_bound_shared, items, chunksize=cs)
+            )
+        chunks = [items[i : i + cs] for i in range(0, len(items), cs)]
+        nested = self._pool.map(
+            _invoke_shared_chunk, [fn] * len(chunks), chunks, chunksize=1
+        )
+        out: list[Any] = []
+        for part in nested:
+            out.extend(part)
+        return out
 
     def shutdown(self, wait: bool = True) -> None:
         self._pool.shutdown(wait=wait)
 
 
 class JoblibExecutor(ParallelExecutor):
-    """Joblib-backed executor with optional file-cached read-only state."""
+    """Joblib-backed executor with real concurrent futures and cached state.
+
+    Uses a reusable ``loky`` process pool (or ``ThreadPoolExecutor`` when
+    ``prefer="threads"`` / ``backend="threading"``) for ``submit`` / ``wait``
+    and keeps a reusable ``joblib.Parallel`` context across ``map`` calls.
+    """
 
     def __init__(
         self,
@@ -488,10 +606,36 @@ class JoblibExecutor(ParallelExecutor):
         backend: str = "loky",
     ) -> None:
         require_joblib()
-        self._nworkers = max(1, int(nworkers or os.cpu_count() or 1))
+        self._nworkers = _resolve_nworkers(nworkers)
         self._worker_threads = max(1, int(worker_threads))
         self._prefer = prefer
         self._backend = backend
+        self._is_threaded = prefer == "threads" or (
+            prefer is None and backend == "threading"
+        )
+        self._thread_pool: cf.ThreadPoolExecutor | None = None
+        self._limit_held = False
+        self._parallel: Any = None
+        if self._is_threaded:
+            _acquire_process_thread_limit(self._worker_threads)
+            self._limit_held = True
+
+    def _release_limit(self) -> None:
+        if self._limit_held:
+            self._limit_held = False
+            _release_process_thread_limit(self._worker_threads)
+
+    def _get_submit_pool(self) -> Any:
+        if self._is_threaded:
+            if self._thread_pool is None:
+                self._thread_pool = cf.ThreadPoolExecutor(
+                    max_workers=self._nworkers
+                )
+            return self._thread_pool
+        require_joblib()
+        from joblib.executor import get_memmapping_executor
+
+        return get_memmapping_executor(self._nworkers)
 
     @property
     def nworkers(self) -> int:
@@ -499,10 +643,11 @@ class JoblibExecutor(ParallelExecutor):
 
     def submit(
         self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
-    ) -> _SerialFuture:
-        return _SerialFuture(
-            _joblib_call, (fn, args, kwargs, self._worker_threads), {}
-        )
+    ) -> cf.Future[Any]:
+        pool = self._get_submit_pool()
+        if self._is_threaded:
+            return pool.submit(fn, *args, **kwargs)
+        return pool.submit(_joblib_call, fn, args, kwargs, self._worker_threads)
 
     def get(self, future: Any) -> Any:
         return future.result()
@@ -517,30 +662,19 @@ class JoblibExecutor(ParallelExecutor):
         return_when: str = "FIRST_COMPLETED",
         timeout: float | None = None,
     ) -> tuple[list[Any], list[Any]]:
-        del timeout
+        _validate_return_when(return_when)
         futs = list(futures)
         if not futs:
             return [], []
-        joblib = require_joblib()
-        if return_when == "ALL_COMPLETED":
-            pending = [f for f in futs if not f.done()]
-            if pending:
-                parallel_kwargs: dict[str, Any] = {"n_jobs": self._nworkers}
-                if self._prefer is not None:
-                    parallel_kwargs["prefer"] = self._prefer
-                else:
-                    parallel_kwargs["backend"] = self._backend
-                results = joblib.Parallel(**parallel_kwargs)(
-                    joblib.delayed(f._fn)(*f._args, **f._kwargs)
-                    for f in pending
-                )
-                for f, res in zip(pending, results, strict=True):
-                    f._value = res
-                    f._done = True
-            return futs, []
-        first = futs[0]
-        first._run()
-        return [first], futs[1:]
+        when = (
+            cf.ALL_COMPLETED
+            if return_when == "ALL_COMPLETED"
+            else cf.FIRST_COMPLETED
+        )
+        done, not_done = cf.wait(futs, timeout=timeout, return_when=when)
+        done_list = [f for f in futs if f in done]
+        pending_list = [f for f in futs if f in not_done]
+        return done_list, pending_list
 
     def map(
         self,
@@ -554,15 +688,33 @@ class JoblibExecutor(ParallelExecutor):
         if not items:
             return []
         joblib = require_joblib()
-        parallel_kwargs: dict[str, Any] = {
-            "n_jobs": min(self._nworkers, len(items)),
-        }
+        n_jobs = min(self._nworkers, len(items))
+        parallel_kwargs: dict[str, Any] = {"n_jobs": n_jobs}
         if self._prefer is not None:
             parallel_kwargs["prefer"] = self._prefer
         else:
             parallel_kwargs["backend"] = self._backend
         if chunksize is not None:
             parallel_kwargs["batch_size"] = max(1, int(chunksize))
+        else:
+            parallel_kwargs["batch_size"] = _auto_chunksize(
+                len(items), n_jobs, None
+            )
+        if self._is_threaded:
+            if shared_state is None:
+                return list(
+                    joblib.Parallel(**parallel_kwargs)(
+                        joblib.delayed(fn)(item) for item in items
+                    )
+                )
+            return list(
+                joblib.Parallel(**parallel_kwargs)(
+                    joblib.delayed(_joblib_run_item_inmem)(
+                        fn, item, shared_state
+                    )
+                    for item in items
+                )
+            )
         if shared_state is None:
             return list(
                 joblib.Parallel(**parallel_kwargs)(
@@ -592,7 +744,19 @@ class JoblibExecutor(ParallelExecutor):
                 pass
 
     def shutdown(self, wait: bool = True) -> None:
-        del wait
+        try:
+            if self._thread_pool is not None:
+                pool = self._thread_pool
+                self._thread_pool = None
+                pool.shutdown(wait=wait)
+        finally:
+            self._release_limit()
+
+    def __del__(self) -> None:
+        try:
+            self._release_limit()
+        except Exception:
+            pass
 
 
 class RayExecutor(ParallelExecutor):
@@ -637,7 +801,7 @@ class RayExecutor(ParallelExecutor):
         self._remote_cache: weakref.WeakKeyDictionary[Any, Any] = (
             weakref.WeakKeyDictionary()
         )
-        self._fallback_cache: dict[Any, Any] = {}
+        self._fallback_cache: OrderedDict[Any, Any] = OrderedDict()
 
     @property
     def nworkers(self) -> int:
@@ -655,13 +819,24 @@ class RayExecutor(ParallelExecutor):
                 self._remote_cache[fn] = remote
             return remote
         except TypeError:
-            remote = self._fallback_cache.get(fn)
-            if remote is None:
-                remote = ray.remote(
+            try:
+                key: Any = fn
+                remote = self._fallback_cache.get(key)
+            except TypeError:
+                return ray.remote(
                     num_cpus=self._cpus_per_task,
                     num_gpus=self._gpus_per_task,
                 )(fn)
-                self._fallback_cache[fn] = remote
+            if remote is not None:
+                self._fallback_cache.move_to_end(key)
+                return remote
+            remote = ray.remote(
+                num_cpus=self._cpus_per_task,
+                num_gpus=self._gpus_per_task,
+            )(fn)
+            self._fallback_cache[key] = remote
+            while len(self._fallback_cache) > _FALLBACK_CACHE_LIMIT:
+                self._fallback_cache.popitem(last=False)
             return remote
 
     def submit(
@@ -676,6 +851,9 @@ class RayExecutor(ParallelExecutor):
     def cancel(self, future: Any) -> bool:
         ray = require_ray()
         try:
+            ready, _ = ray.wait([future], num_returns=1, timeout=0.0)
+            if ready:
+                return False
             ray.cancel(future, force=False)
             return True
         except Exception:
@@ -688,6 +866,7 @@ class RayExecutor(ParallelExecutor):
         return_when: str = "FIRST_COMPLETED",
         timeout: float | None = None,
     ) -> tuple[list[Any], list[Any]]:
+        _validate_return_when(return_when)
         futs = list(futures)
         if not futs:
             return [], []
@@ -705,7 +884,12 @@ class RayExecutor(ParallelExecutor):
         max_returns: int = 16,
         timeout: float | None = None,
     ) -> tuple[list[Any], list[Any]]:
-        return ray_wait_ready(futures, max_returns=max_returns, timeout=timeout)
+        return ray_wait_ready(
+            futures,
+            max_returns=max_returns,
+            timeout=timeout,
+            fetch_local=False,
+        )
 
     def map(
         self,
@@ -773,9 +957,10 @@ def executor_map(
 ) -> list[Any]:
     """Map ``fn`` across ``iterables`` using ``executor``.
 
-    For :class:`RayExecutor`, repeated large arguments are deduplicated via
-    ``ray.put`` keyed by object ``id`` while keeping strong references alive
-    until all submissions complete.
+    For :class:`RayExecutor`, ``shared_args`` and ``shared_kwargs`` are
+    deduplicated via ``ray.put`` keyed by object ``id`` while keeping strong
+    references alive until all submissions complete (existing ``ObjectRef``
+    handles are passed through unchanged).
     """
     rows = list(zip(*iterables, strict=True))
     if not rows:
@@ -783,11 +968,14 @@ def executor_map(
     kw = dict(shared_kwargs or {})
     if isinstance(executor, RayExecutor):
         ray = require_ray()
+        obj_ref_type = getattr(ray, "ObjectRef", ())
         put_cache: dict[int, Any] = {}
         keepalive: list[Any] = []
 
         def _maybe_put(val: Any) -> Any:
             if isinstance(val, (int, float, bool, str, bytes, type(None))):
+                return val
+            if obj_ref_type and isinstance(val, obj_ref_type):
                 return val
             vid = id(val)
             ref = put_cache.get(vid)
@@ -800,11 +988,14 @@ def executor_map(
         s_args = tuple(_maybe_put(a) for a in shared_args)
         s_kw = {k: _maybe_put(v) for k, v in kw.items()}
         refs = [
-            executor.submit(fn, *(_maybe_put(x) for x in row), *s_args, **s_kw)
+            executor.submit(fn, *row, *s_args, **s_kw)
             for row in rows
         ]
         del keepalive
         return list(ray.get(refs))
+
+    if len(iterables) == 1 and not shared_args and not kw:
+        return executor.map(fn, [row[0] for row in rows])
 
     futs = [executor.submit(fn, *row, *shared_args, **kw) for row in rows]
     return [executor.get(f) for f in futs]
@@ -827,24 +1018,39 @@ def parallel_map(
     """Apply ``fn`` across ``items`` using the selected backend.
 
     When ``shared_state`` is provided, ``fn`` is called as
-    ``fn(item, shared_state)``; on ``"multiprocessing"`` the state is broadcast
-    once via pool ``initializer`` instead of per-item pickling, on ``"joblib"``
-    it is cached per worker via a single temporary pickle file, and on
-    ``"ray"`` it is uploaded once via ``ray.put``.
+    ``fn(item, shared_state)``; on ``"multiprocessing"`` both ``fn`` and the
+    state are broadcast once via pool ``initializer`` instead of per-item
+    pickling, on ``"joblib"`` it is passed in-memory for threads or cached per
+    worker via one temporary pickle file for processes, and on ``"ray"`` it is
+    uploaded once via ``ray.put``.
     """
+    choice = str(backend).strip().lower()
+    if choice not in EXECUTOR_BACKENDS:
+        raise ValueError(
+            f"Unknown backend {backend!r}; expected one of {EXECUTOR_BACKENDS}."
+        )
     seq = list(items)
     if not seq:
         return []
     n_workers = os.cpu_count() or 1 if workers <= 0 else int(workers)
     n_workers = min(max(1, n_workers), len(seq))
-    choice = str(backend).strip().lower()
 
     if choice == "serial" or (n_workers <= 1 and choice != "ray"):
+        global _WORKER_SHARED_STATE
+        if initializer is not None:
+            initializer(*initargs)
         if shared_state is None:
             return [fn(item) for item in seq]
-        return [fn(item, shared_state) for item in seq]
+        prev = _WORKER_SHARED_STATE
+        _WORKER_SHARED_STATE = shared_state
+        try:
+            return [fn(item, shared_state) for item in seq]
+        finally:
+            _WORKER_SHARED_STATE = prev
 
     if choice == "thread":
+        if initializer is not None:
+            initializer(*initargs)
         with ThreadExecutor(
             nworkers=n_workers, thread_limit=worker_threads
         ) as ex:
@@ -860,22 +1066,11 @@ def parallel_map(
             initializer=initializer,
             initargs=initargs,
             mp_context=mp_context,
+            _worker_fn=fn if shared_state is not None else None,
         ) as ex:
             if shared_state is None:
                 return ex.map(fn, seq, chunksize=chunksize)
-            cs = (
-                max(1, len(seq) // (n_workers * 4))
-                if chunksize is None
-                else max(1, int(chunksize))
-            )
-            return list(
-                ex._pool.map(
-                    _invoke_with_shared_state,
-                    [fn] * len(seq),
-                    seq,
-                    chunksize=cs,
-                )
-            )
+            return ex.map_shared(fn, seq, chunksize=chunksize)
 
     if choice == "joblib":
         with JoblibExecutor(
@@ -885,14 +1080,9 @@ def parallel_map(
                 fn, seq, chunksize=chunksize, shared_state=shared_state
             )
 
-    if choice == "ray":
-        with RayExecutor(
-            nworkers=n_workers, worker_threads=worker_threads, **kwargs
-        ) as ex:
-            if shared_state is None:
-                return ex.map(fn, seq)
-            return executor_map(ex, fn, seq, shared_args=(shared_state,))
-
-    raise ValueError(
-        f"Unknown backend {backend!r}; expected one of {EXECUTOR_BACKENDS}."
-    )
+    with RayExecutor(
+        nworkers=n_workers, worker_threads=worker_threads, **kwargs
+    ) as ex:
+        if shared_state is None:
+            return ex.map(fn, seq)
+        return executor_map(ex, fn, seq, shared_args=(shared_state,))

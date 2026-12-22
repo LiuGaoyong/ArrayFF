@@ -188,7 +188,7 @@ class LocalEnergy:
         if isinstance(move, DisplacementMove):
             index, previous = trial
             return np.vstack([previous, atoms.positions[index]])
-        first, second = trial
+        first, second = int(trial[0]), int(trial[1])
         return atoms.positions[[first, second]]
 
     def _energies_of(

@@ -259,6 +259,8 @@ def _apply_wrap_table(table: Any, wrap: np.ndarray) -> None:
         np.add(table.shift_z, delta[:, 2], out=table.shift_z, casting="unsafe")
         cached: Any = table.__dict__
         cached.pop("shift", None)
+        cached.pop("_nz_shift_cache", None)
+        cached.pop("_half_edge_table", None)
     elif isinstance(table, NeighborPaddedTable):
         index = np.asarray(table.index)
         mask = np.asarray(table.mask, dtype=bool)

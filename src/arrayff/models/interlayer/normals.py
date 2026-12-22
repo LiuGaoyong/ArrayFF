@@ -38,21 +38,18 @@ def infer_layers(
     for key in ("mol-id", "layer", "mol_id"):
         if key in atoms.arrays:
             return np.asarray(atoms.arrays[key], dtype=np.int64)
-    # Union-find over edges inside intralayer normal cutoff.
-    parent = np.arange(n, dtype=np.int64)
-
-    def find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = int(parent[x])
-        return x
-
     intra = distances < rcut_pair
-    for i, j in zip(source[intra], target[intra], strict=True):
-        ri, rj = find(int(i)), find(int(j))
-        if ri != rj:
-            parent[rj] = ri
-    return np.array([find(i) for i in range(n)], dtype=np.int64)
+    src_i = source[intra]
+    tgt_i = target[intra]
+    if src_i.size == 0:
+        return np.arange(n, dtype=np.int64)
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    ones = np.ones(src_i.size, dtype=np.int8)
+    adj = csr_matrix((ones, (src_i, tgt_i)), shape=(n, n))
+    _, labels = connected_components(adj, directed=False)
+    return labels.astype(np.int64, copy=False)
 
 
 def build_intralayer_triples(
@@ -69,12 +66,11 @@ def build_intralayer_triples(
     """
     edge_idx = np.zeros((n_atoms, 3), dtype=np.int64)
     nb_atoms = np.zeros((n_atoms, 3), dtype=np.int64)
-    count = np.zeros(n_atoms, dtype=np.int64)
 
     same_layer = (layers[source] == layers[target]) & (distances < rcut_pair)
     cand = np.flatnonzero(same_layer)
     if len(cand) == 0:
-        return edge_idx, nb_atoms, count
+        return edge_idx, nb_atoms, np.zeros(n_atoms, dtype=np.int64)
 
     # Sort candidates by (source, distance) so we pick up to 3 closest per atom.
     order = np.lexsort((distances[cand], source[cand]))
@@ -82,12 +78,16 @@ def build_intralayer_triples(
     src_c = source[cand]
     tgt_c = target[cand]
 
-    for edge, i, j in zip(cand, src_c, tgt_c, strict=True):
-        c = int(count[i])
-        if c < 3:
-            edge_idx[i, c] = int(edge)
-            nb_atoms[i, c] = int(j)
-            count[i] = c + 1
+    counts = np.bincount(src_c, minlength=n_atoms)
+    starts = np.empty(n_atoms, dtype=np.int64)
+    starts[0] = 0
+    if n_atoms > 1:
+        np.cumsum(counts[:-1], out=starts[1:])
+    rank = np.arange(src_c.size, dtype=np.int64) - starts[src_c]
+    keep = rank < 3
+    edge_idx[src_c[keep], rank[keep]] = cand[keep]
+    nb_atoms[src_c[keep], rank[keep]] = tgt_c[keep]
+    count = np.minimum(counts, 3).astype(np.int64, copy=False)
     return edge_idx, nb_atoms, count
 
 

@@ -61,10 +61,15 @@ class TersoffTorch(Tersoff, TorchPotential):
         self.h3_param = nn.Parameter(base["h3"].detach().clone())
 
         self._static_keys: list[str] = []
+        self._meta: dict[str, Any] = {}
         for key, val in base.items():
-            if key not in ("A", "B", "lam1", "lam2", "h3"):
+            if key in ("A", "B", "lam1", "lam2", "h3"):
+                continue
+            if isinstance(val, torch.Tensor):
                 self.register_buffer(f"_buf_{key}", val.detach().clone())
                 self._static_keys.append(key)
+            else:
+                self._meta[key] = val
         self._init_placement(dtype, device)
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
@@ -93,6 +98,7 @@ class TersoffTorch(Tersoff, TorchPotential):
         }
         for key in self._static_keys:
             out[key] = sel(getattr(self, f"_buf_{key}"))
+        out.update(self._meta)
         return out
 
     def as_parameters(self) -> TersoffParameters:

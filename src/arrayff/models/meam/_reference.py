@@ -370,13 +370,73 @@ def _phi_terms(
     """Pure-element pair potential ``phi_{aa}(r)`` and ``d phi / d r``.
 
     When 2NN is enabled (``has_nn2=True``), evaluates the 11-term Lee & Baskes
-    series ``sum_{k=0}^{10} (-Z2 S_2nn / Z1)^k psi(a2^k r)``.
+    series ``sum_{k=0}^{10} (-Z2 S_2nn / Z1)^k psi(a2^k r)`` with hoisted
+    species tables and reused ``base0(a2^k r)`` exponentials across terms.
     """
+    if not params.get("has_nn2", False):
+        return _psi_single_terms(
+            r, species, params, reference, choices, slopes
+        )
+
+    zero_ang = bool(params.get("zero_angular_ref", False))
+    single_elem = int(params["re"].shape[0]) == 1
+    if single_elem:
+        s2nn_s = params["s2nn"][0]
+        re_s = params["re"][0]
+        ro_s = params["rozero"][0]
+        beta_s = params["beta"][0]
+        beta0_s = beta_s[0]
+        z1_s = params["z"][0]
+        z2_s = params["z2"][0]
+        a2_s = params["a2"][0]
+        esub_s = params["esub"][0]
+        asub_s = params["asub"][0]
+        alpha_s = params["alpha"][0]
+        att_s = params["attrac_self"][0]
+        rep_s = params["repuls_self"][0]
+        ref_s = reference[0] if getattr(reference, "ndim", 0) > 0 else reference
+        erose_form = int(params.get("erose_form", 0))
+        if zero_ang:
+            z2s = z2_s * s2nn_s
+            inv_re = 1.0 / re_s
+            b0_inv_re = beta0_s * inv_re
+            b0_a2_inv_re = b0_inv_re * a2_s
+            factor = 2.0 / z1_s
+            ratio = -z2s / z1_s
+            b_cur = ro_s * do("exp", -beta0_s * (r * inv_re - 1.0))
+            scale_r: Any = 1.0
+            weight: Any = 1.0
+            phi: Any = r * 0.0
+            dphi: Any = r * 0.0 if slopes else None
+            for k in range(_NN2_TERMS + 1):
+                rk = r if k == 0 else scale_r * r
+                b_next = ro_s * do(
+                    "exp", -beta0_s * ((a2_s * rk) * inv_re - 1.0)
+                )
+                rho0 = z1_s * b_cur + z2s * b_next
+                emb, demb = _embedding_terms(
+                    rho0, ref_s, asub_s, esub_s, slopes
+                )
+                rose, drose = _rose_terms(
+                    rk, re_s, alpha_s, esub_s, att_s, rep_s, erose_form, slopes
+                )
+                pk = factor * (rose - emb)
+                phi = phi + (pk if k == 0 else weight * pk)
+                if slopes:
+                    drho0 = (
+                        -z1_s * b0_inv_re * b_cur
+                        - z2s * b0_a2_inv_re * b_next
+                    )
+                    dpk = factor * (drose - demb * drho0)
+                    dphi = dphi + (dpk if k == 0 else (weight * scale_r) * dpk)
+                b_cur = b_next
+                scale_r = scale_r * a2_s
+                weight = weight * ratio
+            return phi, dphi
+
     phi, dphi = _psi_single_terms(
         r, species, params, reference, choices, slopes
     )
-    if not params.get("has_nn2", False):
-        return phi, dphi
     s2nn = params["s2nn"][species]
     nz = active_indices(s2nn != 0.0, keep_empty=True)
     if nz is not None:

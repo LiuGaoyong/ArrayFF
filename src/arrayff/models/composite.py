@@ -48,7 +48,14 @@ class CompositePotential(PotentialBase):
                     "CompositePotential components must be PotentialBase "
                     f"instances, got {type(component).__name__}"
                 )
-        backends = {component.backend for component in flattened}
+        native_backends = {
+            component.backend
+            for component in flattened
+            if not getattr(component, "_backend_agnostic", False)
+        }
+        backends = native_backends or {
+            component.backend for component in flattened
+        }
         if len(backends) != 1:
             raise TypeError(
                 "All composite components must use the same backend, got "
@@ -206,6 +213,7 @@ class CompositePotential(PotentialBase):
             return Neighbors(pairs=pairs)
 
         table = self._shared.get(atoms, cutoff, build, (builder,))
+        self._shared_reach = float(cutoff) + float(skin)
         if self._views_version != self._shared.version:
             # Rebuilt, or image shifts were fixed in place after a wrap.
             self._views.clear()
@@ -228,7 +236,11 @@ class CompositePotential(PotentialBase):
         if cached is not None and self._views_reach.get(key) == reach:
             return cached
         sys_np = System.from_atoms(atoms)
-        view = table.within(reach, sys_np)
+        shared_reach = getattr(self, "_shared_reach", -1.0)
+        if reach >= shared_reach - 1e-12:
+            view = table
+        else:
+            view = table.within(reach, sys_np)
         pairs = view.pairs
         if (
             getattr(component, "layout", "edges") == "padded"
