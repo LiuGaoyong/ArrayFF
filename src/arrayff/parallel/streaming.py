@@ -156,8 +156,14 @@ def iter_ordered[T](
             owned_handles.append(handle)
         return handle
 
-    staged_args = tuple(_stage(a) for a in shared_args)
-    staged_kwargs = {k: _stage(v) for k, v in kw.items()}
+    try:
+        staged_args = tuple(_stage(a) for a in shared_args)
+        staged_kwargs = {k: _stage(v) for k, v in kw.items()}
+    except Exception:
+        keepalive.clear()
+        for handle in owned_handles:
+            handle.release()
+        raise
 
     reorder: ReorderBuffer[T] = ReorderBuffer()
     it = enumerate(items)
@@ -295,33 +301,37 @@ def iter_ordered_pool[T](
             budget = min(window - pending, buf_cap - len(reorder))
             if budget <= 0 or exhausted or not pool.has_idle:
                 return
-            cap_wave = min(budget, max(1, pool_size))
-            batch_args: list[tuple[Any, ...]] = []
-            batch_metas: list[int] = []
-            batch_ckeys: list[Mapping[int | str, Any] | None] = []
-            for _ in range(cap_wave):
-                try:
-                    ordinal, item = next(it)
-                except StopIteration:
-                    exhausted = True
-                    break
-                batch_args.append(
-                    (item,) if args_fn is None else tuple(args_fn(item))
-                )
-                batch_metas.append(ordinal)
-                if cache_keys_fn is not None:
-                    batch_ckeys.append(cache_keys_fn(item))
-            if batch_args:
-                submit_many_fn(
-                    method,
-                    batch_args,
-                    metas=batch_metas,
-                    cache_keys_iter=(
-                        batch_ckeys if cache_keys_fn is not None else None
-                    ),
-                )
-                pending += len(batch_args)
-            return
+            idle_cap = getattr(pool, "idle_capacity", None)
+            if isinstance(idle_cap, int):
+                if idle_cap <= 0:
+                    return
+                cap_wave = min(budget, idle_cap)
+                batch_args: list[tuple[Any, ...]] = []
+                batch_metas: list[int] = []
+                batch_ckeys: list[Mapping[int | str, Any] | None] = []
+                for _ in range(cap_wave):
+                    try:
+                        ordinal, item = next(it)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    batch_args.append(
+                        (item,) if args_fn is None else tuple(args_fn(item))
+                    )
+                    batch_metas.append(ordinal)
+                    if cache_keys_fn is not None:
+                        batch_ckeys.append(cache_keys_fn(item))
+                if batch_args:
+                    submit_many_fn(
+                        method,
+                        batch_args,
+                        metas=batch_metas,
+                        cache_keys_iter=(
+                            batch_ckeys if cache_keys_fn is not None else None
+                        ),
+                    )
+                    pending += len(batch_args)
+                return
 
         while (
             not exhausted

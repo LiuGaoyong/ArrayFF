@@ -7,6 +7,7 @@ import os
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import TracebackType
@@ -679,6 +680,25 @@ def _dask_pool_init_slot(
     return True
 
 
+def _attach_done_callback(
+    fut: Any, cb: Callable[[Any], None]
+) -> bool:
+    """Attach a completion callback to a Dask Future or ActorFuture."""
+    add_cb = getattr(fut, "add_done_callback", None)
+    if callable(add_cb):
+        add_cb(cb)
+        return True
+    inner = getattr(fut, "_future", None)
+    inner_add = getattr(inner, "add_done_callback", None)
+    if callable(inner_add):
+        try:
+            inner_add(lambda _f, outer=fut: cb(outer))
+            return True
+        except Exception:
+            pass
+    return False
+
+
 class _DaskActorWorker:
     """Direct Client<->Worker ``distributed.Actor`` wrapper (2-hop RPC)."""
 
@@ -695,6 +715,25 @@ class _DaskActorWorker:
         self._worker = worker_factory(slot)
         self._cache_specs = dict(cache_specs)
         self._method_cache: dict[str, Callable[..., Any]] = {}
+        self._broadcasts: dict[str, Any] = {}
+
+    def put_broadcast(self, key: str, value: Any) -> bool:
+        self._broadcasts[key] = value
+        return True
+
+    def evict_broadcast(self, key: str) -> None:
+        self._broadcasts.pop(key, None)
+
+    def _resolve_actor_arg(self, val: Any) -> Any:
+        if isinstance(val, BroadcastHandle):
+            if val.kind == "dask_actor":
+                if val.key in self._broadcasts:
+                    return self._broadcasts[val.key]
+                raise KeyError(
+                    f"Dask actor broadcast handle {val.key!r} not found."
+                )
+            return val.resolve()
+        return val
 
     def invoke(
         self,
@@ -704,9 +743,11 @@ class _DaskActorWorker:
         cache_keys: Mapping[int | str, Any] | None,
         *flat_values: Any,
     ) -> Any:
-        pos_args = tuple(resolve_broadcast(a) for a in flat_values[:n_pos])
+        pos_args = tuple(
+            self._resolve_actor_arg(a) for a in flat_values[:n_pos]
+        )
         kw_args = {
-            name: resolve_broadcast(val)
+            name: self._resolve_actor_arg(val)
             for name, val in zip(kw_names, flat_values[n_pos:], strict=True)
         }
         spec = self._cache_specs.get(method)
@@ -725,6 +766,7 @@ class _DaskActorWorker:
         return bound(*pos_args, **kw_args)
 
     def close(self) -> None:
+        self._broadcasts.clear()
         close_fn = getattr(self._worker, "close", None)
         if callable(close_fn):
             try:
@@ -873,6 +915,7 @@ class DaskWorkerPool:
             [addr] for addr in self._slot_addrs
         ]
         self._actors: list[Any] = []
+        self._actor_broadcasts: dict[str, Any] = {}
         self._generations: list[int] = [0] * self._size
         self._sched = _SlotScheduler(self._size, self._max_per_worker)
         self._mirrors = self._sched.mirrors
@@ -881,6 +924,7 @@ class DaskWorkerPool:
         self._ready_cond = threading.Condition(threading.Lock())
         self._ready_queue: deque[Any] = deque()
         self._has_callbacks = False
+        self._no_callback_futs: set[Any] = set()
         self._closed = False
         try:
             self._init_all_slots()
@@ -918,12 +962,55 @@ class DaskWorkerPool:
         return self._sched.has_idle
 
     @property
+    def idle_capacity(self) -> int:
+        if self._closed:
+            return 0
+        return self._sched.remaining_capacity
+
+    @property
     def capabilities(self) -> ExecutorCapabilities:
         return _DASK_MPI_CAPS if self._use_mpi else _DASK_CAPS
 
     def scatter(
         self, value: Any, *, broadcast: bool = True
     ) -> BroadcastHandle[Any]:
+        if self._use_actors:
+            if (
+                isinstance(value, BroadcastHandle)
+                and value.kind == "dask_actor"
+                and value.key in self._actor_broadcasts
+            ):
+                return value
+            raw_val = (
+                value.resolve()
+                if isinstance(value, BroadcastHandle)
+                else value
+            )
+            if not broadcast or self._closed or not self._actors:
+                return BroadcastHandle.inline(raw_val)
+            key = f"dask_actor:{uuid.uuid4().hex}"
+            put_futs = [
+                actor.put_broadcast(key, raw_val) for actor in self._actors
+            ]
+            for pf in put_futs:
+                pf.result()
+            self._actor_broadcasts[key] = raw_val
+            pool_ref = weakref.ref(self)
+
+            def _evict_on_release(bcast_key: str) -> None:
+                pool = pool_ref()
+                if pool is None or pool._closed:
+                    return
+                pool._actor_broadcasts.pop(bcast_key, None)
+                for actor in list(pool._actors):
+                    try:
+                        actor.evict_broadcast(bcast_key)
+                    except Exception:
+                        pass
+
+            return BroadcastHandle.from_dask_actor(
+                raw_val, key=key, on_release=_evict_on_release
+            )
         if isinstance(value, BroadcastHandle) and value.kind == "dask":
             return value
         fut = _scatter_one(self._client, value, broadcast=broadcast)
@@ -995,7 +1082,10 @@ class DaskWorkerPool:
                     allow_other_workers=False,
                     actors=True,
                 )
-                self._actors[slot] = fut.result()
+                actor = fut.result()
+                for b_key, b_val in list(self._actor_broadcasts.items()):
+                    actor.put_broadcast(b_key, b_val).result()
+                self._actors[slot] = actor
                 return
             fut = self._client.submit(
                 _dask_pool_init_slot,
@@ -1045,12 +1135,20 @@ class DaskWorkerPool:
             cache_keys,
             precomputed_keys=eff_preview,
         )
-        u_args = tuple(_unwrap_dask_arg(a) for a in call_args)
-        u_kw = {k: _unwrap_dask_arg(v) for k, v in call_kwargs.items()}
-        kw_names = tuple(u_kw.keys())
-        flat = (*u_args, *(u_kw[k] for k in kw_names))
-        eff_ck = eff_keys if (spec is not None and eff_keys) else None
         if self._use_actors:
+            # Direct Actor RPCs bypass the Dask scheduler and cannot resolve
+            # raw distributed.Future arguments; keep dask_actor handles intact
+            # (tiny key-only pickle) and materialize external dask handles.
+            def _prep_actor_arg(val: Any) -> Any:
+                if isinstance(val, BroadcastHandle) and val.kind == "dask":
+                    return val.resolve()
+                return val
+
+            u_args = tuple(_prep_actor_arg(a) for a in call_args)
+            u_kw = {k: _prep_actor_arg(v) for k, v in call_kwargs.items()}
+            kw_names = tuple(u_kw.keys())
+            flat = (*u_args, *(u_kw[k] for k in kw_names))
+            eff_ck = eff_keys if (spec is not None and eff_keys) else None
             fut = self._actors[slot].invoke(
                 method,
                 len(u_args),
@@ -1059,6 +1157,11 @@ class DaskWorkerPool:
                 *flat,
             )
         else:
+            u_args = tuple(_unwrap_dask_arg(a) for a in call_args)
+            u_kw = {k: _unwrap_dask_arg(v) for k, v in call_kwargs.items()}
+            kw_names = tuple(u_kw.keys())
+            flat = (*u_args, *(u_kw[k] for k in kw_names))
+            eff_ck = eff_keys if (spec is not None and eff_keys) else None
             fut = self._client.submit(
                 _dask_pool_invoke,
                 self._pool_id,
@@ -1074,10 +1177,10 @@ class DaskWorkerPool:
             )
         self._sched.acquire(slot)
         self._pending[fut] = (slot, self._generations[slot], meta, updates)
-        add_cb = getattr(fut, "add_done_callback", None)
-        if callable(add_cb):
+        if _attach_done_callback(fut, self._on_future_done):
             self._has_callbacks = True
-            add_cb(self._on_future_done)
+        else:
+            self._no_callback_futs.add(fut)
         return fut
 
     def submit_many(
@@ -1158,25 +1261,32 @@ class DaskWorkerPool:
         if not self._pending:
             return []
         limit = max(1, int(max_returns))
-        if self._has_callbacks:
+        if self._has_callbacks and not self._no_callback_futs:
             done = self._pop_ready_callbacks(limit, timeout)
         elif self._use_actors:
-            # ActorFutures expose .done() / .result() directly.
+            # Fallback when ActorFuture exposes neither add_done_callback nor
+            # an inner _future: poll with short backoff (50us -> 500us).
             deadline = (
                 None
                 if timeout is None
                 else time.monotonic() + max(0.0, float(timeout))
             )
             done = []
+            sleep_s = 0.00005
             while not done:
                 done = [
                     f for f in self._pending if hasattr(f, "done") and f.done()
                 ][:limit]
                 if done:
                     break
-                if deadline is not None and time.monotonic() >= deadline:
-                    break
-                time.sleep(0.0005)
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    time.sleep(min(sleep_s, rem))
+                else:
+                    time.sleep(sleep_s)
+                sleep_s = min(0.0005, sleep_s * 2.0)
         else:
             distributed = require_dask()
             done, _ = _dask_wait_ready(
@@ -1187,7 +1297,10 @@ class DaskWorkerPool:
             )
         if not done:
             return []
-        entries = [self._pending.pop(fut) for fut in done]
+        entries = []
+        for fut in done:
+            self._no_callback_futs.discard(fut)
+            entries.append(self._pending.pop(fut))
         for slot, gen, _, _ in entries:
             if gen == self._generations[slot]:
                 self._sched.release(slot)
@@ -1240,6 +1353,7 @@ class DaskWorkerPool:
         **kwargs: Any,
     ) -> Any:
         fut = self.submit(method, *args, cache_keys=cache_keys, **kwargs)
+        self._no_callback_futs.discard(fut)
         slot, gen, _, updates = self._pending.pop(fut)
         try:
             val = fut.result()
@@ -1265,6 +1379,8 @@ class DaskWorkerPool:
                 except Exception:
                     pass
         self._pending.clear()
+        self._no_callback_futs.clear()
+        self._actor_broadcasts.clear()
         skip_destroy = self._use_mpi and bool(
             getattr(self._session, "_shutdown_on_exit", False)
         )
@@ -1272,9 +1388,11 @@ class DaskWorkerPool:
             try:
                 if self._use_actors:
                     futs = [a.close() for a in self._actors]
+                    close_deadline = time.monotonic() + 2.0
                     for f in futs:
                         try:
-                            f.result(timeout=2.0)
+                            rem = max(0.05, close_deadline - time.monotonic())
+                            f.result(timeout=rem)
                         except Exception:
                             pass
                 else:

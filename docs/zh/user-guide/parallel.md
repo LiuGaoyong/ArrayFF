@@ -7,13 +7,13 @@
 1. **无状态任务执行器（`ParallelExecutor`）**：
    - 内置强制依赖后端：`SerialExecutor`、`ThreadExecutor`、`ProcessExecutor`、`JoblibExecutor`。
    - 可选分布式后端：`DaskExecutor`、`RayExecutor`、`MPIExecutor` / `MPISession`。
-   - 高层接口：`parallel_map()`、`executor_map()`、`parallel_starmap()`、`iter_ordered()`。
+   - 高层接口：`parallel_map()`、`executor_map()`、`iter_ordered()`。
    - 自适应分块（`chunksize=None`）自动合并细粒度任务，将 IPC 与 Future 调度开销降低 **25×–120×**。
 2. **常驻有状态工作池（`WorkerPoolProtocol`）**：
    - `SerialWorkerPool`：单进程参考实现。
-   - `LocalWorkerPool`：基于操作系统原生 `epoll`/`kqueue`（`selectors.DefaultSelector`）事件循环、Pickle 协议 5 原始字节帧、`/dev/shm` 单文件并行握手启动、零拷贝 POSIX 共享内存广播（`SharedArrayBundle`，只读打开绕过 Python 3.12 `resource_tracker` 竞争）、$O(1)$ 缓存亲和调度及 Worker 崩溃自动拉起。
+   - `LocalWorkerPool`：基于操作系统原生 `epoll`/`kqueue`（`selectors.DefaultSelector`）事件循环、Pickle 协议 5 原始字节帧、`/dev/shm` 单文件并行握手启动、零拷贝 POSIX 共享内存广播（`SharedArrayBundle`，只读打开绕过 Python 3.12 `resource_tracker` 竞争）、$O(1)$ 缓存亲和调度、Worker 崩溃自动拉起及两阶段并行退出。
    - `MPIWorkerPool` / `MPIWorkerPoolSession`：零调度节点开销的 SPMD 常驻池，直接基于非阻塞 `MPI_Isend` / `MPI_Iprobe` / `MPI_Recv` 原始字节通信与硬件树形 `MPI_Bcast` 启动/广播，充分释放 InfiniBand / Omni-Path / RoCE RDMA 高速互联性能。
-   - `DaskWorkerPool` / `DaskMPISession`：$O(1)$ 回调驱动完成队列、可选 `coalesce_ms` 结果合并，以及可选 `use_actors=True` 直连 2 跳 Client↔Worker RPC（热路径彻底绕过中心 Scheduler）。
+   - `DaskWorkerPool` / `DaskMPISession`：$O(1)$ 回调驱动完成队列、可选 `coalesce_ms` 结果合并，以及可选 `use_actors=True` 直连 2 跳 Client↔Worker RPC（支持 Actor 广播驻留与回调通知，热路径彻底绕过中心 Scheduler）。
    - `RayWorkerPool`：以统一 `WorkerPoolProtocol` 封装 `RayActorPool`，支持 $O(1)$ 缓存亲和与 Plasma 引用清理。
 
 ## 核心机制

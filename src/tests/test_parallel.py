@@ -2047,3 +2047,449 @@ def test_mpi_hierarchical_bcast_and_mprobe_mocked(monkeypatch):
     assert node0_fab.bcast_count == 2
     assert node1_fab.bcast_count == 2
     assert world_fab.bcast_count == 0
+
+
+class _SlowCloseSleepWorker:
+    """Worker with configurable task latency and slow teardown for close()."""
+
+    def __init__(self, slot: int, close_delay: float = 0.25) -> None:
+        self.slot = slot
+        self.close_delay = close_delay
+
+    def sleep_echo(self, delay: float, val: int) -> tuple[int, int]:
+        import time
+
+        if delay > 0.0:
+            time.sleep(delay)
+        return self.slot, val
+
+    def close(self) -> None:
+        import time
+
+        if self.close_delay > 0.0:
+            time.sleep(self.close_delay)
+
+
+def _make_slow_close_worker(slot: int) -> _SlowCloseSleepWorker:
+    return _SlowCloseSleepWorker(slot, close_delay=0.25)
+
+
+def _add_pos_kw(x: int, a: np.ndarray, *, b: np.ndarray) -> float:
+    return float(x) + float(a.sum()) + float(b.sum())
+
+
+def test_iter_ordered_pool_respects_idle_capacity() -> None:
+    """iter_ordered_pool never oversubmits past pool.idle_capacity."""
+    from arrayff.parallel.protocol import _SlotScheduler
+
+    class _TrackedPool:
+        def __init__(self, size: int, max_per_worker: int) -> None:
+            self._size = size
+            self._sched = _SlotScheduler(size, max_per_worker)
+            self._pending: list[tuple[int, int, Any]] = []
+            self.submit_waves: list[int] = []
+            self.peak_inflight = 0
+            self.peak_per_slot = 0
+
+        @property
+        def size(self) -> int:
+            return self._size
+
+        @property
+        def inflight_count(self) -> int:
+            return len(self._pending)
+
+        @property
+        def has_idle(self) -> bool:
+            return self._sched.has_idle
+
+        @property
+        def idle_capacity(self) -> int:
+            return self._sched.remaining_capacity
+
+        @property
+        def capabilities(self) -> ExecutorCapabilities:
+            return ExecutorCapabilities(supports_stateful_pool=True)
+
+        def submit(
+            self,
+            method: str,
+            *args: Any,
+            meta: Any = None,
+            cache_keys: Any = None,
+            **kwargs: Any,
+        ) -> int:
+            del method, cache_keys, kwargs
+            slot = self._sched.pick_slot()
+            self._sched.acquire(slot)
+            self._pending.append((slot, args[0], meta))
+            self.peak_inflight = max(self.peak_inflight, len(self._pending))
+            self.peak_per_slot = max(
+                self.peak_per_slot, max(self._sched.inflight)
+            )
+            return len(self._pending)
+
+        def submit_many(
+            self,
+            method: str,
+            args_iter: Any,
+            *,
+            metas: Any = None,
+            cache_keys_iter: Any = None,
+        ) -> list[int]:
+            args_list = list(args_iter)
+            meta_list = (
+                list(metas) if metas is not None else [None] * len(args_list)
+            )
+            del cache_keys_iter
+            self.submit_waves.append(len(args_list))
+            return [
+                self.submit(method, *a, meta=m)
+                for a, m in zip(args_list, meta_list, strict=True)
+            ]
+
+        def wait_batch(
+            self, *, max_returns: int = 16, timeout: float | None = None
+        ) -> list[tuple[Any, Any, BaseException | None]]:
+            del max_returns, timeout
+            if not self._pending:
+                return []
+            # Return exactly 1 task to simulate skewed completion times.
+            slot, val, meta = self._pending.pop(0)
+            self._sched.release(slot)
+            return [(val * 2, meta, None)]
+
+        def drain(self) -> list[tuple[Any, Any, BaseException | None]]:
+            out = []
+            while self._pending:
+                out.extend(self.wait_batch())
+            return out
+
+        def run_one(self, method: str, *args: Any, **kwargs: Any) -> Any:
+            del method, kwargs
+            return args[0] * 2
+
+        def close(self) -> None:
+            self._pending.clear()
+
+        def __enter__(self) -> _TrackedPool:
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            self.close()
+
+    # Case 1: max_inflight_per_worker=1 -> never oversubmits busy slots.
+    p1 = _TrackedPool(size=4, max_per_worker=1)
+    out1 = list(iter_ordered_pool(p1, "work", range(12)))
+    assert out1 == [i * 2 for i in range(12)]
+    assert p1.peak_inflight == 4
+    assert p1.peak_per_slot == 1
+    assert p1.submit_waves[0] == 4
+    assert all(w == 1 for w in p1.submit_waves[1:])
+
+    # Case 2: max_inflight_per_worker=2 -> wave 1 fills full 2*size pipeline.
+    p2 = _TrackedPool(size=4, max_per_worker=2)
+    out2 = list(iter_ordered_pool(p2, "work", range(12)))
+    assert out2 == [i * 2 for i in range(12)]
+    assert p2.submit_waves[0] == 8
+    assert p2.peak_inflight == 8
+    assert p2.peak_per_slot == 2
+
+
+def test_local_worker_pool_idle_crash_wait_and_parallel_close() -> None:
+    """Idle-slot crash does not break wait_batch, and close() is parallel."""
+    import signal
+    import time
+
+    pool = LocalWorkerPool(
+        _make_slow_close_worker,
+        size=4,
+        max_inflight_per_worker=1,
+    )
+    try:
+        assert pool.idle_capacity == 4
+        # Submit 1 slow task (slot 0); slots 1..3 remain idle.
+        pool.submit("sleep_echo", 0.25, 42, meta="m42")
+        assert pool.idle_capacity == 3
+        if hasattr(signal, "SIGKILL"):
+            idle_proc = pool._procs[1]
+            assert idle_proc is not None and idle_proc.pid is not None
+            old_pid = idle_proc.pid
+            os.kill(old_pid, signal.SIGKILL)
+            # wait_batch(timeout=None) must respawn slot 1 and still return m42
+            # instead of returning [] prematurely on the idle-slot exit event.
+            batch = pool.wait_batch(max_returns=4, timeout=5.0)
+            assert len(batch) == 1
+            val, meta, exc = batch[0]
+            assert exc is None
+            assert meta == "m42"
+            assert val[1] == 42
+            # Slot 1 was cleanly respawned with a fresh PID and works again.
+            assert pool._procs[1] is not None
+            assert pool._procs[1].pid != old_pid
+        else:
+            batch = pool.wait_batch(max_returns=4, timeout=5.0)
+            assert len(batch) == 1 and batch[0][2] is None
+
+        # Close all 4 workers (each sleeps 0.25s in close()) concurrently.
+        t0 = time.monotonic()
+        pool.close()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.85, f"close() ran serially: {elapsed:.3f}s"
+    finally:
+        pool.close()
+
+
+def test_dask_worker_pool_actors_scatter_and_inner_future_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DaskWorkerPool(use_actors=True) handles scatter + _future callbacks."""
+    import concurrent.futures as cf
+
+    from arrayff.parallel.backends import dask as dask_mod
+    from arrayff.parallel.backends.dask import _DaskActorWorker
+
+    monkeypatch.setattr(
+        dask_mod, "require_dask", lambda: types.SimpleNamespace()
+    )
+
+    class _InnerActorFuture:
+        """Mimics distributed.ActorFuture exposing only ._future callbacks."""
+
+        def __init__(self, cf_fut: cf.Future[Any]) -> None:
+            self._future = cf_fut
+
+        def done(self) -> bool:
+            return self._future.done()
+
+        def result(self, timeout: float | None = None) -> Any:
+            return self._future.result(timeout=timeout)
+
+    class _MockActorProxy:
+        def __init__(self, obj: _DaskActorWorker) -> None:
+            self._obj = obj
+
+        def put_broadcast(self, key: str, value: Any) -> _InnerActorFuture:
+            f: cf.Future[Any] = cf.Future()
+            f.set_result(self._obj.put_broadcast(key, value))
+            return _InnerActorFuture(f)
+
+        def evict_broadcast(self, key: str) -> _InnerActorFuture:
+            f: cf.Future[Any] = cf.Future()
+            f.set_result(self._obj.evict_broadcast(key))
+            return _InnerActorFuture(f)
+
+        def invoke(self, *args: Any) -> _InnerActorFuture:
+            # Verify round-trip pickling succeeds (would fail on raw Futures).
+            raw = pickle.dumps(args, protocol=pickle.HIGHEST_PROTOCOL)
+            unpacked = pickle.loads(raw)
+            f: cf.Future[Any] = cf.Future()
+            try:
+                f.set_result(self._obj.invoke(*unpacked))
+            except Exception as exc:
+                f.set_exception(exc)
+            return _InnerActorFuture(f)
+
+        def close(self) -> _InnerActorFuture:
+            f: cf.Future[Any] = cf.Future()
+            f.set_result(self._obj.close())
+            return _InnerActorFuture(f)
+
+    class _ExternalDaskFuture:
+        """Unpicklable mock external distributed.Future."""
+
+        def __init__(self, key: str, val: Any) -> None:
+            self.key = key
+            self._val = val
+
+        def result(self) -> Any:
+            return self._val
+
+        def __reduce__(self) -> tuple[Any, ...]:
+            raise TypeError("Raw distributed.Future cannot be sent to Actor")
+
+    class _MockActorClient:
+        def __init__(self) -> None:
+            self.workers = {
+                "tcp://127.0.0.1:4001": {},
+                "tcp://127.0.0.1:4002": {},
+            }
+
+        def scheduler_info(self) -> dict[str, Any]:
+            return {"workers": self.workers}
+
+        def scatter(
+            self, values: list[Any], *, broadcast: bool = True
+        ) -> list[Any]:
+            del broadcast
+            return [
+                _ExternalDaskFuture(f"k{i}", v) for i, v in enumerate(values)
+            ]
+
+        def submit(
+            self,
+            fn: Any,
+            *args: Any,
+            actors: bool = False,
+            **kwargs: Any,
+        ) -> Any:
+            del kwargs
+            assert actors is True
+            resolved = [
+                a.result() if isinstance(a, _ExternalDaskFuture) else a
+                for a in args
+            ]
+            actor_obj = fn(*resolved)
+            f: cf.Future[Any] = cf.Future()
+            f.set_result(_MockActorProxy(actor_obj))
+            return _InnerActorFuture(f)
+
+        def gather(self, futs: list[Any]) -> list[Any]:
+            return [f.result() for f in futs]
+
+    class _ArrayActorWorker(WorkerCacheMixin):
+        def __init__(self, slot: int) -> None:
+            super().__init__()
+            self.slot = slot
+
+        def dot(self, arr: np.ndarray, scale: int) -> float:
+            return float(arr.sum()) * scale
+
+    client = _MockActorClient()
+    spec = {"dot": MethodCacheSpec(latest_slots={0: "arr"}, affinity_arg=0)}
+    big = np.arange(100, dtype=np.float64)
+
+    with DaskWorkerPool(
+        _ArrayActorWorker,
+        size=2,
+        client=client,
+        use_actors=True,
+        method_cache_specs=spec,
+    ) as pool:
+        assert pool.idle_capacity == 2
+        # 1. Pool scatter stages into actors with tiny key-only pickle.
+        with pool.scatter(big, broadcast=True) as bh:
+            assert bh.kind == "dask_actor"
+            assert len(pickle.dumps(bh)) < 256
+            res = list(
+                iter_ordered_pool(
+                    pool,
+                    "dot",
+                    range(1, 5),
+                    args_fn=lambda i, h=bh: (h, i),
+                    cache_keys_fn=lambda _i, k=bh.key: {0: k},
+                )
+            )
+            assert res == [float(big.sum()) * i for i in range(1, 5)]
+            # Inner ._future callback path must be active (no polling sleep).
+            assert pool._has_callbacks is True
+            assert not pool._no_callback_futs
+
+            # Respawned actor automatically inherits live broadcasts.
+            pool._recover_slot(0, pool._generations[0])
+            assert pool.run_one("dot", bh, 3) == float(big.sum()) * 3
+
+        # Released handle evicted from actors and pool map.
+        assert not pool._actor_broadcasts
+        for proxy in pool._actors:
+            assert not proxy._obj._broadcasts
+
+        # 2. External BroadcastHandle(kind="dask") is materialized safely.
+        ext_bh = BroadcastHandle.from_dask_future(
+            _ExternalDaskFuture("ext", big)
+        )
+        assert pool.run_one("dot", ext_bh, 2) == float(big.sum()) * 2
+
+
+def test_executor_map_distributed_chunked_flattens_broadcast_handles() -> None:
+    """Chunked executor_map unwraps BroadcastHandles at top-level on dist."""
+    from arrayff.parallel.protocol import ParallelExecutor
+
+    class _Ref:
+        def __init__(self, val: Any) -> None:
+            self.val = val
+
+    class _FakeDistExecutor(ParallelExecutor):
+        def __init__(self) -> None:
+            self.submit_calls = 0
+            self.released = 0
+
+        @property
+        def nworkers(self) -> int:
+            return 2
+
+        @property
+        def capabilities(self) -> ExecutorCapabilities:
+            return ExecutorCapabilities(
+                is_distributed=True,
+                supports_dynamic_scatter=True,
+            )
+
+        def scatter(
+            self, value: Any, *, broadcast: bool = True
+        ) -> BroadcastHandle[Any]:
+            del broadcast
+            ref = _Ref(value)
+            return BroadcastHandle(
+                kind="ray",
+                key=f"fake:{id(ref)}",
+                payload=ref,
+                cleanup=self._on_release,
+                _owner=True,
+            )
+
+        def _on_release(self) -> None:
+            self.released += 1
+
+        def submit(
+            self, fn: Any, /, *args: Any, **kwargs: Any
+        ) -> Any:
+            self.submit_calls += 1
+            # Assert no BroadcastHandle is hidden inside nested containers.
+            for a in args:
+                if isinstance(a, tuple):
+                    assert not any(isinstance(x, BroadcastHandle) for x in a)
+                if isinstance(a, dict):
+                    assert not any(
+                        isinstance(v, BroadcastHandle) for v in a.values()
+                    )
+            u_args = [
+                a.raw_ref.val if isinstance(a, BroadcastHandle) else a
+                for a in args
+            ]
+            u_kw = {
+                k: (v.raw_ref.val if isinstance(v, BroadcastHandle) else v)
+                for k, v in kwargs.items()
+            }
+            return fn(*u_args, **u_kw)
+
+        def get(self, future: Any) -> Any:
+            return future
+
+        def cancel(self, future: Any) -> bool:
+            del future
+            return False
+
+        def wait(
+            self, futures: Any, **kwargs: Any
+        ) -> tuple[list[Any], list[Any]]:
+            del kwargs
+            return list(futures), []
+
+        def shutdown(self, wait: bool = True) -> None:
+            del wait
+
+    ex = _FakeDistExecutor()
+    a1 = np.array([1.0, 2.0, 3.0])
+    a2 = np.array([10.0, 20.0])
+    res = executor_map(
+        ex,
+        _add_pos_kw,
+        range(10),
+        shared_args=(a1,),
+        shared_kwargs={"b": a2},
+        chunksize=3,
+    )
+    assert res == [float(i) + 36.0 for i in range(10)]
+    assert ex.submit_calls == 4  # ceil(10 / 3) chunks
+    assert ex.released == 2  # both scattered handles released

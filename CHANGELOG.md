@@ -7,7 +7,7 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 | Version | Release Date | PyPI | GitHub Tag | Status |
 | --- | --- | --- | --- | --- |
-| `0.4.0` (planned) | Unreleased | — | — | In development |
+| `0.4.0` | 2026-12-22 | [arrayff 0.4.0](https://pypi.org/project/arrayff/0.4.0/) | [`v0.4.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0) | Published |
 | `0.3.0` | 2026-12-21 | [arrayff 0.3.0](https://pypi.org/project/arrayff/0.3.0/) | [`v0.3.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.3.0) | Published |
 | `0.2.0` | 2026-12-05 | [arrayff 0.2.0](https://pypi.org/project/arrayff/0.2.0/) | [`v0.2.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.2.0) | Published |
 | `0.1.0` | 2026-12-03 | [arrayff 0.1.0](https://pypi.org/project/arrayff/0.1.0/) | [`v0.1.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.1.0) | Published |
@@ -16,15 +16,18 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 ---
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-22
+
+- **PyPI**: <https://pypi.org/project/arrayff/0.4.0/>
+- **GitHub**: <https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0>
 
 ### Added
 - **Unified parallel engine & extreme-throughput multi-node HPC backends (`arrayff.parallel`)**:
   - Added protocol and capability contracts (`ParallelExecutor`, `WorkerPoolProtocol`, `BroadcastHandle` including `from_shm_dict` and `from_mpi_bcast`, `ExecutorCapabilities`, `MethodCacheSpec`, `WorkerCacheMixin`, `CACHE_SENTINEL`, `detect_available_cpus()`, `in_worker_process()`, `mark_worker_process()`).
   - Promoted `joblib>=1.3` and `threadpoolctl>=3.2` to hard dependencies (keeping `arrayff[parallel]` as a backward-compatible extra alias) and added optional extras `arrayff[ray]`, `arrayff[dask]`, `arrayff[dask-mpi]`, `arrayff[mpi]`, and `arrayff[docs]`.
   - Added **native RDMA `MPIWorkerPool` & `MPIWorkerPoolSession`** (routed via `get_worker_pool(..., backend="mpi")`): zero-scheduler-rank SPMD persistent worker pool using non-blocking `MPI_Isend` / MPI-3 matched `Mprobe`/`Improbe`/`Message.Recv` raw protocol-5 byte framing, **two-level node-aware hierarchical `MPI_Bcast`** (`MPI.COMM_TYPE_SHARED` intra-node SHM + single-per-node inter-node RDMA leader broadcast, cutting 80 MB 128-rank broadcast time by **91×–109×**), large-send rendezvous backpressure, automatic broadcast eviction on handle exit, and O(1) cache-affinity scheduling (reaching **75,331 tasks/s** at 1 ms and **97.4%–99.95%** efficiency at 10–500 ms across 2–4 Slurm HPC nodes).
-  - Added persistent `LocalWorkerPool` (OS-native `epoll`/`kqueue` `selectors.DefaultSelector` event loop, Pickle protocol-5 raw byte framing, parallel two-phase `/dev/shm` factory boot, zero-copy POSIX `SharedArrayBundle` broadcasting for both `np.ndarray` and `dict[str, np.ndarray]`, O(1) `_SlotScheduler`, `submit_many`, and crash respawn) and `SerialWorkerPool`.
-  - Added distributed `DaskExecutor`, `DaskWorkerPool` (O(1) callback-driven completion queue, bundled single-scatter initialization, O(1) `_SlotScheduler`, `submit_many`, optional `coalesce_ms` batching, and optional **`use_actors=True`** direct 2-hop Client↔Worker RPCs bypassing the central scheduler for **2.0×–2.5×** multi-node throughput and **8×** faster startup), `DaskMPISession`, and `bootstrap_dask_mpi()` (defaulting spill directory to `/dev/shm` when writable and unregistering `dask_mpi`'s `atexit` hook on clean exit).
+  - Added persistent `LocalWorkerPool` (OS-native `epoll`/`kqueue` `selectors.DefaultSelector` event loop, Pickle protocol-5 raw byte framing, parallel two-phase `/dev/shm` factory boot, two-phase parallel shutdown, zero-copy POSIX `SharedArrayBundle` broadcasting for both `np.ndarray` and `dict[str, np.ndarray]`, O(1) `_SlotScheduler`, `submit_many`, and crash respawn) and `SerialWorkerPool`.
+  - Added distributed `DaskExecutor`, `DaskWorkerPool` (O(1) callback-driven completion queue, bundled single-scatter initialization, O(1) `_SlotScheduler`, `submit_many`, optional `coalesce_ms` batching, and optional **`use_actors=True`** direct 2-hop Client↔Worker RPCs with direct actor broadcast staging and callback completion, bypassing the central scheduler for **2.0×–2.5×** multi-node throughput and **8×** faster startup), `DaskMPISession`, and `bootstrap_dask_mpi()` (defaulting spill directory to `/dev/shm` when writable and unregistering `dask_mpi`'s `atexit` hook on clean exit).
   - Added `MPIExecutor`, `MPISession` (using two-level node-aware hierarchical raw-byte `MPI_Bcast` for shared state), and `is_mpi_driver()`.
   - Added `RayWorkerPool` (wrapping `RayActorPool` under `WorkerPoolProtocol`, honouring explicit `size=N` allocations, O(1) `_SlotScheduler`, `submit_many`, and Plasma ref cleanup) and unified factories `get_executor()` / `get_worker_pool()`, generic ordered streaming helpers `iter_ordered()` / `iter_ordered_pool()` (with adaptive `batch_returns` scaling and `submit_many` refills), adaptive chunking across `ThreadExecutor`, `ProcessExecutor`, `JoblibExecutor`, `DaskExecutor`, `RayExecutor`, `executor_map`, and `parallel_map`, `state_factory` support, and `isolate_ase_mpi()` (including `ASE_PARALLEL_WORLD_HOOK` for ASE >= 3.30 subprocesses).
 - **Bilingual MkDocs Material documentation & streamlined CI workflows**: Added `mkdocs.yml`, symmetric English (`docs/en/`) and Simplified Chinese (`docs/zh/`) user guides, runnable examples (potentials, Monte Carlo, and parallel/Slurm HPC), `mkdocstrings` API reference pages, and orthogonal GitHub Actions workflows (`.github/workflows/docs.yml` for PR strict build + `main`/`v*`/release Pages deployment, `pytest.yml` with `paths-ignore`, `concurrency`, `uv lock --check`, and `workflow_call` gating, and `publish.yml` with tag-version parity checks, `pytest.yml` gating, and PEP 440 pre-release handling).
@@ -34,12 +37,20 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 - **Monte Carlo & CLI enhancements**: Added `arrayff mc` CLI subcommand (NumPy-only, no PyTorch required), spherical `DisplacementMove(..., shape="sphere")`, enhanced `SwapMove` (`distinct_species`, `cutoff`, `bonded_only`, `FixAtoms` protection, exact Hastings `log_bias`), and automatic `ExternalASEPotential` wrapping for arbitrary ASE `Calculator`s passed to `MonteCarlo` samplers.
 
 ### Changed / Improved
+- **Potential-kernel, electrostatics, and dispatch performance optimizations**:
+  - Added canonical undirected half-edge fast paths (`half_edge_table`) and eager NumPy/PyTorch `active_indices` cutoff compaction across short-range, many-body, interlayer, dispersion, and ReaxFF kernels (`Pairwise`, `EAM`, `EMT`, `ADP`, `SW`, `Tersoff`, `Vashishta`, `MEAM`, `SNAP`, `ILP`/`KC`, `DFTD3`, `ReaxFF`), cutting Verlet-skin overhead across 2,000–4,096 atom systems while preserving static JIT shapes.
+  - Upgraded `SNAP` with SU(2) half-neighbor unitarity (`U(-r) = U(r)†`), magnetic-quantum-number bucketed BLAS contractions, and `pads_pairs=True` bucketed JIT padding; upgraded `QEq`/`EEM` (`solver_method="auto"`, switching to Smooth PME + projected Jacobi-preconditioned MINRES at `N >= 512`), `Coulomb(solver="pme")` (`fixed_charge_lattice`), `PQEq` (N-site half-edge core–core assembly + cached Cholesky + `ewald_accuracy=1e-10`), and `ReaxFF` (upper-triangular CSR-CG at `N >= 1536`).
+  - Added `System.has_pbc`, cached sparse nonzero `pair_view` lattice shifts, and C `np.add.reduceat` multi-column `_numpy_segment_sum` fast paths.
 - Converted top-level `arrayff/__init__.py` and compatibility parallel facades (`arrayff.parallel.actor_pool`, `arrayff.parallel.executors`, `arrayff.parallel.runtime`) to PEP 562 lazy `__getattr__` loading so lightweight imports never eagerly pull in potential models or heavy optional dependencies.
-- Replaced $O(W)$ linear worker scans across `LocalWorkerPool`, `MPIWorkerPool`, `DaskWorkerPool`, and `RayWorkerPool` with an O(1) `_SlotScheduler` (load buckets + inverted `(slot_name, key) -> set[slot]` cache-affinity index) and single-pass `precomputed_keys` resolution.
+- Replaced $O(W)$ linear worker scans across `LocalWorkerPool`, `MPIWorkerPool`, `DaskWorkerPool`, and `RayWorkerPool` with an O(1) `_SlotScheduler` (load buckets + inverted `(slot_name, key) -> set[slot]` cache-affinity index), `idle_capacity` reporting, and single-pass `precomputed_keys` resolution.
 - Removed hardcoded mirror index from `pyproject.toml` and pinned `uv.lock` to official PyPI (`https://pypi.org/simple`).
 - Upgraded `arrayff.optimize.call_optimization` to use `optimizer.irun` with configurable `logfile`, `trajectory`, `append_trajectory`, and `record_trajectory=False` (avoiding per-step `Atoms.copy()`).
 
 ### Fixed
+- Fixed `iter_ordered_pool()` batch refills to respect `pool.idle_capacity` (preventing oversubmission onto busy slots when `max_inflight_per_worker=1` and filling full multi-slot pipelines on wave 1 when `max_inflight_per_worker>=2`).
+- Fixed `DaskWorkerPool(use_actors=True)` broadcast handling (`BroadcastHandle.from_dask_actor` with per-actor `put_broadcast`/`evict_broadcast`, respawn inheritance, and safe external `dask` handle materialization) and inner `_future` completion callback attachment (eliminating fixed 500 µs polling sleeps).
+- Fixed chunked `executor_map(..., chunksize > 1)` on distributed backends (`DaskExecutor`, `RayExecutor`) to flatten `BroadcastHandle` arguments to top-level positional args so native `Future`/`ObjectRef` unwrapping works reliably.
+- Fixed `LocalWorkerPool.wait_batch()` on POSIX `epoll`/`kqueue` selectors so an idle-slot crash respawns quietly and continues waiting instead of returning `[]` prematurely while tasks remain pending.
 - Fixed Python 3.12 POSIX `SharedMemory` `resource_tracker` double-unregister `KeyError` when read-only workers open driver-owned `SharedArrayBundle` segments by introducing untracked read-only POSIX `_posixshmem.shm_open(O_RDONLY)` + `mmap.ACCESS_READ` handles (`track=False` on Python 3.13+).
 - Fixed mixed-PBC minimum-image wrapping in `arrayff.neighbors._mic.displacements_mic` (checking non-periodic axis orthogonality to periodic axes, including the `(0, 0, 0)` image shift, and wrapping periodic fractional components into `[0, 1)`).
 
@@ -105,6 +116,7 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 ### Added
 - Initial multi-backend (`NumPy`, `autograd`, `PyTorch`, `JAX`) force-field framework with pairwise potentials, stress tensor calculation, Verlet neighbor skin, and GitHub Actions CI.
 
+[0.4.0]: https://github.com/LiuGaoyong/ArrayFF/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/LiuGaoyong/ArrayFF/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/LiuGaoyong/ArrayFF/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/LiuGaoyong/ArrayFF/compare/v0.0.2...v0.1.0

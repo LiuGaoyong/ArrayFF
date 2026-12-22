@@ -181,6 +181,8 @@ class BroadcastHandle[T]:
       for a single NumPy array (zero-copy read-only views in workers).
     * ``"ray"``: Native ``ray.ObjectRef`` stored in Plasma.
     * ``"dask"``: Native ``distributed.Future`` scattered across Dask workers.
+    * ``"dask_actor"``: Direct per-actor broadcast table entry for
+      ``DaskWorkerPool(use_actors=True)``.
     """
 
     __slots__ = (
@@ -327,6 +329,26 @@ class BroadcastHandle[T]:
         key = f"dask:{fkey}" if fkey is not None else f"dask:{id(future)}"
         return cls(kind="dask", key=key, payload=future, _owner=True)
 
+    @classmethod
+    def from_dask_actor(
+        cls,
+        value: T,
+        *,
+        key: str | None = None,
+        on_release: Callable[[str], Any] | None = None,
+    ) -> BroadcastHandle[T]:
+        """Wrap an object staged directly into ``DaskWorkerPool`` actors."""
+        tok = key or f"dask_actor:{uuid.uuid4().hex}"
+        return cls(
+            kind="dask_actor",
+            key=tok,
+            payload=None,
+            resource=value,
+            cleanup=on_release,
+            cleanup_args=(tok,) if on_release is not None else (),
+            _owner=True,
+        )
+
     @property
     def kind(self) -> str:
         """Transport mechanism backing this handle."""
@@ -395,6 +417,13 @@ class BroadcastHandle[T]:
             if self._payload is None:
                 raise RuntimeError("BroadcastHandle has already been released.")
             return cast(T, self._payload.result())
+        if kind == "dask_actor":
+            if self._owner and self._resource is not None:
+                return cast(T, self._resource)
+            raise KeyError(
+                f"Dask actor broadcast handle {self._key!r} is only valid "
+                "on its owning driver or inside its DaskWorkerPool actors."
+            )
         raise ValueError(f"Unknown BroadcastHandle kind: {kind!r}")
 
     def release(self) -> None:
@@ -845,6 +874,10 @@ class _SlotScheduler:
     @property
     def has_idle(self) -> bool:
         return self.total_inflight < self._capacity
+
+    @property
+    def remaining_capacity(self) -> int:
+        return max(0, self._capacity - self.total_inflight)
 
     def _find_min_bucket(self) -> set[int]:
         ml = self._min_load

@@ -33,7 +33,7 @@ from arrayff.parallel.threads import (
 __all__ = ["JoblibExecutor"]
 
 _JOBLIB_CACHE_LOCK = threading.Lock()
-_JOBLIB_FILE_CACHE: dict[str, Any] = {}
+_JOBLIB_FILE_CACHE: dict[tuple[str, int], Any] = {}
 _JOBLIB_INIT_DONE: set[str] = set()
 
 _JOBLIB_PROCESS_CAPS = ExecutorCapabilities(

@@ -47,8 +47,9 @@ uv pip install -e ".[docs]"      # Optional bilingual MkDocs documentation toolc
 ```
 
 The hard dependencies are NumPy, SciPy (>= 1.6), ASE, `joblib` (>= 1.3), and
-`threadpoolctl` (>= 3.2) (`arrayff[parallel]` is kept as an empty compatibility
-extra). Without autograd every NumPy feature works except `method="autodiff"`.
+`threadpoolctl` (>= 3.2) (`arrayff[parallel]` is kept as a backward-compatible
+extra alias). Without autograd every NumPy feature works except
+`method="autodiff"`.
 Torch/JAX arrays and `jit=True` on those backends need autoray (pulled in by
 the `torch`/`jax` extras). A missing optional dependency raises
 `MissingBackendError` with the install command.
@@ -218,8 +219,8 @@ All of them provide per-atom energies except ReaxFF. File-based potentials
 (`EAM`, `ADP`, `SW`, `Tersoff`, `Vashishta`, `MEAM`, `KC`, `ILP`, `SNAP`,
 `UF2`/`UF3`, `ReaxFF`) accept local paths or bundled parameter files shipped
 under `arrayff.data` (`eam/`, `adp/`, `sw/`, `tersoff/`, `vashishta/`, `meam/`,
-`interlayer/`, `snap/`, `reaxff/`, `uf3/`, resolved by exact filename or
-unambiguous stem), expose their parsed parameter dataclass via
+`interlayer/`, `snap/`, `reaxff/`, `uf3/`, `dispersion/`, resolved by exact
+filename or unambiguous stem), expose their parsed parameter dataclass via
 `potential_params`, and all built-in potentials and `*Torch` modules support
 `element_map` (including non-chemical LAMMPS labels such as `"Si1"`,
 `"Si(D)"`, or `"C_g"`).
@@ -1024,7 +1025,8 @@ layer shared across `ArrayFF`, `GraphAtoms`, `Adsorption`, and `RxNetGen`:
     factory boot, zero-copy POSIX shared-memory broadcasting for both
     `np.ndarray` and `dict[str, np.ndarray]` (with untracked read-only worker
     opens preventing Python 3.12 `resource_tracker` races), O(1) cache-affinity
-    routing, `submit_many`, and automatic crash respawn.
+    routing, `submit_many`, automatic crash respawn, and two-phase parallel
+    shutdown.
   - `MPIWorkerPool` / `MPIWorkerPoolSession`: zero-scheduler-rank SPMD
     persistent worker pool over native non-blocking `MPI_Isend` / MPI-3
     `Mprobe`/`Improbe`/`Message.Recv` raw byte framing, two-level node-aware
@@ -1035,7 +1037,8 @@ layer shared across `ArrayFF`, `GraphAtoms`, `Adsorption`, and `RxNetGen`:
   - `DaskWorkerPool` (`DaskMPISession` / `bootstrap_dask_mpi()`): O(1)
     callback-driven completion queue, single-bundle factory scatter, optional
     `coalesce_ms` result batching, and optional `use_actors=True` direct 2-hop
-    Client↔Worker RPCs bypassing the central Dask scheduler on the hot path.
+    Client↔Worker RPCs (with per-actor broadcast staging and callback
+    completion) bypassing the central Dask scheduler on the hot path.
   - `RayWorkerPool`: wraps `RayActorPool` under `WorkerPoolProtocol` with O(1)
     cache-affinity routing, `submit_many`, and Plasma ref cleanup.
 - **HPC safety & resource awareness**: `detect_available_cpus()` inspects Linux
@@ -1212,7 +1215,7 @@ Reference data:
 | Package | Contents |
 |---|---|
 | `arrayff.core` | dispatch, autodiff, jit, `System` (one structure or a batch), B-splines, switching functions |
-| `arrayff.data` | bundled potential parameter files (`adp/`, `eam/`, `interlayer/`, `meam/`, `reaxff/`, `snap/`, `sw/`, `tersoff/`, `uf3/`, `vashishta/`) and automatic lookup (`resolve_potential`, `list_potentials`) |
+| `arrayff.data` | bundled potential parameter files (`adp/`, `dispersion/`, `eam/`, `interlayer/`, `meam/`, `reaxff/`, `snap/`, `sw/`, `tersoff/`, `uf3/`, `vashishta/`) and automatic lookup (`resolve_potential`, `list_potentials`) |
 | `arrayff.neighbors` | neighbour lists, mixed-PBC `MICKDTree` / `displacements_mic`, triplets/quadruplets, Verlet cache |
 | `arrayff.parallel` | unified parallel engine (`serial`, `thread`, `multiprocessing`, `joblib`, optional `ray`, `dask`, `dask-mpi`, `mpi`), `WorkerPoolProtocol`, `BroadcastHandle`/`scatter`, `MethodCacheSpec`, `isolate_ase_mpi`, thread pinning, `ReorderBuffer`, POSIX `SharedArrayBundle` |
 | `arrayff.models` | potentials, charge models, external adapters (`NequIP`, `ExternalASEPotential`), registry, composites |

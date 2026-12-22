@@ -997,6 +997,12 @@ class MPIWorkerPool:
         return self._sched.has_idle
 
     @property
+    def idle_capacity(self) -> int:
+        if self._closed or not self._is_driver:
+            return 0
+        return self._sched.remaining_capacity
+
+    @property
     def capabilities(self) -> ExecutorCapabilities:
         return _MPI_WORKER_POOL_CAPS
 

@@ -11,7 +11,7 @@ and switch backends without code changes.
      (always available via hard dependencies).
    - `DaskExecutor`, `RayExecutor`, `MPIExecutor` / `MPISession` (optional extras).
    - High-level helpers: `parallel_map()`, `executor_map()`,
-     `parallel_starmap()`, `iter_ordered()`.
+     `iter_ordered()`.
    - Adaptive chunking (`chunksize=None`) batches sub-millisecond items
      automatically, cutting IPC/future overhead by **25×–120×**.
 2. **Stateful Persistent Worker Pools (`WorkerPoolProtocol`)**:
@@ -19,15 +19,16 @@ and switch backends without code changes.
    - `LocalWorkerPool`: OS-native `epoll`/`kqueue` (`selectors.DefaultSelector`)
      IPC, protocol-5 raw byte framing, parallel two-phase `/dev/shm` factory
      boot, zero-copy POSIX shared-memory broadcasting (`SharedArrayBundle` with
-     untracked read-only worker opens), O(1) cache-affinity scheduling, and
-     automatic crash respawn.
+     untracked read-only worker opens), O(1) cache-affinity scheduling,
+     automatic crash respawn, and two-phase parallel shutdown.
    - `MPIWorkerPool` / `MPIWorkerPoolSession`: zero-scheduler-rank SPMD pool
      communicating directly over non-blocking `MPI_Isend` / `MPI_Iprobe` /
      `MPI_Recv` raw byte frames with hardware-tree `MPI_Bcast` startup and
      `scatter(broadcast=True)` over InfiniBand / Omni-Path / RoCE RDMA fabrics.
    - `DaskWorkerPool` / `DaskMPISession`: O(1) callback-driven completion queue,
      optional `coalesce_ms` batching, and optional `use_actors=True` direct
-     2-hop Client↔Worker RPCs bypassing the central scheduler on the hot path.
+     2-hop Client↔Worker RPCs (with direct actor broadcast staging and callback
+     completion) bypassing the central scheduler on the hot path.
    - `RayWorkerPool`: wraps `RayActorPool` under the identical
      `WorkerPoolProtocol` with O(1) cache-affinity routing and Plasma ref
      cleanup.

@@ -10,6 +10,7 @@ import pickle
 import selectors
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Self
@@ -702,6 +703,10 @@ class SerialWorkerPool:
         return not self._closed
 
     @property
+    def idle_capacity(self) -> int:
+        return 0 if self._closed else 1
+
+    @property
     def capabilities(self) -> ExecutorCapabilities:
         return _SERIAL_CAPS
 
@@ -1011,6 +1016,12 @@ class LocalWorkerPool:
         if self._closed:
             return False
         return self._sched.has_idle
+
+    @property
+    def idle_capacity(self) -> int:
+        if self._closed:
+            return 0
+        return self._sched.remaining_capacity
 
     @property
     def capabilities(self) -> ExecutorCapabilities:
@@ -1381,16 +1392,28 @@ class LocalWorkerPool:
 
         sel = self._selector
         if sel is not None:
-            eff_timeout = 0.0 if out else timeout
-            events = sel.select(timeout=eff_timeout)
-            if not events:
-                return out
-            crashed: set[int] = set()
-            for key, _ in events:
-                if len(out) >= limit:
-                    break
-                kind, slot = key.data
-                self._consume_event(kind, slot, crashed, out)
+            deadline = (
+                None
+                if timeout is None
+                else time.monotonic() + max(0.0, float(timeout))
+            )
+            while not out and self._pending:
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        return out
+                    eff_timeout: float | None = rem
+                else:
+                    eff_timeout = None
+                events = sel.select(timeout=eff_timeout)
+                if not events:
+                    return out
+                crashed: set[int] = set()
+                for key, _ in events:
+                    if len(out) >= limit:
+                        break
+                    kind, slot = key.data
+                    self._consume_event(kind, slot, crashed, out)
             while len(out) < limit and self._pending:
                 extra = sel.select(timeout=0.0)
                 if not extra:
@@ -1476,8 +1499,54 @@ class LocalWorkerPool:
         self._closed = True
         self._pending.clear()
         self._buffered.clear()
+        # Two-phase parallel shutdown: signal graceful EOF and close pipes on
+        # all slots first so every worker tears down concurrently, then join
+        # all child processes against a shared deadline.
+        procs: list[Any] = []
         for slot in range(self._size):
-            self._teardown_slot(slot, graceful=True)
+            conn = self._conns[slot]
+            proc = self._procs[slot]
+            self._conns[slot] = None
+            self._procs[slot] = None
+            self._unregister_slot_selector(proc, conn)
+            if conn is not None:
+                try:
+                    conn.send_bytes(b"")
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if proc is not None:
+                procs.append(proc)
+        if procs:
+            grace_deadline = time.monotonic() + 2.0
+            for proc in procs:
+                if proc.is_alive():
+                    rem = max(0.0, grace_deadline - time.monotonic())
+                    proc.join(timeout=rem)
+            stragglers = [p for p in procs if p.is_alive()]
+            for proc in stragglers:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            if stragglers:
+                term_deadline = time.monotonic() + 1.0
+                for proc in stragglers:
+                    if proc.is_alive():
+                        rem = max(0.0, term_deadline - time.monotonic())
+                        proc.join(timeout=rem)
+            still_alive = [p for p in stragglers if p.is_alive()]
+            for proc in still_alive:
+                if hasattr(proc, "kill"):
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            for proc in still_alive:
+                proc.join(timeout=0.5)
         self._sched.reset_all()
         if self._selector is not None:
             try:

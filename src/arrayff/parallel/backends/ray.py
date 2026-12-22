@@ -634,6 +634,12 @@ class RayWorkerPool:
         return self._sched.has_idle
 
     @property
+    def idle_capacity(self) -> int:
+        if self._closed:
+            return 0
+        return self._sched.remaining_capacity
+
+    @property
     def capabilities(self) -> ExecutorCapabilities:
         return _RAY_CAPS
 
@@ -923,6 +929,12 @@ class RayActorPool:
         return self._sched.has_idle
 
     @property
+    def idle_capacity(self) -> int:
+        if self._closed:
+            return 0
+        return self._sched.remaining_capacity
+
+    @property
     def actors(self) -> list[Any]:
         return list(self._actors)
 
@@ -1091,6 +1103,12 @@ class StatelessRayPool:
     @property
     def has_idle(self) -> bool:
         return (not self._closed) and (len(self._pending) < self._size)
+
+    @property
+    def idle_capacity(self) -> int:
+        if self._closed:
+            return 0
+        return max(0, self._size - len(self._pending))
 
     def submit(
         self,

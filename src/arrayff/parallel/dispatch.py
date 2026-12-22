@@ -56,6 +56,21 @@ def _invoke_chunk_broadcasts(
     return [fn(*row, *s_args, **s_kw) for row in rows]
 
 
+def _invoke_chunk_broadcasts_flat(
+    fn: Callable[..., Any],
+    rows: list[tuple[Any, ...]],
+    n_sargs: int,
+    kw_names: tuple[str, ...],
+    *flat_shared: Any,
+) -> list[Any]:
+    s_args = tuple(resolve_broadcast(a) for a in flat_shared[:n_sargs])
+    s_kw = {
+        k: resolve_broadcast(v)
+        for k, v in zip(kw_names, flat_shared[n_sargs:], strict=True)
+    }
+    return [fn(*row, *s_args, **s_kw) for row in rows]
+
+
 def _invoke_with_state_factory(
     fn: Callable[..., Any],
     item: Any,
@@ -212,10 +227,19 @@ def executor_map(
         s_kw = {k: _maybe_scatter(v) for k, v in kw.items()}
         if cs > 1:
             chunks = [rows[i : i + cs] for i in range(0, len(rows), cs)]
-            if caps.is_distributed and not s_kw:
+            if caps.is_distributed:
+                # Flatten BroadcastHandles to top-level args so Ray/Dask
+                # submit() unwraps them into native ObjectRef/Future handles.
+                kw_names = tuple(s_kw.keys())
+                flat_shared = (*s_args, *(s_kw[k] for k in kw_names))
                 futs = [
                     executor.submit(
-                        _invoke_chunk_broadcasts, fn, ch, s_args, {}
+                        _invoke_chunk_broadcasts_flat,
+                        fn,
+                        ch,
+                        len(s_args),
+                        kw_names,
+                        *flat_shared,
                     )
                     for ch in chunks
                 ]

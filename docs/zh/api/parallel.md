@@ -18,8 +18,6 @@
       members:
         - parallel_map
         - executor_map
-        - parallel_starmap
-        - parallel_map_unordered
 
 ::: arrayff.parallel.streaming
     options:
