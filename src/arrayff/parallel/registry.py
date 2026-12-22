@@ -21,6 +21,7 @@ __all__ = [
     "compute_worker_slots",
     "dask_available",
     "dask_mpi_available",
+    "detect_available_cpus",
     "get_executor",
     "get_worker_pool",
     "in_worker_process",
@@ -54,6 +55,7 @@ WORKER_POOL_BACKENDS: tuple[str, ...] = (
     "ray",
     "dask",
     "dask-mpi",
+    "mpi",
 )
 
 _DEFAULT_ENGINES: tuple[str, ...] = ("auto", *EXECUTOR_BACKENDS)
@@ -86,6 +88,39 @@ def mark_worker_process(active: bool = True) -> None:
 def in_worker_process() -> bool:
     """Return True when executing inside an ``arrayff.parallel`` worker."""
     return _IN_WORKER_PROCESS or os.environ.get(WORKER_ENV_VAR) == "1"
+
+
+def detect_available_cpus() -> int:
+    """Return usable CPU count respecting Linux cgroup/cpuset and Slurm.
+
+    Checks ``os.sched_getaffinity(0)`` (when available on Linux) and narrows by
+    ``SLURM_CPUS_PER_TASK`` / ``SLURM_CPUS_ON_NODE`` when present so shared
+    Slurm HPC nodes never oversubscribe workers beyond the job's allocation.
+    """
+    avail: int | None = None
+    getaffinity = getattr(os, "sched_getaffinity", None)
+    if callable(getaffinity):
+        try:
+            n_aff = len(getaffinity(0))
+            if n_aff > 0:
+                avail = n_aff
+        except OSError:
+            pass
+    if avail is None:
+        avail = os.cpu_count() or 1
+    for var in ("SLURM_CPUS_PER_TASK", "SLURM_CPUS_ON_NODE"):
+        raw = os.environ.get(var)
+        if not raw:
+            continue
+        try:
+            token = raw.split("(", 1)[0].split(",", 1)[0].strip()
+            parsed = int(token)
+            if parsed > 0:
+                avail = min(avail, parsed)
+                break
+        except ValueError:
+            pass
+    return max(1, int(avail))
 
 
 def normalize_backend(name: str) -> str:
@@ -514,6 +549,10 @@ def get_worker_pool(
         from arrayff.parallel.backends.ray import RayWorkerPool
 
         return RayWorkerPool(worker_factory, size=size, **kwargs)
+    if choice == "mpi":
+        from arrayff.parallel.backends.mpi import MPIWorkerPool
+
+        return MPIWorkerPool(worker_factory, size=size, **kwargs)
     from arrayff.parallel.backends.dask import DaskWorkerPool
 
     return DaskWorkerPool(

@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Self
 
+from arrayff.parallel.backends.local import _auto_chunksize
 from arrayff.parallel.protocol import (
     BroadcastHandle,
     ExecutorCapabilities,
@@ -16,12 +17,13 @@ from arrayff.parallel.protocol import (
     ParallelExecutor,
     WorkerCacheMixin,
     _CacheUpdate,
-    _DriverSlotMirror,
+    _SlotScheduler,
     _validate_return_when,
     resolve_broadcast,
 )
 from arrayff.parallel.registry import (
     compute_worker_slots,
+    detect_available_cpus,
     mark_worker_process,
     require_ray,
 )
@@ -51,6 +53,22 @@ _RAY_CAPS = ExecutorCapabilities(
     supports_dynamic_scatter=True,
     requires_spmd=False,
 )
+
+
+def _ray_run_chunk(
+    fn: Callable[..., Any],
+    chunk: list[tuple[Any, ...]],
+) -> list[Any]:
+    return [fn(*row) for row in chunk]
+
+
+def _get_ray_actor_error_cls() -> type[BaseException]:
+    try:
+        from ray.exceptions import RayActorError  # type: ignore[import]
+
+        return RayActorError
+    except Exception:
+        return RuntimeError
 
 
 def _unwrap_ray_arg(val: Any) -> Any:
@@ -244,7 +262,7 @@ class RayExecutor(ParallelExecutor):
             worker_env=worker_env,
         )
         cluster = ray.cluster_resources()
-        total_cpus = int(cluster.get("CPU", os.cpu_count() or 1))
+        total_cpus = int(cluster.get("CPU", detect_available_cpus()))
         total_gpus = float(cluster.get("GPU", 0.0))
         self._cpus_per_task = max(1, int(cpus_per_task))
         self._gpus_per_task = float(gpus_per_task)
@@ -377,13 +395,32 @@ class RayExecutor(ParallelExecutor):
         chunksize: int | None = None,
         timeout: float | None = None,
     ) -> list[Any]:
-        del chunksize
         if not iterables:
             raise TypeError("map() requires at least one iterable.")
         rows = list(zip(*iterables, strict=False))
         if not rows:
             return []
         ray = require_ray()
+        if chunksize is not None:
+            cs = max(1, int(chunksize))
+        elif len(rows) > max(1, self._nworkers) * 4:
+            cs = _auto_chunksize(len(rows), self._nworkers, None)
+        else:
+            cs = 1
+
+        if cs > 1:
+            chunks = [rows[i : i + cs] for i in range(0, len(rows), cs)]
+            refs = [self.submit(_ray_run_chunk, fn, ch) for ch in chunks]
+            parts = (
+                list(ray.get(refs, timeout=timeout))
+                if timeout is not None
+                else list(ray.get(refs))
+            )
+            out: list[Any] = []
+            for part in parts:
+                out.extend(part)
+            return out
+
         refs = [self.submit(fn, *row) for row in rows]
         if timeout is not None:
             return list(ray.get(refs, timeout=timeout))
@@ -523,7 +560,7 @@ class RayWorkerPool:
         cluster = (
             ray.cluster_resources() if hasattr(ray, "cluster_resources") else {}
         )
-        total_cpus = int(cluster.get("CPU", os.cpu_count() or 1))
+        total_cpus = int(cluster.get("CPU", detect_available_cpus()))
         total_gpus = float(cluster.get("GPU", 0.0))
         if size is not None and int(size) > 0 and actor_factory is not None:
             n = int(size)
@@ -563,11 +600,10 @@ class RayWorkerPool:
         self._actors: list[Any] = [
             self._spawn_actor(i) for i in range(self._size)
         ]
-        self._inflight_per_slot: list[int] = [0] * self._size
         self._generations: list[int] = [0] * self._size
-        self._mirrors: list[_DriverSlotMirror] = [
-            _DriverSlotMirror() for _ in range(self._size)
-        ]
+        self._sched = _SlotScheduler(self._size, self._max_per_worker)
+        self._mirrors = self._sched.mirrors
+        self._actor_error_cls = _get_ray_actor_error_cls()
         # ref -> (slot, gen, meta, cache_updates)
         self._pending: dict[Any, tuple[int, int, Any, list[_CacheUpdate]]] = {}
         self._closed = False
@@ -595,9 +631,7 @@ class RayWorkerPool:
     def has_idle(self) -> bool:
         if self._closed:
             return False
-        return any(
-            c < self._max_per_worker for c in self._inflight_per_slot
-        )
+        return self._sched.has_idle
 
     @property
     def capabilities(self) -> ExecutorCapabilities:
@@ -637,40 +671,6 @@ class RayWorkerPool:
             self._specs_ref,
         )
 
-    def _pick_slot(
-        self,
-        spec: MethodCacheSpec | None,
-        eff_keys: Mapping[int | str, Any],
-    ) -> int:
-        candidates = [
-            i
-            for i, c in enumerate(self._inflight_per_slot)
-            if c < self._max_per_worker
-        ]
-        if not candidates:
-            candidates = list(range(self._size))
-        min_load = min(self._inflight_per_slot[i] for i in candidates)
-        best = [
-            i for i in candidates if self._inflight_per_slot[i] == min_load
-        ]
-        if spec is not None and eff_keys:
-            aff_key: int | str | None = None
-            if (
-                spec.affinity_arg is not None
-                and spec.affinity_arg in eff_keys
-            ):
-                aff_key = spec.affinity_arg
-            elif (
-                spec.affinity_kw is not None and spec.affinity_kw in eff_keys
-            ):
-                aff_key = spec.affinity_kw
-            if aff_key is not None:
-                target_val = eff_keys[aff_key]
-                for i in best:
-                    if self._mirrors[i].has_key(spec, aff_key, target_val):
-                        return i
-        return best[0]
-
     def _respawn(self, slot: int, expected_gen: int | None = None) -> None:
         if expected_gen is not None and self._generations[slot] != expected_gen:
             return
@@ -680,8 +680,7 @@ class RayWorkerPool:
         except Exception:
             pass
         self._generations[slot] += 1
-        self._mirrors[slot].reset()
-        self._inflight_per_slot[slot] = 0
+        self._sched.reset_slot(slot)
         if not self._closed:
             self._actors[slot] = self._spawn_actor(slot)
 
@@ -723,22 +722,53 @@ class RayWorkerPool:
             raise RuntimeError("RayWorkerPool is closed.")
         spec = self._cache_specs.get(method)
         eff_preview = (
-            self._mirrors[0].derive_effective_keys(
+            self._sched.mirrors[0].derive_effective_keys(
                 args, kwargs, spec, cache_keys
             )
             if spec is not None
-            else {}
+            else None
         )
-        slot = self._pick_slot(spec, eff_preview)
-        call_args, call_kwargs, eff_keys, updates = self._mirrors[
+        slot = self._sched.pick_slot(spec, eff_preview)
+        call_args, call_kwargs, eff_keys, updates = self._sched.mirrors[
             slot
-        ].prepare_call(args, kwargs, spec, cache_keys)
+        ].prepare_call(
+            args,
+            kwargs,
+            spec,
+            cache_keys,
+            precomputed_keys=eff_preview,
+        )
         ref = self._remote_call(
             slot, method, call_args, call_kwargs, spec, eff_keys
         )
-        self._inflight_per_slot[slot] += 1
+        self._sched.acquire(slot)
         self._pending[ref] = (slot, self._generations[slot], meta, updates)
         return ref
+
+    def submit_many(
+        self,
+        method: str,
+        args_iter: Iterable[tuple[Any, ...]],
+        *,
+        metas: Iterable[Any] | None = None,
+        cache_keys_iter: Iterable[Mapping[int | str, Any] | None] | None = None,
+    ) -> list[Any]:
+        """Batch-submit multiple calls to ``method``."""
+        args_list = list(args_iter)
+        if not args_list:
+            return []
+        meta_list = (
+            list(metas) if metas is not None else [None] * len(args_list)
+        )
+        ck_list = (
+            list(cache_keys_iter)
+            if cache_keys_iter is not None
+            else [None] * len(args_list)
+        )
+        return [
+            self.submit(method, *a, meta=m, cache_keys=ck)
+            for a, m, ck in zip(args_list, meta_list, ck_list, strict=True)
+        ]
 
     def wait_batch(
         self, *, max_returns: int = 16, timeout: float | None = None
@@ -746,7 +776,7 @@ class RayWorkerPool:
         if not self._pending:
             return []
         ray = require_ray()
-        from ray.exceptions import RayActorError  # type: ignore[import]
+        actor_err_cls = self._actor_error_cls
 
         done, _ = ray_wait_ready(
             list(self._pending.keys()),
@@ -759,9 +789,7 @@ class RayWorkerPool:
         entries = [self._pending.pop(ref) for ref in done]
         for slot, gen, _, _ in entries:
             if gen == self._generations[slot]:
-                self._inflight_per_slot[slot] = max(
-                    0, self._inflight_per_slot[slot] - 1
-                )
+                self._sched.release(slot)
         try:
             values = ray.get(done)
         except Exception:
@@ -772,7 +800,7 @@ class RayWorkerPool:
                 entries, values, strict=True
             ):
                 if updates and gen == self._generations[slot]:
-                    self._mirrors[slot].commit_updates(updates)
+                    self._sched.commit_updates(slot, updates)
                 out.append((val, meta, None))
             return out
 
@@ -781,9 +809,9 @@ class RayWorkerPool:
             try:
                 val = ray.get(ref)
                 if updates and gen == self._generations[slot]:
-                    self._mirrors[slot].commit_updates(updates)
+                    self._sched.commit_updates(slot, updates)
                 out.append((val, meta, None))
-            except RayActorError as exc:
+            except actor_err_cls as exc:
                 self._respawn(slot, expected_gen=gen)
                 out.append((None, meta, exc))
             except Exception as exc:
@@ -806,23 +834,21 @@ class RayWorkerPool:
         **kwargs: Any,
     ) -> Any:
         ray = require_ray()
-        from ray.exceptions import RayActorError  # type: ignore[import]
+        actor_err_cls = self._actor_error_cls
 
         ref = self.submit(method, *args, cache_keys=cache_keys, **kwargs)
         slot, gen, _, updates = self._pending.pop(ref)
         try:
             val = ray.get(ref)
             if updates and gen == self._generations[slot]:
-                self._mirrors[slot].commit_updates(updates)
+                self._sched.commit_updates(slot, updates)
             return val
-        except RayActorError:
+        except actor_err_cls:
             self._respawn(slot, expected_gen=gen)
             raise
         finally:
             if gen == self._generations[slot]:
-                self._inflight_per_slot[slot] = max(
-                    0, self._inflight_per_slot[slot] - 1
-                )
+                self._sched.release(slot)
 
     def close(self) -> None:
         if self._closed:
@@ -836,9 +862,9 @@ class RayWorkerPool:
             except Exception:
                 pass
         self._actors.clear()
-        self._inflight_per_slot = [0] * self._size
-        for m in self._mirrors:
-            m.reset()
+        self._factory_ref = None
+        self._specs_ref = None
+        self._sched.reset_all()
         if self._owns_ray:
             if ray.is_initialized():
                 ray.shutdown()
@@ -863,11 +889,10 @@ class RayActorPool:
         self._max_per_actor = max(1, int(max_inflight_per_actor))
         self._cache_specs = dict(method_cache_specs or {})
         self._actors: list[Any] = [actor_factory(i) for i in range(n)]
-        self._inflight_per_actor: list[int] = [0] * n
         self._generations: list[int] = [0] * n
-        self._mirrors: list[_DriverSlotMirror] = [
-            _DriverSlotMirror() for _ in range(n)
-        ]
+        self._sched = _SlotScheduler(n, self._max_per_actor)
+        self._mirrors = self._sched.mirrors
+        self._actor_error_cls = _get_ray_actor_error_cls()
         # ref -> (slot, gen, cache_updates)
         self._pending: dict[Any, tuple[int, int, list[_CacheUpdate]]] = {}
         self._closed = False
@@ -895,45 +920,11 @@ class RayActorPool:
     def has_idle(self) -> bool:
         if self._closed:
             return False
-        return any(c < self._max_per_actor for c in self._inflight_per_actor)
+        return self._sched.has_idle
 
     @property
     def actors(self) -> list[Any]:
         return list(self._actors)
-
-    def _pick_slot(
-        self,
-        spec: MethodCacheSpec | None,
-        cache_keys: Mapping[int | str, Any] | None,
-    ) -> int:
-        candidates = [
-            i
-            for i, c in enumerate(self._inflight_per_actor)
-            if c < self._max_per_actor
-        ]
-        if not candidates:
-            candidates = list(range(self._size))
-        min_load = min(self._inflight_per_actor[i] for i in candidates)
-        best = [
-            i for i in candidates if self._inflight_per_actor[i] == min_load
-        ]
-        if spec is not None and cache_keys:
-            aff_key: int | str | None = None
-            if (
-                spec.affinity_arg is not None
-                and spec.affinity_arg in cache_keys
-            ):
-                aff_key = spec.affinity_arg
-            elif (
-                spec.affinity_kw is not None and spec.affinity_kw in cache_keys
-            ):
-                aff_key = spec.affinity_kw
-            if aff_key is not None:
-                key = cache_keys[aff_key]
-                for i in best:
-                    if self._mirrors[i].has_key(spec, aff_key, key):
-                        return i
-        return best[0]
 
     def _respawn(self, slot: int, expected_gen: int | None = None) -> None:
         if expected_gen is not None and self._generations[slot] != expected_gen:
@@ -945,8 +936,7 @@ class RayActorPool:
             pass
         self._actors[slot] = self._actor_factory(slot)
         self._generations[slot] += 1
-        self._mirrors[slot].reset()
-        self._inflight_per_actor[slot] = 0
+        self._sched.reset_slot(slot)
 
     def submit(
         self,
@@ -958,16 +948,29 @@ class RayActorPool:
         if self._closed:
             raise RuntimeError("RayActorPool is closed.")
         spec = self._cache_specs.get(method)
-        slot = self._pick_slot(spec, cache_keys)
-        call_args, call_kwargs, eff_keys, updates = self._mirrors[
+        eff_preview = (
+            self._sched.mirrors[0].derive_effective_keys(
+                args, kwargs, spec, cache_keys
+            )
+            if spec is not None
+            else None
+        )
+        slot = self._sched.pick_slot(spec, eff_preview)
+        call_args, call_kwargs, eff_keys, updates = self._sched.mirrors[
             slot
-        ].prepare_call(args, kwargs, spec, cache_keys)
+        ].prepare_call(
+            args,
+            kwargs,
+            spec,
+            cache_keys,
+            precomputed_keys=eff_preview,
+        )
         if spec is not None and cache_keys is not None:
             call_kwargs.setdefault("_cache_keys", dict(eff_keys))
         ref = getattr(self._actors[slot], method).remote(
             *call_args, **call_kwargs
         )
-        self._inflight_per_actor[slot] += 1
+        self._sched.acquire(slot)
         self._pending[ref] = (slot, self._generations[slot], updates)
         return ref
 
@@ -978,7 +981,7 @@ class RayActorPool:
         if not self._pending:
             return []
         ray = require_ray()
-        from ray.exceptions import RayActorError  # type: ignore[import]
+        actor_err_cls = self._actor_error_cls
 
         done, _ = ray_wait_ready(
             list(self._pending.keys()),
@@ -991,14 +994,12 @@ class RayActorPool:
         entries = [self._pending.pop(ref) for ref in done]
         for slot, gen, _ in entries:
             if gen == self._generations[slot]:
-                self._inflight_per_actor[slot] = max(
-                    0, self._inflight_per_actor[slot] - 1
-                )
+                self._sched.release(slot)
         try:
             values = ray.get(done)
             for (slot, gen, updates), _ in zip(entries, values, strict=True):
                 if updates and gen == self._generations[slot]:
-                    self._mirrors[slot].commit_updates(updates)
+                    self._sched.commit_updates(slot, updates)
             return list(zip(done, values, strict=True))
         except Exception:
             out: list[tuple[Any, Any]] = []
@@ -1006,9 +1007,9 @@ class RayActorPool:
                 try:
                     val = ray.get(ref)
                     if updates and gen == self._generations[slot]:
-                        self._mirrors[slot].commit_updates(updates)
+                        self._sched.commit_updates(slot, updates)
                     out.append((ref, val))
-                except RayActorError as exc:
+                except actor_err_cls as exc:
                     self._respawn(slot, expected_gen=gen)
                     out.append((ref, exc))
                 except Exception as exc:
@@ -1023,23 +1024,21 @@ class RayActorPool:
 
     def run_one(self, method: str, *args: Any, **kwargs: Any) -> Any:
         ray = require_ray()
-        from ray.exceptions import RayActorError  # type: ignore[import]
+        actor_err_cls = self._actor_error_cls
 
         ref = self.submit(method, *args, **kwargs)
         slot, gen, updates = self._pending.pop(ref)
         try:
             val = ray.get(ref)
             if updates and gen == self._generations[slot]:
-                self._mirrors[slot].commit_updates(updates)
+                self._sched.commit_updates(slot, updates)
             return val
-        except RayActorError:
+        except actor_err_cls:
             self._respawn(slot, expected_gen=gen)
             raise
         finally:
             if gen == self._generations[slot]:
-                self._inflight_per_actor[slot] = max(
-                    0, self._inflight_per_actor[slot] - 1
-                )
+                self._sched.release(slot)
 
     def close(self) -> None:
         if self._closed:
@@ -1053,9 +1052,7 @@ class RayActorPool:
             except Exception:
                 pass
         self._actors.clear()
-        self._inflight_per_actor = [0] * self._size
-        for m in self._mirrors:
-            m.reset()
+        self._sched.reset_all()
 
 
 class StatelessRayPool:

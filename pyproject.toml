@@ -4,12 +4,13 @@ build-backend = "uv_build"
 
 [project.urls]
 Homepage = "https://github.com/LiuGaoyong/ArrayFF"
+Documentation = "https://liugaoyong.github.io/ArrayFF/"
 Repository = "https://github.com/LiuGaoyong/ArrayFF"
 Issues = "https://github.com/LiuGaoyong/ArrayFF/issues/"
 Changelog = "https://github.com/LiuGaoyong/ArrayFF/blob/main/CHANGELOG.md"
 [project]
 name = "arrayff"
-version = "0.3.0"
+version = "0.4.0"
 readme = "README.md"
 description = "The Force Field Library Based on Multiple Array Backends like NumPy, PyTorch and JAX."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]
@@ -60,6 +61,12 @@ dask-mpi = [
     "distributed>=2024.1",
 ]
 mpi = ["mpi4py>=3.1"]
+docs = [
+    "mkdocs>=1.6,<2.0",
+    "mkdocs-material>=9.5",
+    "mkdocs-static-i18n>=1.2",
+    "mkdocstrings[python]>=0.26",
+]
 
 [dependency-groups]
 dev = [

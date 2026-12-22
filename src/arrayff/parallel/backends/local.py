@@ -7,7 +7,9 @@ import multiprocessing as mp
 import multiprocessing.connection as mp_conn
 import os
 import pickle
+import selectors
 import sys
+import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Self
@@ -20,10 +22,16 @@ from arrayff.parallel.protocol import (
     WorkerCacheMixin,
     _CacheUpdate,
     _DriverSlotMirror,
+    _preferred_temp_dir,
+    _SlotScheduler,
+    _unlink_quiet,
     _validate_return_when,
     resolve_broadcast,
 )
-from arrayff.parallel.registry import mark_worker_process
+from arrayff.parallel.registry import (
+    detect_available_cpus,
+    mark_worker_process,
+)
 from arrayff.parallel.threads import (
     _acquire_process_thread_limit,
     _release_process_thread_limit,
@@ -83,7 +91,7 @@ _PROCESS_CAPS = ExecutorCapabilities(
 
 def _resolve_nworkers(nworkers: int | None) -> int:
     if nworkers is None or int(nworkers) <= 0:
-        return max(1, os.cpu_count() or 1)
+        return detect_available_cpus()
     return int(nworkers)
 
 
@@ -115,11 +123,22 @@ def _is_non_object_ndarray(value: Any) -> bool:
     return not bool(value.dtype.hasobject)
 
 
+def _is_non_object_ndarray_dict(value: Any) -> bool:
+    if not isinstance(value, dict) or not value:
+        return False
+    return all(
+        isinstance(k, str) and _is_non_object_ndarray(v)
+        for k, v in value.items()
+    )
+
+
 def _scatter_local_process(value: Any) -> BroadcastHandle[Any]:
     if isinstance(value, BroadcastHandle):
         return value
     if _is_non_object_ndarray(value):
         return BroadcastHandle.from_shm_array(value)
+    if _is_non_object_ndarray_dict(value):
+        return BroadcastHandle.from_shm_dict(value)
     return BroadcastHandle.from_file(value)
 
 
@@ -152,13 +171,21 @@ def _process_worker_init(
     global _WORKER_SHARED_STATE, _WORKER_FN
     mark_worker_process(True)
     limit_threads(worker_threads, overwrite=True)
-    if shared_state is not None and state_factory is not None:
-        _WORKER_SHARED_STATE = state_factory(shared_state)
+    raw_state = resolve_broadcast(shared_state)
+    if raw_state is not None and state_factory is not None:
+        _WORKER_SHARED_STATE = state_factory(raw_state)
     else:
-        _WORKER_SHARED_STATE = shared_state
+        _WORKER_SHARED_STATE = raw_state
     _WORKER_FN = worker_fn
     if user_init is not None:
         user_init(*user_initargs)
+
+
+def _invoke_thread_chunk(
+    fn: Callable[..., Any],
+    chunk: list[tuple[Any, ...]],
+) -> list[Any]:
+    return [fn(*row) for row in chunk]
 
 
 def _invoke_with_shared_state(fn: Callable[..., Any], item: Any) -> Any:
@@ -403,13 +430,29 @@ class ThreadExecutor(ParallelExecutor):
         chunksize: int | None = None,
         timeout: float | None = None,
     ) -> list[Any]:
-        del chunksize
         if not iterables:
             raise TypeError("map() requires at least one iterable.")
         seqs = [list(it) for it in iterables]
-        if not seqs[0]:
+        n_items = min(len(s) for s in seqs)
+        if n_items == 0:
             return []
-        return list(self._pool.map(fn, *seqs, timeout=timeout))
+        if chunksize is not None:
+            cs = max(1, int(chunksize))
+        elif n_items >= max(64, self._nworkers * 8):
+            cs = _auto_chunksize(n_items, self._nworkers, None)
+        else:
+            cs = 1
+        if cs <= 1:
+            return list(self._pool.map(fn, *seqs, timeout=timeout))
+        rows = list(zip(*seqs, strict=False))
+        chunks = [rows[i : i + cs] for i in range(0, len(rows), cs)]
+        nested = self._pool.map(
+            _invoke_thread_chunk, [fn] * len(chunks), chunks, timeout=timeout
+        )
+        out: list[Any] = []
+        for part in nested:
+            out.extend(part)
+        return out
 
     def shutdown(self, wait: bool = True) -> None:
         try:
@@ -442,21 +485,49 @@ class ProcessExecutor(ParallelExecutor):
         self._nworkers = _resolve_nworkers(nworkers)
         self._worker_threads = max(1, int(worker_threads))
         self._bound_fn = _worker_fn
+        self._owned_state_handle: BroadcastHandle[Any] | None = None
+        staged_state = shared_state
+        if shared_state is not None and not isinstance(
+            shared_state, BroadcastHandle
+        ):
+            if _is_non_object_ndarray(
+                shared_state
+            ) or _is_non_object_ndarray_dict(shared_state):
+                self._owned_state_handle = _scatter_local_process(shared_state)
+                staged_state = self._owned_state_handle
+            elif self._nworkers >= 4:
+                try:
+                    raw = pickle.dumps(
+                        shared_state, protocol=pickle.HIGHEST_PROTOCOL
+                    )
+                    if len(raw) > 32 * 1024:
+                        self._owned_state_handle = BroadcastHandle.from_file(
+                            shared_state
+                        )
+                        staged_state = self._owned_state_handle
+                except Exception:
+                    pass
         ctx_name = mp_context or _default_mp_context_name()
         ctx = mp.get_context(ctx_name)
-        self._pool = cf.ProcessPoolExecutor(
-            max_workers=self._nworkers,
-            mp_context=ctx,
-            initializer=_process_worker_init,
-            initargs=(
-                self._worker_threads,
-                shared_state,
-                state_factory,
-                initializer,
-                tuple(initargs),
-                _worker_fn,
-            ),
-        )
+        try:
+            self._pool = cf.ProcessPoolExecutor(
+                max_workers=self._nworkers,
+                mp_context=ctx,
+                initializer=_process_worker_init,
+                initargs=(
+                    self._worker_threads,
+                    staged_state,
+                    state_factory,
+                    initializer,
+                    tuple(initargs),
+                    _worker_fn,
+                ),
+            )
+        except Exception:
+            if self._owned_state_handle is not None:
+                self._owned_state_handle.release()
+                self._owned_state_handle = None
+            raise
 
     @property
     def nworkers(self) -> int:
@@ -553,7 +624,12 @@ class ProcessExecutor(ParallelExecutor):
         return out
 
     def shutdown(self, wait: bool = True) -> None:
-        self._pool.shutdown(wait=wait)
+        try:
+            self._pool.shutdown(wait=wait)
+        finally:
+            if self._owned_state_handle is not None:
+                self._owned_state_handle.release()
+                self._owned_state_handle = None
 
 
 def _resolve_worker_args_and_cache(
@@ -656,6 +732,31 @@ class SerialWorkerPool:
         )
         return cid
 
+    def submit_many(
+        self,
+        method: str,
+        args_iter: Iterable[tuple[Any, ...]],
+        *,
+        metas: Iterable[Any] | None = None,
+        cache_keys_iter: Iterable[Mapping[int | str, Any] | None] | None = None,
+    ) -> list[int]:
+        """Batch-submit multiple calls to ``method``."""
+        args_list = list(args_iter)
+        if not args_list:
+            return []
+        meta_list = (
+            list(metas) if metas is not None else [None] * len(args_list)
+        )
+        ck_list = (
+            list(cache_keys_iter)
+            if cache_keys_iter is not None
+            else [None] * len(args_list)
+        )
+        return [
+            self.submit(method, *a, meta=m, cache_keys=ck)
+            for a, m, ck in zip(args_list, meta_list, ck_list, strict=True)
+        ]
+
     def _exec_entry(
         self,
         method: str,
@@ -750,13 +851,26 @@ def _local_pool_worker_main(
         # Two-phase boot handshake: Process.start() passes only tiny args
         # (well below the 64 KiB Linux pipe buffer so forkserver/spawn calls
         # never serialize on large worker_factory pickles). Once booted, the
-        # child signals readiness to read the single-pickled init payload.
+        # child signals readiness to read either an inline init payload (b"I")
+        # or a single shared /dev/shm file path (b"F").
         conn.send_bytes(b"B")
-        worker_factory, cache_specs = pickle.loads(conn.recv_bytes())
+        init_msg = conn.recv_bytes()
+        if init_msg[:1] == b"F":
+            with open(init_msg[1:].decode("utf-8"), "rb") as fh:
+                worker_factory, cache_specs = pickle.load(fh)
+        elif init_msg[:1] == b"I":
+            worker_factory, cache_specs = pickle.loads(init_msg[1:])
+        else:
+            worker_factory, cache_specs = pickle.loads(init_msg)
         worker = worker_factory(slot)
     except BaseException as exc:
         try:
-            conn.send(("init_err", f"{type(exc).__name__}: {exc}"))
+            conn.send_bytes(
+                pickle.dumps(
+                    ("init_err", f"{type(exc).__name__}: {exc}"),
+                    protocol=pickle.HIGHEST_PROTOCOL,
+                )
+            )
         except Exception:
             pass
         finally:
@@ -764,20 +878,23 @@ def _local_pool_worker_main(
         return
 
     try:
-        conn.send(("ready", None))
+        conn.send_bytes(
+            pickle.dumps(("ready", None), protocol=pickle.HIGHEST_PROTOCOL)
+        )
     except Exception:
         conn.close()
         return
 
+    method_cache: dict[str, Callable[..., Any]] = {}
     try:
         while True:
             try:
-                msg = conn.recv()
+                raw_msg = conn.recv_bytes()
             except (EOFError, OSError):
                 break
-            if msg is None:
+            if not raw_msg:
                 break
-            call_id, method, args, kwargs, cache_keys = msg
+            call_id, method, args, kwargs, cache_keys = pickle.loads(raw_msg)
             try:
                 r_args, r_kwargs = _resolve_worker_args_and_cache(
                     worker,
@@ -787,10 +904,24 @@ def _local_pool_worker_main(
                     cache_specs,
                     cache_keys,
                 )
-                result = getattr(worker, method)(*r_args, **r_kwargs)
-                conn.send((call_id, True, result))
+                bound = method_cache.get(method)
+                if bound is None:
+                    bound = getattr(worker, method)
+                    method_cache[method] = bound
+                result = bound(*r_args, **r_kwargs)
+                conn.send_bytes(
+                    pickle.dumps(
+                        (call_id, True, result),
+                        protocol=pickle.HIGHEST_PROTOCOL,
+                    )
+                )
             except Exception as exc:
-                conn.send((call_id, False, exc))
+                conn.send_bytes(
+                    pickle.dumps(
+                        (call_id, False, exc),
+                        protocol=pickle.HIGHEST_PROTOCOL,
+                    )
+                )
     finally:
         close_fn = getattr(worker, "close", None)
         if callable(close_fn):
@@ -808,10 +939,13 @@ class LocalWorkerPool:
     """Fixed-size persistent local multiprocessing pool with affinity & respawn.
 
     Each slot runs in a dedicated child process communicating with the driver
-    over a private duplex pipe. Supports:
+    over a private duplex pipe monitored by a persistent OS selector
+    (``epoll`` on Linux / ``kqueue`` on macOS) using protocol-5 framing.
+    Supports:
 
     * One-time warm worker initialization (e.g. MLIP calculator, filters);
-    * Positional and keyword cache-affinity routing via ``MethodCacheSpec``;
+    * Two-phase parallel spawn with single-pickle ``/dev/shm`` factory staging;
+    * O(1) load-balanced & cache-affinity routing via ``MethodCacheSpec``;
     * Deferred mirror commit (failed calls never poison driver caches);
     * Per-task exception isolation via ``(result, meta, exc)`` triples;
     * Crash isolation and automatic single-slot respawn on child crash/OOM.
@@ -836,10 +970,12 @@ class LocalWorkerPool:
         self._procs: list[Any] = [None] * self._size
         self._conns: list[Any] = [None] * self._size
         self._generations: list[int] = [0] * self._size
-        self._inflight_per_slot: list[int] = [0] * self._size
-        self._mirrors: list[_DriverSlotMirror] = [
-            _DriverSlotMirror() for _ in range(self._size)
-        ]
+        self._sched = _SlotScheduler(self._size, self._max_per_worker)
+        # Keep compatibility aliases pointing to scheduler structures.
+        self._mirrors = self._sched.mirrors
+        self._selector: selectors.BaseSelector | None = None
+        if sys.platform != "win32":
+            self._selector = selectors.DefaultSelector()
         # call_id -> (slot, gen, meta, cache_updates)
         self._pending: dict[int, tuple[int, int, Any, list[_CacheUpdate]]] = {}
         self._buffered: list[tuple[Any, Any, BaseException | None]] = []
@@ -874,9 +1010,7 @@ class LocalWorkerPool:
     def has_idle(self) -> bool:
         if self._closed:
             return False
-        return any(
-            c < self._max_per_worker for c in self._inflight_per_slot
-        )
+        return self._sched.has_idle
 
     @property
     def capabilities(self) -> ExecutorCapabilities:
@@ -888,6 +1022,37 @@ class LocalWorkerPool:
         del broadcast
         return _scatter_local_process(value)
 
+    def _register_slot_selector(self, slot: int, proc: Any, conn: Any) -> None:
+        sel = self._selector
+        if sel is None:
+            return
+        try:
+            sel.register(conn, selectors.EVENT_READ, ("conn", slot))
+        except (KeyError, ValueError, OSError):
+            pass
+        sentinel = getattr(proc, "sentinel", None)
+        if sentinel is not None:
+            try:
+                sel.register(sentinel, selectors.EVENT_READ, ("proc", slot))
+            except (KeyError, ValueError, OSError):
+                pass
+
+    def _unregister_slot_selector(self, proc: Any, conn: Any) -> None:
+        sel = self._selector
+        if sel is None:
+            return
+        if conn is not None:
+            try:
+                sel.unregister(conn)
+            except (KeyError, ValueError, OSError):
+                pass
+        sentinel = getattr(proc, "sentinel", None)
+        if sentinel is not None:
+            try:
+                sel.unregister(sentinel)
+            except (KeyError, ValueError, OSError):
+                pass
+
     def _spawn_slots_batch(self, slots: Sequence[int]) -> None:
         """Spawn ``slots`` concurrently and wait for all ready handshakes."""
         slot_list = list(slots)
@@ -897,6 +1062,23 @@ class LocalWorkerPool:
             (self._worker_factory, self._cache_specs),
             protocol=pickle.HIGHEST_PROTOCOL,
         )
+        shm_init_path: str | None = None
+        wire_init = b"I" + init_payload
+        if len(init_payload) > 65536 and len(slot_list) >= 4:
+            shm_dir = _preferred_temp_dir(len(init_payload) * 2)
+            if shm_dir is not None:
+                fd, shm_init_path = tempfile.mkstemp(
+                    prefix="arrayff_poolinit_", suffix=".pkl", dir=shm_dir
+                )
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(init_payload)
+                    wire_init = b"F" + shm_init_path.encode("utf-8")
+                except OSError:
+                    _unlink_quiet(shm_init_path)
+                    shm_init_path = None
+                    wire_init = b"I" + init_payload
+
         # slot -> (proc, parent_conn, phase: "boot" | "init")
         pending: dict[int, tuple[Any, Any, str]] = {}
         try:
@@ -942,11 +1124,11 @@ class LocalWorkerPool:
                                     f"LocalWorkerPool slot {slot} sent "
                                     f"unexpected boot tag: {tag!r}"
                                 )
-                            parent_conn.send_bytes(init_payload)
+                            parent_conn.send_bytes(wire_init)
                             pending[slot] = (proc, parent_conn, "init")
                             continue
                         pending.pop(slot, None)
-                        status, detail = parent_conn.recv()
+                        status, detail = pickle.loads(parent_conn.recv_bytes())
                         if status != "ready":
                             parent_conn.close()
                             if proc.is_alive():
@@ -958,8 +1140,8 @@ class LocalWorkerPool:
                             )
                         self._procs[slot] = proc
                         self._conns[slot] = parent_conn
-                        self._mirrors[slot].reset()
-                        self._inflight_per_slot[slot] = 0
+                        self._sched.reset_slot(slot)
+                        self._register_slot_selector(slot, proc, parent_conn)
                     else:
                         pending.pop(slot, None)
                         parent_conn.close()
@@ -978,6 +1160,9 @@ class LocalWorkerPool:
                     proc.terminate()
                 proc.join(timeout=1.0)
             raise
+        finally:
+            if shm_init_path is not None:
+                _unlink_quiet(shm_init_path)
 
     def _spawn_slot(self, slot: int) -> None:
         self._spawn_slots_batch([slot])
@@ -987,10 +1172,11 @@ class LocalWorkerPool:
         proc = self._procs[slot]
         self._conns[slot] = None
         self._procs[slot] = None
+        self._unregister_slot_selector(proc, conn)
         if conn is not None:
             if graceful:
                 try:
-                    conn.send(None)
+                    conn.send_bytes(b"")
                 except Exception:
                     pass
             try:
@@ -1022,45 +1208,10 @@ class LocalWorkerPool:
             failed.append((None, meta, RuntimeError(reason)))
         self._teardown_slot(slot, graceful=False)
         self._generations[slot] += 1
-        self._mirrors[slot].reset()
-        self._inflight_per_slot[slot] = 0
+        self._sched.reset_slot(slot)
         if not self._closed:
             self._spawn_slot(slot)
         return failed
-
-    def _pick_slot(
-        self,
-        spec: MethodCacheSpec | None,
-        eff_keys: Mapping[int | str, Any],
-    ) -> int:
-        candidates = [
-            i
-            for i, c in enumerate(self._inflight_per_slot)
-            if c < self._max_per_worker
-        ]
-        if not candidates:
-            candidates = list(range(self._size))
-        min_load = min(self._inflight_per_slot[i] for i in candidates)
-        best = [
-            i for i in candidates if self._inflight_per_slot[i] == min_load
-        ]
-        if spec is not None and eff_keys:
-            aff_key: int | str | None = None
-            if (
-                spec.affinity_arg is not None
-                and spec.affinity_arg in eff_keys
-            ):
-                aff_key = spec.affinity_arg
-            elif (
-                spec.affinity_kw is not None and spec.affinity_kw in eff_keys
-            ):
-                aff_key = spec.affinity_kw
-            if aff_key is not None:
-                target_val = eff_keys[aff_key]
-                for i in best:
-                    if self._mirrors[i].has_key(spec, aff_key, target_val):
-                        return i
-        return best[0]
 
     def submit(
         self,
@@ -1074,35 +1225,78 @@ class LocalWorkerPool:
             raise RuntimeError("LocalWorkerPool is closed.")
         spec = self._cache_specs.get(method)
         eff_preview = (
-            self._mirrors[0].derive_effective_keys(
+            self._sched.mirrors[0].derive_effective_keys(
                 args, kwargs, spec, cache_keys
             )
             if spec is not None
-            else {}
+            else None
         )
-        slot = self._pick_slot(spec, eff_preview)
-        call_args, call_kwargs, eff_keys, updates = self._mirrors[
+        slot = self._sched.pick_slot(spec, eff_preview)
+        call_args, call_kwargs, eff_keys, updates = self._sched.mirrors[
             slot
-        ].prepare_call(args, kwargs, spec, cache_keys)
+        ].prepare_call(
+            args,
+            kwargs,
+            spec,
+            cache_keys,
+            precomputed_keys=eff_preview,
+        )
         cid = self._next_id
         self._next_id += 1
+        frame = pickle.dumps(
+            (cid, method, call_args, call_kwargs, eff_keys),
+            protocol=pickle.HIGHEST_PROTOCOL,
+        )
         conn = self._conns[slot]
         try:
-            conn.send((cid, method, call_args, call_kwargs, eff_keys))
+            conn.send_bytes(frame)
         except (BrokenPipeError, EOFError, OSError):
             # Slot died while idle; respawn once and retry send.
             self._handle_slot_crash(
                 slot, f"LocalWorkerPool slot {slot} crashed before send."
             )
-            call_args, call_kwargs, eff_keys, updates = self._mirrors[
+            call_args, call_kwargs, eff_keys, updates = self._sched.mirrors[
                 slot
-            ].prepare_call(args, kwargs, spec, cache_keys)
-            self._conns[slot].send(
-                (cid, method, call_args, call_kwargs, eff_keys)
+            ].prepare_call(
+                args,
+                kwargs,
+                spec,
+                cache_keys,
+                precomputed_keys=eff_preview,
             )
-        self._inflight_per_slot[slot] += 1
+            frame = pickle.dumps(
+                (cid, method, call_args, call_kwargs, eff_keys),
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+            self._conns[slot].send_bytes(frame)
+        self._sched.acquire(slot)
         self._pending[cid] = (slot, self._generations[slot], meta, updates)
         return cid
+
+    def submit_many(
+        self,
+        method: str,
+        args_iter: Iterable[tuple[Any, ...]],
+        *,
+        metas: Iterable[Any] | None = None,
+        cache_keys_iter: Iterable[Mapping[int | str, Any] | None] | None = None,
+    ) -> list[int]:
+        """Batch-submit multiple calls to ``method``."""
+        args_list = list(args_iter)
+        if not args_list:
+            return []
+        meta_list = (
+            list(metas) if metas is not None else [None] * len(args_list)
+        )
+        ck_list = (
+            list(cache_keys_iter)
+            if cache_keys_iter is not None
+            else [None] * len(args_list)
+        )
+        return [
+            self.submit(method, *a, meta=m, cache_keys=ck)
+            for a, m, ck in zip(args_list, meta_list, ck_list, strict=True)
+        ]
 
     def _active_wait_handles(
         self,
@@ -1121,63 +1315,55 @@ class LocalWorkerPool:
                 mapping[proc.sentinel] = ("proc", slot)
         return handles, mapping
 
-    def _drain_ready_once(
+    def _consume_event(
         self,
-        ready: list[Any],
-        mapping: dict[Any, tuple[str, int]],
-        limit: int,
+        kind: str,
+        slot: int,
+        crashed_slots: set[int],
         out: list[tuple[Any, Any, BaseException | None]],
     ) -> None:
-        crashed_slots: set[int] = set()
-        for handle in ready:
-            if len(out) >= limit:
-                break
-            kind, slot = mapping[handle]
-            if slot in crashed_slots:
-                continue
-            if kind == "proc":
-                proc = self._procs[slot]
-                code = None if proc is None else proc.exitcode
-                crashed_slots.add(slot)
-                out.extend(
-                    self._handle_slot_crash(
-                        slot,
-                        f"LocalWorkerPool slot {slot} crashed "
-                        f"(exitcode={code}).",
-                    )
+        if slot in crashed_slots:
+            return
+        if kind == "proc":
+            proc = self._procs[slot]
+            code = None if proc is None else proc.exitcode
+            crashed_slots.add(slot)
+            out.extend(
+                self._handle_slot_crash(
+                    slot,
+                    f"LocalWorkerPool slot {slot} crashed (exitcode={code}).",
                 )
-                continue
-            conn = self._conns[slot]
-            if conn is None:
-                continue
-            try:
-                call_id, ok, payload = conn.recv()
-            except (EOFError, OSError):
-                proc = self._procs[slot]
-                code = None if proc is None else proc.exitcode
-                crashed_slots.add(slot)
-                out.extend(
-                    self._handle_slot_crash(
-                        slot,
-                        f"LocalWorkerPool slot {slot} pipe closed "
-                        f"(exitcode={code}).",
-                    )
+            )
+            return
+        conn = self._conns[slot]
+        if conn is None:
+            return
+        try:
+            call_id, ok, payload = pickle.loads(conn.recv_bytes())
+        except (EOFError, OSError):
+            proc = self._procs[slot]
+            code = None if proc is None else proc.exitcode
+            crashed_slots.add(slot)
+            out.extend(
+                self._handle_slot_crash(
+                    slot,
+                    f"LocalWorkerPool slot {slot} pipe closed "
+                    f"(exitcode={code}).",
                 )
-                continue
-            entry = self._pending.pop(call_id, None)
-            if entry is None:
-                continue
-            e_slot, e_gen, meta, updates = entry
-            if e_gen == self._generations[e_slot]:
-                self._inflight_per_slot[e_slot] = max(
-                    0, self._inflight_per_slot[e_slot] - 1
-                )
-            if ok:
-                if updates and e_gen == self._generations[e_slot]:
-                    self._mirrors[e_slot].commit_updates(updates)
-                out.append((payload, meta, None))
-            else:
-                out.append((None, meta, payload))
+            )
+            return
+        entry = self._pending.pop(call_id, None)
+        if entry is None:
+            return
+        e_slot, e_gen, meta, updates = entry
+        if e_gen == self._generations[e_slot]:
+            self._sched.release(e_slot)
+        if ok:
+            if updates and e_gen == self._generations[e_slot]:
+                self._sched.commit_updates(e_slot, updates)
+            out.append((payload, meta, None))
+        else:
+            out.append((None, meta, payload))
 
     def wait_batch(
         self, *, max_returns: int = 16, timeout: float | None = None
@@ -1192,6 +1378,34 @@ class LocalWorkerPool:
                 return out
         if not self._pending:
             return out
+
+        sel = self._selector
+        if sel is not None:
+            eff_timeout = 0.0 if out else timeout
+            events = sel.select(timeout=eff_timeout)
+            if not events:
+                return out
+            crashed: set[int] = set()
+            for key, _ in events:
+                if len(out) >= limit:
+                    break
+                kind, slot = key.data
+                self._consume_event(kind, slot, crashed, out)
+            while len(out) < limit and self._pending:
+                extra = sel.select(timeout=0.0)
+                if not extra:
+                    break
+                before = len(out)
+                crashed2: set[int] = set()
+                for key, _ in extra:
+                    if len(out) >= limit:
+                        break
+                    kind, slot = key.data
+                    self._consume_event(kind, slot, crashed2, out)
+                if len(out) == before:
+                    break
+            return out
+
         handles, mapping = self._active_wait_handles()
         if not handles:
             return out
@@ -1199,17 +1413,26 @@ class LocalWorkerPool:
         ready = list(mp_conn.wait(handles, timeout=eff_timeout))
         if not ready:
             return out
-        self._drain_ready_once(ready, mapping, limit, out)
-        # Non-blocking drain for any additional already-completed messages.
+        crashed_w: set[int] = set()
+        for handle in ready:
+            if len(out) >= limit:
+                break
+            kind, slot = mapping[handle]
+            self._consume_event(kind, slot, crashed_w, out)
         while len(out) < limit and self._pending:
             handles2, mapping2 = self._active_wait_handles()
             if not handles2:
                 break
-            extra = list(mp_conn.wait(handles2, timeout=0.0))
-            if not extra:
+            extra_w = list(mp_conn.wait(handles2, timeout=0.0))
+            if not extra_w:
                 break
             before = len(out)
-            self._drain_ready_once(extra, mapping2, limit, out)
+            crashed_w2: set[int] = set()
+            for handle in extra_w:
+                if len(out) >= limit:
+                    break
+                kind, slot = mapping2[handle]
+                self._consume_event(kind, slot, crashed_w2, out)
             if len(out) == before:
                 break
         return out
@@ -1255,5 +1478,10 @@ class LocalWorkerPool:
         self._buffered.clear()
         for slot in range(self._size):
             self._teardown_slot(slot, graceful=True)
-            self._mirrors[slot].reset()
-            self._inflight_per_slot[slot] = 0
+        self._sched.reset_all()
+        if self._selector is not None:
+            try:
+                self._selector.close()
+            except Exception:
+                pass
+            self._selector = None

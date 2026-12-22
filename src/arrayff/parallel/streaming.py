@@ -126,7 +126,7 @@ def iter_ordered[T](
         else max(1, int(buffer_limit))
     )
     max_ret = (
-        max(1, min(16, window))
+        max(1, min(max(16, n_workers), window))
         if batch_returns is None
         else max(1, int(batch_returns))
     )
@@ -278,7 +278,7 @@ def iter_ordered_pool[T](
         else max(1, int(buffer_limit))
     )
     max_ret = (
-        max(1, min(16, window))
+        max(1, min(max(16, pool_size), window))
         if batch_returns is None
         else max(1, int(batch_returns))
     )
@@ -287,9 +287,42 @@ def iter_ordered_pool[T](
     it = enumerate(items)
     exhausted = False
     pending = 0
+    submit_many_fn = getattr(pool, "submit_many", None)
 
     def _refill() -> None:
         nonlocal exhausted, pending
+        if callable(submit_many_fn) and kwargs_fn is None:
+            budget = min(window - pending, buf_cap - len(reorder))
+            if budget <= 0 or exhausted or not pool.has_idle:
+                return
+            cap_wave = min(budget, max(1, pool_size))
+            batch_args: list[tuple[Any, ...]] = []
+            batch_metas: list[int] = []
+            batch_ckeys: list[Mapping[int | str, Any] | None] = []
+            for _ in range(cap_wave):
+                try:
+                    ordinal, item = next(it)
+                except StopIteration:
+                    exhausted = True
+                    break
+                batch_args.append(
+                    (item,) if args_fn is None else tuple(args_fn(item))
+                )
+                batch_metas.append(ordinal)
+                if cache_keys_fn is not None:
+                    batch_ckeys.append(cache_keys_fn(item))
+            if batch_args:
+                submit_many_fn(
+                    method,
+                    batch_args,
+                    metas=batch_metas,
+                    cache_keys_iter=(
+                        batch_ckeys if cache_keys_fn is not None else None
+                    ),
+                )
+                pending += len(batch_args)
+            return
+
         while (
             not exhausted
             and pending < window

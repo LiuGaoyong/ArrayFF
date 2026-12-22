@@ -39,11 +39,36 @@ _VALID_RETURN_WHEN = ("FIRST_COMPLETED", "ALL_COMPLETED")
 _BROADCAST_CACHE_LOCK = threading.Lock()
 _BROADCAST_FILE_CACHE: OrderedDict[str, Any] = OrderedDict()
 _BROADCAST_CACHE_MAX = 32
+_MPI_BCAST_CACHE_LOCK = threading.Lock()
+_MPI_BCAST_CACHE: OrderedDict[str, Any] = OrderedDict()
+_MPI_BCAST_CACHE_MAX = 32
+_DEV_SHM_MIN_FREE_BYTES = 64 * 1024 * 1024
+
+
+def _preferred_temp_dir(
+    min_free_bytes: int = _DEV_SHM_MIN_FREE_BYTES,
+) -> str | None:
+    """Return ``/dev/shm`` on Linux when writable with enough free space."""
+    if not sys.platform.startswith("linux"):
+        return None
+    shm_dir = "/dev/shm"
+    if not (os.path.isdir(shm_dir) and os.access(shm_dir, os.W_OK)):
+        return None
+    try:
+        st = os.statvfs(shm_dir)
+        free = int(st.f_bavail) * int(st.f_frsize)
+        if free >= max(_DEV_SHM_MIN_FREE_BYTES, int(min_free_bytes)):
+            return shm_dir
+    except OSError:
+        return None
+    return None
 
 
 def _after_fork_broadcast_cache() -> None:
     with _BROADCAST_CACHE_LOCK:
         _BROADCAST_FILE_CACHE.clear()
+    with _MPI_BCAST_CACHE_LOCK:
+        _MPI_BCAST_CACHE.clear()
 
 
 if hasattr(os, "register_at_fork"):
@@ -74,9 +99,26 @@ def _close_bundle_quiet(bundle: Any) -> None:
 
 
 def clear_broadcast_cache() -> None:
-    """Clear the worker-local LRU cache used by file-backed broadcasts."""
+    """Clear worker-local LRU caches used by file and MPI broadcasts."""
     with _BROADCAST_CACHE_LOCK:
         _BROADCAST_FILE_CACHE.clear()
+    with _MPI_BCAST_CACHE_LOCK:
+        _MPI_BCAST_CACHE.clear()
+
+
+def _register_mpi_broadcast(key: str, value: Any) -> None:
+    """Store an MPI-broadcast read-only object in the worker LRU cache."""
+    with _MPI_BCAST_CACHE_LOCK:
+        _MPI_BCAST_CACHE[key] = value
+        _MPI_BCAST_CACHE.move_to_end(key)
+        while len(_MPI_BCAST_CACHE) > _MPI_BCAST_CACHE_MAX:
+            _MPI_BCAST_CACHE.popitem(last=False)
+
+
+def _evict_mpi_broadcast(key: str) -> None:
+    """Remove an MPI-broadcast entry from the local cache."""
+    with _MPI_BCAST_CACHE_LOCK:
+        _MPI_BCAST_CACHE.pop(key, None)
 
 
 @dc.dataclass(frozen=True)
@@ -181,24 +223,37 @@ class BroadcastHandle[T]:
 
     @classmethod
     def from_file(cls, value: T) -> BroadcastHandle[T]:
-        """Stage ``value`` into a driver-owned temporary pickle file."""
+        """Stage ``value`` into a driver-owned temporary pickle file.
+
+        On Linux, prefers RAM-backed ``/dev/shm`` when writable with sufficient
+        headroom, falling back automatically to the default temp directory.
+        """
         token = f"file:{uuid.uuid4().hex}"
-        fd, path = tempfile.mkstemp(prefix="arrayff_bcast_", suffix=".pkl")
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                pickle.dump(value, fh, protocol=pickle.HIGHEST_PROTOCOL)
-        except Exception:
-            _unlink_quiet(path)
-            raise
-        return cls(
-            kind="file",
-            key=token,
-            payload=path,
-            resource=path,
-            cleanup=_unlink_quiet,
-            cleanup_args=(path,),
-            _owner=True,
-        )
+        shm_dir = _preferred_temp_dir(128 * 1024 * 1024)
+        for target_dir in ((shm_dir, None) if shm_dir is not None else (None,)):
+            fd, path = tempfile.mkstemp(
+                prefix="arrayff_bcast_", suffix=".pkl", dir=target_dir
+            )
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    pickle.dump(value, fh, protocol=pickle.HIGHEST_PROTOCOL)
+                return cls(
+                    kind="file",
+                    key=token,
+                    payload=path,
+                    resource=path,
+                    cleanup=_unlink_quiet,
+                    cleanup_args=(path,),
+                    _owner=True,
+                )
+            except OSError:
+                _unlink_quiet(path)
+                if target_dir is None:
+                    raise
+            except Exception:
+                _unlink_quiet(path)
+                raise
+        raise RuntimeError("Failed to create broadcast temp file.")
 
     @classmethod
     def from_shm_array(cls, arr: Any) -> BroadcastHandle[Any]:
@@ -214,6 +269,47 @@ class BroadcastHandle[T]:
             resource=bundle,
             cleanup=_close_bundle_quiet,
             cleanup_args=(bundle,),
+            _owner=True,
+        )
+
+    @classmethod
+    def from_shm_dict(cls, arrays: Mapping[str, Any]) -> BroadcastHandle[Any]:
+        """Stage a dict of non-object NumPy arrays into POSIX shared memory."""
+        from arrayff.parallel.shm import SharedArrayBundle
+
+        bundle = SharedArrayBundle(arrays)
+        ref = bundle.ref
+        return cls(
+            kind="shm_dict",
+            key=f"shm_dict:{ref.shm_name}",
+            payload=ref,
+            resource=bundle,
+            cleanup=_close_bundle_quiet,
+            cleanup_args=(bundle,),
+            _owner=True,
+        )
+
+    @classmethod
+    def from_mpi_bcast(
+        cls,
+        value: T,
+        *,
+        key: str | None = None,
+        on_release: Callable[[str], Any] | None = None,
+    ) -> BroadcastHandle[T]:
+        """Wrap an object broadcast across MPI worker ranks."""
+        tok = key or f"mpi_bcast:{uuid.uuid4().hex}"
+        _register_mpi_broadcast(tok, value)
+        cleanup_fn = (
+            on_release if on_release is not None else _evict_mpi_broadcast
+        )
+        return cls(
+            kind="mpi_bcast",
+            key=tok,
+            payload=None,
+            resource=value,
+            cleanup=cleanup_fn,
+            cleanup_args=(tok,),
             _owner=True,
         )
 
@@ -274,6 +370,23 @@ class BroadcastHandle[T]:
                 self._payload, cache=True, readonly=True, copy=False
             )
             return cast(T, arrays["_"])
+        if kind == "shm_dict":
+            from arrayff.parallel.shm import resolve_shared_arrays
+
+            arrays, _ = resolve_shared_arrays(
+                self._payload, cache=True, readonly=True, copy=False
+            )
+            return cast(T, arrays)
+        if kind == "mpi_bcast":
+            if self._owner and self._resource is not None:
+                return cast(T, self._resource)
+            with _MPI_BCAST_CACHE_LOCK:
+                if self._key in _MPI_BCAST_CACHE:
+                    _MPI_BCAST_CACHE.move_to_end(self._key)
+                    return cast(T, _MPI_BCAST_CACHE[self._key])
+            raise KeyError(
+                f"MPI broadcast handle {self._key!r} not found in worker cache."
+            )
         if kind == "ray":
             from arrayff.parallel.registry import require_ray
 
@@ -593,6 +706,8 @@ class _DriverSlotMirror:
         kwargs: Mapping[str, Any],
         spec: MethodCacheSpec | None,
         cache_keys: Mapping[int | str, Any] | None,
+        *,
+        precomputed_keys: dict[int | str, Any] | None = None,
     ) -> tuple[
         tuple[Any, ...],
         dict[str, Any],
@@ -602,7 +717,11 @@ class _DriverSlotMirror:
         """Replace cached arguments with ``CACHE_SENTINEL`` without mutating."""
         if spec is None:
             return args, dict(kwargs), {}, []
-        eff = self.derive_effective_keys(args, kwargs, spec, cache_keys)
+        eff = (
+            precomputed_keys
+            if precomputed_keys is not None
+            else self.derive_effective_keys(args, kwargs, spec, cache_keys)
+        )
         if not eff:
             return args, dict(kwargs), {}, []
         out_args = list(args)
@@ -647,10 +766,16 @@ class _DriverSlotMirror:
                 updates.append((slot, key, False, max_size))
         return tuple(out_args), out_kwargs, eff, updates
 
-    def commit_updates(self, updates: Sequence[_CacheUpdate]) -> None:
-        """Apply deferred mirror updates after a worker call succeeds."""
+    def commit_updates(
+        self, updates: Sequence[_CacheUpdate]
+    ) -> list[tuple[str, Any]]:
+        """Apply deferred mirror updates and return evicted ``(slot, key)``."""
+        evicted: list[tuple[str, Any]] = []
         for slot, key, is_latest, max_size in updates:
             if is_latest:
+                prev = self.latest.get(slot, _MISSING)
+                if prev is not _MISSING and prev != key:
+                    evicted.append((slot, prev))
                 self.latest[slot] = key
             else:
                 lru = self.lru.setdefault(slot, OrderedDict())
@@ -658,7 +783,191 @@ class _DriverSlotMirror:
                 lru.move_to_end(key)
                 cap = max(1, int(max_size))
                 while len(lru) > cap:
-                    lru.popitem(last=False)
+                    ev_key, _ = lru.popitem(last=False)
+                    evicted.append((slot, ev_key))
+        return evicted
+
+
+def _affinity_slot_name(
+    spec: MethodCacheSpec,
+    eff_keys: Mapping[int | str, Any],
+) -> tuple[str, Any] | None:
+    """Return ``(cache_slot_name, key_value)`` for affinity routing, if any."""
+    if spec.affinity_arg is not None and spec.affinity_arg in eff_keys:
+        idx = spec.affinity_arg
+        if idx in spec.latest_slots:
+            return spec.latest_slots[idx], eff_keys[idx]
+        if idx in spec.lru_slots:
+            return spec.lru_slots[idx][0], eff_keys[idx]
+    if spec.affinity_kw is not None and spec.affinity_kw in eff_keys:
+        kw = spec.affinity_kw
+        if kw in spec.kw_latest_slots:
+            return spec.kw_latest_slots[kw], eff_keys[kw]
+        if kw in spec.kw_lru_slots:
+            return spec.kw_lru_slots[kw][0], eff_keys[kw]
+    return None
+
+
+class _SlotScheduler:
+    """O(1) load-balanced & cache-affinity slot scheduler for worker pools.
+
+    Maintains load buckets (``load -> set[slot]``), a running ``total_inflight``
+    counter for O(1) ``has_idle``, per-slot :class:`_DriverSlotMirror` caches,
+    and an inverted affinity index ``(slot_name, cache_key) -> set[slot]``.
+    """
+
+    __slots__ = (
+        "_affinity",
+        "_buckets",
+        "_capacity",
+        "_max_per_worker",
+        "_min_load",
+        "_size",
+        "inflight",
+        "mirrors",
+        "total_inflight",
+    )
+
+    def __init__(self, size: int, max_per_worker: int = 1) -> None:
+        self._size = max(1, int(size))
+        self._max_per_worker = max(1, int(max_per_worker))
+        self._capacity = self._size * self._max_per_worker
+        self.inflight: list[int] = [0] * self._size
+        self.total_inflight: int = 0
+        self.mirrors: list[_DriverSlotMirror] = [
+            _DriverSlotMirror() for _ in range(self._size)
+        ]
+        self._buckets: dict[int, set[int]] = {0: set(range(self._size))}
+        self._min_load: int = 0
+        # (cache_slot_name, key) -> set[worker_slot]
+        self._affinity: dict[tuple[str, Any], set[int]] = {}
+
+    @property
+    def has_idle(self) -> bool:
+        return self.total_inflight < self._capacity
+
+    def _find_min_bucket(self) -> set[int]:
+        ml = self._min_load
+        bucket = self._buckets.get(ml)
+        if bucket:
+            return bucket
+        # Advance to the next populated bucket.
+        non_empty = [k for k, v in self._buckets.items() if v]
+        ml = min(non_empty) if non_empty else 0
+        self._min_load = ml
+        return self._buckets.setdefault(ml, set())
+
+    def pick_slot(
+        self,
+        spec: MethodCacheSpec | None = None,
+        eff_keys: Mapping[int | str, Any] | None = None,
+    ) -> int:
+        min_bucket = self._find_min_bucket()
+        if spec is not None and eff_keys:
+            aff = _affinity_slot_name(spec, eff_keys)
+            if aff is not None:
+                try:
+                    holders = self._affinity.get(aff)
+                except TypeError:
+                    holders = None
+                if holders:
+                    if len(holders) <= len(min_bucket):
+                        for s in holders:
+                            if s in min_bucket:
+                                return s
+                    else:
+                        for s in min_bucket:
+                            if s in holders:
+                                return s
+        return next(iter(min_bucket))
+
+    def acquire(self, slot: int) -> None:
+        old = self.inflight[slot]
+        new = old + 1
+        self.inflight[slot] = new
+        self.total_inflight += 1
+        old_b = self._buckets.get(old)
+        if old_b is not None:
+            old_b.discard(slot)
+            if not old_b and old == self._min_load:
+                self._min_load = new
+        self._buckets.setdefault(new, set()).add(slot)
+
+    def release(self, slot: int) -> None:
+        old = self.inflight[slot]
+        if old <= 0:
+            return
+        new = old - 1
+        self.inflight[slot] = new
+        self.total_inflight = max(0, self.total_inflight - 1)
+        old_b = self._buckets.get(old)
+        if old_b is not None:
+            old_b.discard(slot)
+        self._buckets.setdefault(new, set()).add(slot)
+        if new < self._min_load:
+            self._min_load = new
+
+    def commit_updates(
+        self, slot: int, updates: Sequence[_CacheUpdate]
+    ) -> None:
+        if not updates:
+            return
+        evicted = self.mirrors[slot].commit_updates(updates)
+        for ev_slot_name, ev_key in evicted:
+            try:
+                holders = self._affinity.get((ev_slot_name, ev_key))
+            except TypeError:
+                holders = None
+            if holders is not None:
+                holders.discard(slot)
+                if not holders:
+                    self._affinity.pop((ev_slot_name, ev_key), None)
+        for slot_name, key, _, _ in updates:
+            try:
+                self._affinity.setdefault((slot_name, key), set()).add(slot)
+            except TypeError:
+                pass
+
+    def reset_slot(self, slot: int) -> None:
+        mirror = self.mirrors[slot]
+        for slot_name, key in mirror.latest.items():
+            try:
+                holders = self._affinity.get((slot_name, key))
+            except TypeError:
+                holders = None
+            if holders is not None:
+                holders.discard(slot)
+                if not holders:
+                    self._affinity.pop((slot_name, key), None)
+        for slot_name, lru in mirror.lru.items():
+            for key in lru:
+                try:
+                    holders = self._affinity.get((slot_name, key))
+                except TypeError:
+                    holders = None
+                if holders is not None:
+                    holders.discard(slot)
+                    if not holders:
+                        self._affinity.pop((slot_name, key), None)
+        mirror.reset()
+        old = self.inflight[slot]
+        if old > 0:
+            self.total_inflight = max(0, self.total_inflight - old)
+            old_b = self._buckets.get(old)
+            if old_b is not None:
+                old_b.discard(slot)
+            self.inflight[slot] = 0
+            self._buckets.setdefault(0, set()).add(slot)
+            self._min_load = 0
+
+    def reset_all(self) -> None:
+        self._affinity.clear()
+        for m in self.mirrors:
+            m.reset()
+        self.inflight = [0] * self._size
+        self.total_inflight = 0
+        self._buckets = {0: set(range(self._size))}
+        self._min_load = 0
 
 
 class ParallelExecutor(abc.ABC):

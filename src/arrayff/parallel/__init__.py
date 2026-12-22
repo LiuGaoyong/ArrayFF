@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         DaskMPISession,
         DaskSession,
         DaskWorkerPool,
+        bootstrap_dask_mpi,
     )
     from arrayff.parallel.backends.joblib import JoblibExecutor
     from arrayff.parallel.backends.local import (
@@ -31,6 +32,8 @@ if TYPE_CHECKING:
     from arrayff.parallel.backends.mpi import (
         MPIExecutor,
         MPISession,
+        MPIWorkerPool,
+        MPIWorkerPoolSession,
         is_mpi_driver,
     )
     from arrayff.parallel.backends.ray import (
@@ -63,6 +66,7 @@ if TYPE_CHECKING:
         compute_worker_slots,
         dask_available,
         dask_mpi_available,
+        detect_available_cpus,
         get_executor,
         get_worker_pool,
         in_worker_process,
@@ -92,18 +96,25 @@ if TYPE_CHECKING:
         iter_ordered_ray_pool,
     )
     from arrayff.parallel.threads import (
+        ASE_PARALLEL_WORLD_HOOK,
         DEFAULT_THREAD_ENV,
         apply_thread_budget,
         get_thread_budget,
+        isolate_ase_mpi,
         limit_threads,
         thread_limit_context,
     )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     # threads
+    "ASE_PARALLEL_WORLD_HOOK": (
+        "arrayff.parallel.threads",
+        "ASE_PARALLEL_WORLD_HOOK",
+    ),
     "DEFAULT_THREAD_ENV": ("arrayff.parallel.threads", "DEFAULT_THREAD_ENV"),
     "apply_thread_budget": ("arrayff.parallel.threads", "apply_thread_budget"),
     "get_thread_budget": ("arrayff.parallel.threads", "get_thread_budget"),
+    "isolate_ase_mpi": ("arrayff.parallel.threads", "isolate_ase_mpi"),
     "limit_threads": ("arrayff.parallel.threads", "limit_threads"),
     "thread_limit_context": (
         "arrayff.parallel.threads",
@@ -139,6 +150,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "dask_available": ("arrayff.parallel.registry", "dask_available"),
     "dask_mpi_available": ("arrayff.parallel.registry", "dask_mpi_available"),
+    "detect_available_cpus": (
+        "arrayff.parallel.registry",
+        "detect_available_cpus",
+    ),
     "get_executor": ("arrayff.parallel.registry", "get_executor"),
     "get_worker_pool": ("arrayff.parallel.registry", "get_worker_pool"),
     "in_worker_process": ("arrayff.parallel.registry", "in_worker_process"),
@@ -194,9 +209,18 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "DaskMPISession": ("arrayff.parallel.backends.dask", "DaskMPISession"),
     "DaskSession": ("arrayff.parallel.backends.dask", "DaskSession"),
     "DaskWorkerPool": ("arrayff.parallel.backends.dask", "DaskWorkerPool"),
+    "bootstrap_dask_mpi": (
+        "arrayff.parallel.backends.dask",
+        "bootstrap_dask_mpi",
+    ),
     # mpi backend
     "MPIExecutor": ("arrayff.parallel.backends.mpi", "MPIExecutor"),
     "MPISession": ("arrayff.parallel.backends.mpi", "MPISession"),
+    "MPIWorkerPool": ("arrayff.parallel.backends.mpi", "MPIWorkerPool"),
+    "MPIWorkerPoolSession": (
+        "arrayff.parallel.backends.mpi",
+        "MPIWorkerPoolSession",
+    ),
     "is_mpi_driver": ("arrayff.parallel.backends.mpi", "is_mpi_driver"),
     # streaming
     "ReorderBuffer": ("arrayff.parallel.streaming", "ReorderBuffer"),
@@ -221,6 +245,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "ASE_PARALLEL_WORLD_HOOK",
     "ActorPoolProtocol",
     "BroadcastHandle",
     "CACHE_SENTINEL",
@@ -235,6 +260,8 @@ __all__ = [
     "LocalWorkerPool",
     "MPIExecutor",
     "MPISession",
+    "MPIWorkerPool",
+    "MPIWorkerPoolSession",
     "MethodCacheSpec",
     "ParallelExecutor",
     "ProcessExecutor",
@@ -254,12 +281,14 @@ __all__ = [
     "WorkerCacheMixin",
     "WorkerPoolProtocol",
     "apply_thread_budget",
+    "bootstrap_dask_mpi",
     "clear_broadcast_cache",
     "clear_shared_array_cache",
     "compute_worker_slots",
     "create_local_actor",
     "dask_available",
     "dask_mpi_available",
+    "detect_available_cpus",
     "ensure_ray_initialized",
     "executor_map",
     "get_executor",
@@ -268,6 +297,7 @@ __all__ = [
     "get_worker_state",
     "in_worker_process",
     "is_mpi_driver",
+    "isolate_ase_mpi",
     "iter_ordered",
     "iter_ordered_joblib",
     "iter_ordered_pool",

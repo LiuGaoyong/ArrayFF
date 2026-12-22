@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Self
 
+from arrayff.parallel.backends.local import _auto_chunksize
 from arrayff.parallel.protocol import (
     BroadcastHandle,
     ExecutorCapabilities,
@@ -19,12 +20,13 @@ from arrayff.parallel.protocol import (
     ParallelExecutor,
     WorkerCacheMixin,
     _CacheUpdate,
-    _DriverSlotMirror,
+    _SlotScheduler,
     _validate_return_when,
     resolve_broadcast,
 )
 from arrayff.parallel.registry import (
     compute_worker_slots,
+    detect_available_cpus,
     mark_worker_process,
     require_dask,
     require_dask_mpi,
@@ -76,6 +78,13 @@ def _unwrap_dask_arg(val: Any) -> Any:
     if isinstance(val, BroadcastHandle) and val.kind == "dask":
         return val.raw_ref
     return val
+
+
+def _dask_run_chunk(
+    fn: Callable[..., Any],
+    chunk: list[tuple[Any, ...]],
+) -> list[Any]:
+    return [fn(*row) for row in chunk]
 
 
 def _scatter_one(client: Any, value: Any, *, broadcast: bool = True) -> Any:
@@ -185,7 +194,7 @@ class DaskSession:
             nw = (
                 max(1, int(self._n_workers))
                 if self._n_workers is not None and int(self._n_workers) > 0
-                else max(1, os.cpu_count() or 1)
+                else detect_available_cpus()
             )
             cluster_kw: dict[str, Any] = {
                 "n_workers": nw,
@@ -329,7 +338,9 @@ class DaskMPISession:
                 client.wait_for_workers(expected, timeout=self._wait_timeout)
             except Exception:
                 pass
-        _register_thread_plugin(client, self._worker_threads)
+        # All MPI ranks already ran isolate_ase_mpi() and pinned thread env
+        # vars prior to dask_mpi.initialize(), so skip the per-worker plugin
+        # broadcast storm on large clusters.
         _DASK_MPI_CLIENT = client
         self.client = client
         self.owns_init = True
@@ -514,7 +525,7 @@ class DaskExecutor(ParallelExecutor):
             if nworkers is not None and int(nworkers) > 0:
                 return min(int(nworkers), n_connected)
             return n_connected
-        total_cpus = os.cpu_count() or 1
+        total_cpus = detect_available_cpus()
         return compute_worker_slots(
             total_cpus,
             requested_workers=nworkers,
@@ -606,13 +617,29 @@ class DaskExecutor(ParallelExecutor):
         chunksize: int | None = None,
         timeout: float | None = None,
     ) -> list[Any]:
-        del chunksize
         if not iterables:
             raise TypeError("map() requires at least one iterable.")
         seqs = [list(it) for it in iterables]
         if not seqs or min(len(s) for s in seqs) == 0:
             return []
-        futs = self._client.map(fn, *seqs, pure=False)
+        n_items = min(len(s) for s in seqs)
+        if chunksize is not None:
+            cs = max(1, int(chunksize))
+        elif n_items > max(1, self._nworkers) * 4:
+            cs = _auto_chunksize(n_items, self._nworkers, None)
+        else:
+            cs = 1
+
+        if cs > 1:
+            rows = list(zip(*seqs, strict=False))
+            chunks = [rows[i : i + cs] for i in range(0, len(rows), cs)]
+            futs = [
+                self._client.submit(_dask_run_chunk, fn, ch, pure=False)
+                for ch in chunks
+            ]
+        else:
+            futs = self._client.map(fn, *seqs, pure=False)
+
         if timeout is not None:
             distributed = require_dask()
             res = distributed.wait(
@@ -624,7 +651,13 @@ class DaskExecutor(ParallelExecutor):
                 raise TimeoutError(
                     f"DaskExecutor.map() timed out after {timeout}s."
                 )
-        return list(self._client.gather(futs))
+        gathered = list(self._client.gather(futs))
+        if cs > 1:
+            out: list[Any] = []
+            for part in gathered:
+                out.extend(part)
+            return out
+        return gathered
 
     def shutdown(self, wait: bool = True) -> None:
         del wait
@@ -634,16 +667,70 @@ class DaskExecutor(ParallelExecutor):
 def _dask_pool_init_slot(
     pool_id: str,
     slot: int,
-    worker_factory: Callable[[int], Any],
+    init_bundle: tuple[Callable[[int], Any], dict[str, MethodCacheSpec]],
     worker_threads: int,
-    cache_specs: dict[str, MethodCacheSpec],
 ) -> bool:
     mark_worker_process(True)
     isolate_ase_mpi()
     limit_threads(worker_threads, overwrite=True)
+    worker_factory, cache_specs = init_bundle
     worker = worker_factory(slot)
     _DASK_POOL_REGISTRY[(pool_id, slot)] = (worker, dict(cache_specs))
     return True
+
+
+class _DaskActorWorker:
+    """Direct Client<->Worker ``distributed.Actor`` wrapper (2-hop RPC)."""
+
+    def __init__(
+        self,
+        slot: int,
+        init_bundle: tuple[Callable[[int], Any], dict[str, MethodCacheSpec]],
+        worker_threads: int,
+    ) -> None:
+        mark_worker_process(True)
+        isolate_ase_mpi()
+        limit_threads(worker_threads, overwrite=True)
+        worker_factory, cache_specs = init_bundle
+        self._worker = worker_factory(slot)
+        self._cache_specs = dict(cache_specs)
+        self._method_cache: dict[str, Callable[..., Any]] = {}
+
+    def invoke(
+        self,
+        method: str,
+        n_pos: int,
+        kw_names: tuple[str, ...],
+        cache_keys: Mapping[int | str, Any] | None,
+        *flat_values: Any,
+    ) -> Any:
+        pos_args = tuple(resolve_broadcast(a) for a in flat_values[:n_pos])
+        kw_args = {
+            name: resolve_broadcast(val)
+            for name, val in zip(kw_names, flat_values[n_pos:], strict=True)
+        }
+        spec = self._cache_specs.get(method)
+        if (
+            spec is not None
+            and cache_keys
+            and isinstance(self._worker, WorkerCacheMixin)
+        ):
+            pos_args, kw_args = self._worker._resolve_cached_call(
+                pos_args, kw_args, spec, cache_keys
+            )
+        bound = self._method_cache.get(method)
+        if bound is None:
+            bound = getattr(self._worker, method)
+            self._method_cache[method] = bound
+        return bound(*pos_args, **kw_args)
+
+    def close(self) -> None:
+        close_fn = getattr(self._worker, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
 
 def _dask_pool_invoke(
@@ -726,12 +813,16 @@ class DaskWorkerPool:
         dashboard_address: str | None = None,
         shutdown_mpi_on_exit: bool = False,
         wait_timeout: float = 120.0,
+        use_actors: bool = False,
+        coalesce_ms: float = 0.0,
     ) -> None:
         self._worker_factory = worker_factory
         self._use_mpi = bool(use_mpi)
         self._worker_threads = max(1, int(worker_threads))
         self._max_per_worker = max(1, int(max_inflight_per_worker))
         self._cache_specs = dict(method_cache_specs or {})
+        self._use_actors = bool(use_actors)
+        self._coalesce_s = max(0.0, float(coalesce_ms)) * 1e-3
         self._pool_id = uuid.uuid4().hex
         self._session: DaskSession | DaskMPISession
         if self._use_mpi:
@@ -778,11 +869,13 @@ class DaskWorkerPool:
             eff_size = len(worker_addrs)
         self._size = max(1, eff_size)
         self._slot_addrs: list[str] = worker_addrs[: self._size]
-        self._inflight_per_slot: list[int] = [0] * self._size
-        self._generations: list[int] = [0] * self._size
-        self._mirrors: list[_DriverSlotMirror] = [
-            _DriverSlotMirror() for _ in range(self._size)
+        self._slot_worker_lists: list[list[str]] = [
+            [addr] for addr in self._slot_addrs
         ]
+        self._actors: list[Any] = []
+        self._generations: list[int] = [0] * self._size
+        self._sched = _SlotScheduler(self._size, self._max_per_worker)
+        self._mirrors = self._sched.mirrors
         # future -> (slot, gen, meta, cache_updates)
         self._pending: dict[Any, tuple[int, int, Any, list[_CacheUpdate]]] = {}
         self._ready_cond = threading.Condition(threading.Lock())
@@ -822,9 +915,7 @@ class DaskWorkerPool:
     def has_idle(self) -> bool:
         if self._closed:
             return False
-        return any(
-            c < self._max_per_worker for c in self._inflight_per_slot
-        )
+        return self._sched.has_idle
 
     @property
     def capabilities(self) -> ExecutorCapabilities:
@@ -839,21 +930,34 @@ class DaskWorkerPool:
         return BroadcastHandle.from_dask_future(fut)
 
     def _init_all_slots(self) -> None:
-        factory_fut = _scatter_one(
-            self._client, self._worker_factory, broadcast=True
+        bundle_fut = _scatter_one(
+            self._client,
+            (self._worker_factory, self._cache_specs),
+            broadcast=True,
         )
-        specs_fut = _scatter_one(
-            self._client, self._cache_specs, broadcast=True
-        )
+        if self._use_actors:
+            actor_futs = [
+                self._client.submit(
+                    _DaskActorWorker,
+                    slot,
+                    bundle_fut,
+                    self._worker_threads,
+                    workers=self._slot_worker_lists[slot],
+                    allow_other_workers=False,
+                    actors=True,
+                )
+                for slot in range(self._size)
+            ]
+            self._actors = list(self._client.gather(actor_futs))
+            return
         init_futs = [
             self._client.submit(
                 _dask_pool_init_slot,
                 self._pool_id,
                 slot,
-                factory_fut,
+                bundle_fut,
                 self._worker_threads,
-                specs_fut,
-                workers=[self._slot_addrs[slot]],
+                workers=self._slot_worker_lists[slot],
                 allow_other_workers=False,
                 pure=False,
             )
@@ -865,8 +969,7 @@ class DaskWorkerPool:
         if self._generations[slot] != expected_gen:
             return
         self._generations[slot] += 1
-        self._mirrors[slot].reset()
-        self._inflight_per_slot[slot] = 0
+        self._sched.reset_slot(slot)
         if self._closed:
             return
         live = sorted(
@@ -879,55 +982,34 @@ class DaskWorkerPool:
         }
         replacement = next((a for a in live if a not in used), live[0])
         self._slot_addrs[slot] = replacement
+        self._slot_worker_lists[slot] = [replacement]
         try:
+            bundle = (self._worker_factory, self._cache_specs)
+            if self._use_actors:
+                fut = self._client.submit(
+                    _DaskActorWorker,
+                    slot,
+                    bundle,
+                    self._worker_threads,
+                    workers=self._slot_worker_lists[slot],
+                    allow_other_workers=False,
+                    actors=True,
+                )
+                self._actors[slot] = fut.result()
+                return
             fut = self._client.submit(
                 _dask_pool_init_slot,
                 self._pool_id,
                 slot,
-                self._worker_factory,
+                bundle,
                 self._worker_threads,
-                self._cache_specs,
-                workers=[replacement],
+                workers=self._slot_worker_lists[slot],
                 allow_other_workers=False,
                 pure=False,
             )
             fut.result()
         except Exception:
             pass
-
-    def _pick_slot(
-        self,
-        spec: MethodCacheSpec | None,
-        eff_keys: Mapping[int | str, Any],
-    ) -> int:
-        candidates = [
-            i
-            for i, c in enumerate(self._inflight_per_slot)
-            if c < self._max_per_worker
-        ]
-        if not candidates:
-            candidates = list(range(self._size))
-        min_load = min(self._inflight_per_slot[i] for i in candidates)
-        best = [
-            i for i in candidates if self._inflight_per_slot[i] == min_load
-        ]
-        if spec is not None and eff_keys:
-            aff_key: int | str | None = None
-            if (
-                spec.affinity_arg is not None
-                and spec.affinity_arg in eff_keys
-            ):
-                aff_key = spec.affinity_arg
-            elif (
-                spec.affinity_kw is not None and spec.affinity_kw in eff_keys
-            ):
-                aff_key = spec.affinity_kw
-            if aff_key is not None:
-                target_val = eff_keys[aff_key]
-                for i in best:
-                    if self._mirrors[i].has_key(spec, aff_key, target_val):
-                        return i
-        return best[0]
 
     def _on_future_done(self, fut: Any) -> None:
         """O(1) completion callback pushing finished futures to driver."""
@@ -947,40 +1029,81 @@ class DaskWorkerPool:
             raise RuntimeError("DaskWorkerPool is closed.")
         spec = self._cache_specs.get(method)
         eff_preview = (
-            self._mirrors[0].derive_effective_keys(
+            self._sched.mirrors[0].derive_effective_keys(
                 args, kwargs, spec, cache_keys
             )
             if spec is not None
-            else {}
+            else None
         )
-        slot = self._pick_slot(spec, eff_preview)
-        call_args, call_kwargs, eff_keys, updates = self._mirrors[
+        slot = self._sched.pick_slot(spec, eff_preview)
+        call_args, call_kwargs, eff_keys, updates = self._sched.mirrors[
             slot
-        ].prepare_call(args, kwargs, spec, cache_keys)
+        ].prepare_call(
+            args,
+            kwargs,
+            spec,
+            cache_keys,
+            precomputed_keys=eff_preview,
+        )
         u_args = tuple(_unwrap_dask_arg(a) for a in call_args)
         u_kw = {k: _unwrap_dask_arg(v) for k, v in call_kwargs.items()}
         kw_names = tuple(u_kw.keys())
         flat = (*u_args, *(u_kw[k] for k in kw_names))
-        fut = self._client.submit(
-            _dask_pool_invoke,
-            self._pool_id,
-            slot,
-            method,
-            len(u_args),
-            kw_names,
-            eff_keys if (spec is not None and eff_keys) else None,
-            *flat,
-            workers=[self._slot_addrs[slot]],
-            allow_other_workers=False,
-            pure=False,
-        )
-        self._inflight_per_slot[slot] += 1
+        eff_ck = eff_keys if (spec is not None and eff_keys) else None
+        if self._use_actors:
+            fut = self._actors[slot].invoke(
+                method,
+                len(u_args),
+                kw_names,
+                eff_ck,
+                *flat,
+            )
+        else:
+            fut = self._client.submit(
+                _dask_pool_invoke,
+                self._pool_id,
+                slot,
+                method,
+                len(u_args),
+                kw_names,
+                eff_ck,
+                *flat,
+                workers=self._slot_worker_lists[slot],
+                allow_other_workers=False,
+                pure=False,
+            )
+        self._sched.acquire(slot)
         self._pending[fut] = (slot, self._generations[slot], meta, updates)
         add_cb = getattr(fut, "add_done_callback", None)
         if callable(add_cb):
             self._has_callbacks = True
             add_cb(self._on_future_done)
         return fut
+
+    def submit_many(
+        self,
+        method: str,
+        args_iter: Iterable[tuple[Any, ...]],
+        *,
+        metas: Iterable[Any] | None = None,
+        cache_keys_iter: Iterable[Mapping[int | str, Any] | None] | None = None,
+    ) -> list[Any]:
+        """Batch-submit multiple calls to ``method``."""
+        args_list = list(args_iter)
+        if not args_list:
+            return []
+        meta_list = (
+            list(metas) if metas is not None else [None] * len(args_list)
+        )
+        ck_list = (
+            list(cache_keys_iter)
+            if cache_keys_iter is not None
+            else [None] * len(args_list)
+        )
+        return [
+            self.submit(method, *a, meta=m, cache_keys=ck)
+            for a, m, ck in zip(args_list, meta_list, ck_list, strict=True)
+        ]
 
     def _pop_ready_callbacks(
         self, limit: int, timeout: float | None
@@ -1007,6 +1130,26 @@ class DaskWorkerPool:
                     self._ready_cond.wait(timeout=rem)
                 else:
                     self._ready_cond.wait(timeout=0.05)
+            # Optional short coalescing window to batch concurrent arrivals
+            # into a single client.gather() round-trip on large clusters.
+            if (
+                done
+                and self._coalesce_s > 0.0
+                and len(done) < limit
+                and len(self._pending) > len(done)
+            ):
+                c_end = time.monotonic() + self._coalesce_s
+                if deadline is not None:
+                    c_end = min(c_end, deadline)
+                while len(done) < limit and len(self._pending) > len(done):
+                    rem = c_end - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    self._ready_cond.wait(timeout=rem)
+                    while self._ready_queue and len(done) < limit:
+                        fut = self._ready_queue.popleft()
+                        if fut in self._pending:
+                            done.append(fut)
         return done
 
     def wait_batch(
@@ -1017,6 +1160,23 @@ class DaskWorkerPool:
         limit = max(1, int(max_returns))
         if self._has_callbacks:
             done = self._pop_ready_callbacks(limit, timeout)
+        elif self._use_actors:
+            # ActorFutures expose .done() / .result() directly.
+            deadline = (
+                None
+                if timeout is None
+                else time.monotonic() + max(0.0, float(timeout))
+            )
+            done = []
+            while not done:
+                done = [
+                    f for f in self._pending if hasattr(f, "done") and f.done()
+                ][:limit]
+                if done:
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                time.sleep(0.0005)
         else:
             distributed = require_dask()
             done, _ = _dask_wait_ready(
@@ -1030,24 +1190,24 @@ class DaskWorkerPool:
         entries = [self._pending.pop(fut) for fut in done]
         for slot, gen, _, _ in entries:
             if gen == self._generations[slot]:
-                self._inflight_per_slot[slot] = max(
-                    0, self._inflight_per_slot[slot] - 1
+                self._sched.release(slot)
+        values: list[Any] | None = None
+        if not self._use_actors:
+            try:
+                values = (
+                    [done[0].result()]
+                    if len(done) == 1
+                    else self._client.gather(done)
                 )
-        try:
-            values = (
-                [done[0].result()]
-                if len(done) == 1
-                else self._client.gather(done)
-            )
-        except Exception:
-            values = None
+            except Exception:
+                values = None
         if values is not None:
             out: list[tuple[Any, Any, BaseException | None]] = []
             for (slot, gen, meta, updates), val in zip(
                 entries, values, strict=True
             ):
                 if updates and gen == self._generations[slot]:
-                    self._mirrors[slot].commit_updates(updates)
+                    self._sched.commit_updates(slot, updates)
                 out.append((val, meta, None))
             return out
 
@@ -1056,7 +1216,7 @@ class DaskWorkerPool:
             try:
                 val = fut.result()
                 if updates and gen == self._generations[slot]:
-                    self._mirrors[slot].commit_updates(updates)
+                    self._sched.commit_updates(slot, updates)
                 out.append((val, meta, None))
             except Exception as exc:
                 if _is_dask_worker_loss(exc):
@@ -1084,7 +1244,7 @@ class DaskWorkerPool:
         try:
             val = fut.result()
             if updates and gen == self._generations[slot]:
-                self._mirrors[slot].commit_updates(updates)
+                self._sched.commit_updates(slot, updates)
             return val
         except Exception as exc:
             if _is_dask_worker_loss(exc):
@@ -1092,36 +1252,46 @@ class DaskWorkerPool:
             raise
         finally:
             if gen == self._generations[slot]:
-                self._inflight_per_slot[slot] = max(
-                    0, self._inflight_per_slot[slot] - 1
-                )
+                self._sched.release(slot)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        for fut in list(self._pending):
+        if not self._use_actors:
+            for fut in list(self._pending):
+                try:
+                    self._client.cancel(fut)
+                except Exception:
+                    pass
+        self._pending.clear()
+        skip_destroy = self._use_mpi and bool(
+            getattr(self._session, "_shutdown_on_exit", False)
+        )
+        if not skip_destroy:
             try:
-                self._client.cancel(fut)
+                if self._use_actors:
+                    futs = [a.close() for a in self._actors]
+                    for f in futs:
+                        try:
+                            f.result(timeout=2.0)
+                        except Exception:
+                            pass
+                else:
+                    cleanup_futs = [
+                        self._client.submit(
+                            _dask_pool_destroy_slot,
+                            self._pool_id,
+                            slot,
+                            workers=self._slot_worker_lists[slot],
+                            allow_other_workers=False,
+                            pure=False,
+                        )
+                        for slot in range(self._size)
+                    ]
+                    self._client.gather(cleanup_futs, errors="skip")
             except Exception:
                 pass
-        self._pending.clear()
-        try:
-            cleanup_futs = [
-                self._client.submit(
-                    _dask_pool_destroy_slot,
-                    self._pool_id,
-                    slot,
-                    workers=[self._slot_addrs[slot]],
-                    allow_other_workers=False,
-                    pure=False,
-                )
-                for slot in range(self._size)
-            ]
-            self._client.gather(cleanup_futs, errors="skip")
-        except Exception:
-            pass
-        for m in self._mirrors:
-            m.reset()
-        self._inflight_per_slot = [0] * self._size
+        self._actors.clear()
+        self._sched.reset_all()
         self._session.close()

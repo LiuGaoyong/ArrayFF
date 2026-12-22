@@ -7,6 +7,7 @@ import pickle
 import subprocess
 import sys
 import types
+from typing import Any
 
 import numpy as np
 import pytest
@@ -1287,3 +1288,762 @@ def test_local_worker_pool_large_factory_two_phase_boot():
             pool.submit("size", meta=i)
         out = sorted(val for val, _meta, exc in pool.drain() if exc is None)
         assert out == [256 * 1024] * 4
+
+
+def test_detect_available_cpus_respects_affinity_and_slurm(monkeypatch):
+    """detect_available_cpus narrows by Linux sched_getaffinity and Slurm."""
+    from arrayff.parallel.registry import detect_available_cpus
+
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: set(range(12)), raising=False
+    )
+    monkeypatch.delenv("SLURM_CPUS_PER_TASK", raising=False)
+    monkeypatch.delenv("SLURM_CPUS_ON_NODE", raising=False)
+    assert detect_available_cpus() == 12
+
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "8")
+    assert detect_available_cpus() == 8
+
+    monkeypatch.delenv("SLURM_CPUS_PER_TASK", raising=False)
+    monkeypatch.setenv("SLURM_CPUS_ON_NODE", "6(x2)")
+    assert detect_available_cpus() == 6
+
+
+def test_slot_scheduler_o1_load_balance_and_affinity_index():
+    """_SlotScheduler routes by min load + inverted cache-affinity index."""
+    from arrayff.parallel.protocol import _SlotScheduler
+
+    spec = MethodCacheSpec(latest_slots={0: "blob"}, affinity_arg=0)
+    sched = _SlotScheduler(size=4, max_per_worker=2)
+    assert sched.has_idle is True
+    s0 = sched.pick_slot(spec, {0: "kA"})
+    sched.acquire(s0)
+    assert sched.total_inflight == 1
+    sched.release(s0)
+    sched.commit_updates(s0, [("blob", "kA", True, 1)])
+    # With all slots idle, affinity routes back to s0.
+    assert sched.pick_slot(spec, {0: "kA"}) == s0
+    # Overwrite s0 with kB -> kA evicted from affinity index.
+    sched.commit_updates(s0, [("blob", "kB", True, 1)])
+    assert sched.pick_slot(spec, {0: "kB"}) == s0
+    sched.reset_slot(s0)
+    assert sched.inflight[s0] == 0
+    for s in range(4):
+        sched.acquire(s)
+        sched.acquire(s)
+    assert sched.has_idle is False
+    sched.reset_all()
+    assert sched.has_idle is True and sched.total_inflight == 0
+
+
+def test_broadcast_handle_shm_dict_and_mpi_bcast_cache():
+    """BroadcastHandle supports zero-copy shm_dict and mpi_bcast resolution."""
+    from arrayff.parallel.protocol import _register_mpi_broadcast
+
+    arrs = {
+        "pos": np.arange(12, dtype=np.float64).reshape(4, 3),
+        "z": np.array([29, 29, 8, 6], dtype=np.int32),
+    }
+    with BroadcastHandle.from_shm_dict(arrs) as h:
+        assert h.kind == "shm_dict"
+        got = h.resolve()
+        assert np.array_equal(got["pos"], arrs["pos"])
+        assert np.array_equal(got["z"], arrs["z"])
+        assert not got["pos"].flags.writeable
+
+    key = "mpi_bcast:unit_test_key"
+    _register_mpi_broadcast(key, {"alpha": 42})
+    h_mpi = BroadcastHandle(
+        kind="mpi_bcast", key=key, payload=None, _owner=False
+    )
+    assert h_mpi.resolve() == {"alpha": 42}
+    clear_broadcast_cache()
+
+
+def _sum_scaled(x: int, factor: dict[str, int]) -> int:
+    return x * factor["k"]
+
+
+def test_chunked_executor_map_thread_process_joblib():
+    """Adaptive chunking across Thread, Process, and Joblib preserves order."""
+    items = list(range(120))
+    scale = {"k": 3}
+    expected = [x * 3 for x in items]
+
+    with ThreadExecutor(nworkers=4) as tx:
+        assert tx.map(lambda x: x * 3, items) == expected
+        assert (
+            executor_map(tx, _sum_scaled, items, shared_args=(scale,))
+            == expected
+        )
+
+    with ProcessExecutor(nworkers=2, shared_state={"arr": np.ones(6000)}) as px:
+        assert (
+            executor_map(
+                px, _sum_scaled, items, shared_args=(scale,), chunksize=15
+            )
+            == expected
+        )
+
+    with JoblibExecutor(nworkers=2) as jx:
+        assert (
+            jx.map(_sum_scaled, items, shared_state=scale, chunksize=20)
+            == expected
+        )
+        assert jx.scatter({"a": np.zeros(8)}).kind == "shm_dict"
+
+
+class _ArraySumWorker(WorkerCacheMixin):
+    def __init__(self, slot: int) -> None:
+        self._init_worker_cache()
+        self.slot = slot
+
+    def dot(self, arr: np.ndarray, idx: int) -> float:
+        return float(np.sum(arr)) + float(idx)
+
+    def fail_on(self, x: int) -> int:
+        if x < 0:
+            raise ValueError("negative")
+        return x * 2
+
+
+def _make_array_sum_worker(slot: int) -> _ArraySumWorker:
+    return _ArraySumWorker(slot)
+
+
+def test_local_worker_pool_selector_submit_many_and_protocol5_arrays():
+    """LocalWorkerPool handles submit_many, protocol-5 arrays, and streaming."""
+    spec = {"dot": MethodCacheSpec(latest_slots={0: "arr"}, affinity_arg=0)}
+    arr = np.arange(1024, dtype=np.float64)
+    base = float(np.sum(arr))
+    with LocalWorkerPool(
+        _make_array_sum_worker,
+        size=3,
+        max_inflight_per_worker=2,
+        method_cache_specs=spec,
+    ) as pool:
+        cids = pool.submit_many(
+            "dot",
+            [(arr, i) for i in range(12)],
+            metas=range(12),
+            cache_keys_iter=[{0: "v1"}] * 12,
+        )
+        assert len(cids) == 12
+        results = dict(
+            (meta, val) for val, meta, exc in pool.drain() if exc is None
+        )
+        assert results == {i: base + i for i in range(12)}
+        streamed = list(
+            iter_ordered_pool(
+                pool,
+                "dot",
+                range(10),
+                args_fn=lambda i: (arr, i),
+                cache_keys_fn=lambda _i: {0: "v1"},
+            )
+        )
+        assert streamed == [base + i for i in range(10)]
+
+
+def test_mpi_worker_pool_end_to_end_multi_thread_mock_comm(monkeypatch):
+    """MPIWorkerPool runs real multi-rank SPMD protocol over threaded mock."""
+    import queue
+    import threading
+
+    from arrayff.parallel.backends.mpi import MPIWorkerPoolSession
+
+    n_ranks = 4
+    any_src = -2
+    any_tag = -1
+
+    class _FakeReq:
+        def Test(self) -> bool:
+            return True
+
+        def Wait(self) -> None:
+            return None
+
+    class _FakeStatus:
+        def __init__(self) -> None:
+            self.src = 0
+            self.tag = 0
+            self.nbytes = 0
+
+        def Get_source(self) -> int:
+            return self.src
+
+        def Get_tag(self) -> int:
+            return self.tag
+
+        def Get_count(self, _dt: Any) -> int:
+            return self.nbytes
+
+    class _Fabric:
+        def __init__(self, size: int) -> None:
+            self.size = size
+            self.inboxes: list[list[tuple[int, int, bytes]]] = [
+                [] for _ in range(size)
+            ]
+            self.conds = [threading.Condition() for _ in range(size)]
+            self.bcast_barrier = threading.Barrier(size)
+            self.bcast_slot: list[Any] = [None]
+            self.gather_barrier = threading.Barrier(size)
+            self.gather_slot: list[Any] = [None] * size
+
+    fabric = _Fabric(n_ranks)
+
+    class _RankComm:
+        def __init__(self, rank: int) -> None:
+            self._rank = rank
+
+        def Get_rank(self) -> int:
+            return self._rank
+
+        def Get_size(self) -> int:
+            return fabric.size
+
+        def Dup(self) -> _RankComm:
+            return self
+
+        def Free(self) -> None:
+            return None
+
+        def bcast(self, obj: Any, root: int = 0) -> Any:
+            if self._rank == root:
+                fabric.bcast_slot[0] = obj
+            fabric.bcast_barrier.wait()
+            val = fabric.bcast_slot[0]
+            fabric.bcast_barrier.wait()
+            return val
+
+        def Bcast(self, buf_spec: Any, root: int = 0) -> None:
+            buf = buf_spec[0]
+            if self._rank == root:
+                fabric.bcast_slot[0] = bytes(buf)
+            fabric.bcast_barrier.wait()
+            data = fabric.bcast_slot[0]
+            if self._rank != root:
+                buf[: len(data)] = data
+            fabric.bcast_barrier.wait()
+
+        def gather(self, obj: Any, root: int = 0) -> Any:
+            fabric.gather_slot[self._rank] = obj
+            fabric.gather_barrier.wait()
+            res = list(fabric.gather_slot) if self._rank == root else None
+            fabric.gather_barrier.wait()
+            return res
+
+        def _deliver(self, data: bytes, dest: int, tag: int) -> None:
+            with fabric.conds[dest]:
+                fabric.inboxes[dest].append((self._rank, tag, data))
+                fabric.conds[dest].notify_all()
+
+        def Isend(self, buf_spec: Any, dest: int, tag: int) -> _FakeReq:
+            self._deliver(bytes(buf_spec[0]), dest, tag)
+            return _FakeReq()
+
+        def Send(self, buf_spec: Any, dest: int, tag: int) -> None:
+            self._deliver(bytes(buf_spec[0]), dest, tag)
+
+        def _find(self, source: int, tag: int) -> int:
+            inbox = fabric.inboxes[self._rank]
+            for idx, (s, t, _) in enumerate(inbox):
+                if (source == any_src or s == source) and (
+                    tag == any_tag or t == tag
+                ):
+                    return idx
+            return -1
+
+        def Iprobe(
+            self, source: int, tag: int, status: _FakeStatus
+        ) -> bool:
+            with fabric.conds[self._rank]:
+                idx = self._find(source, tag)
+                if idx < 0:
+                    return False
+                s, t, data = fabric.inboxes[self._rank][idx]
+                status.src, status.tag, status.nbytes = s, t, len(data)
+                return True
+
+        def Probe(self, source: int, tag: int, status: _FakeStatus) -> None:
+            with fabric.conds[self._rank]:
+                while True:
+                    idx = self._find(source, tag)
+                    if idx >= 0:
+                        s, t, data = fabric.inboxes[self._rank][idx]
+                        status.src, status.tag, status.nbytes = (
+                            s,
+                            t,
+                            len(data),
+                        )
+                        return
+                    fabric.conds[self._rank].wait()
+
+        def Recv(self, buf_spec: Any, source: int, tag: int) -> None:
+            buf = buf_spec[0]
+            with fabric.conds[self._rank]:
+                idx = self._find(source, tag)
+                assert idx >= 0
+                _, _, data = fabric.inboxes[self._rank].pop(idx)
+                buf[: len(data)] = data
+
+    fake_mpi = types.SimpleNamespace(
+        COMM_WORLD=_RankComm(0),
+        ANY_SOURCE=any_src,
+        ANY_TAG=any_tag,
+        BYTE=object(),
+        SUM=object(),
+        UNDEFINED=-32766,
+        Status=_FakeStatus,
+    )
+    fake_mpi_pkg = types.ModuleType("mpi4py")
+    fake_mpi_pkg.MPI = fake_mpi  # type: ignore[attr-defined]
+    fake_mpi_futures = types.ModuleType("mpi4py.futures")
+    monkeypatch.setitem(sys.modules, "mpi4py", fake_mpi_pkg)
+    monkeypatch.setitem(sys.modules, "mpi4py.futures", fake_mpi_futures)
+
+    specs = {"dot": MethodCacheSpec(latest_slots={0: "arr"}, affinity_arg=0)}
+    errors: queue.Queue[BaseException] = queue.Queue()
+    driver_results: dict[str, Any] = {}
+
+    def _run_rank(r: int) -> None:
+        try:
+            with MPIWorkerPoolSession(
+                _make_array_sum_worker,
+                comm=_RankComm(r),
+                method_cache_specs=specs,
+            ) as pool:
+                if pool is None:
+                    assert r != 0
+                    return
+                assert r == 0
+                assert pool.size == n_ranks - 1
+                assert pool.capabilities.supports_stateful_pool is True
+                assert pool.capabilities.supports_dynamic_scatter is True
+
+                # Idle hardware-tree MPI_Bcast scatter!
+                arr = np.arange(64, dtype=np.float64)
+                expected_sum = float(np.sum(arr))
+                with pool.scatter(arr, broadcast=True) as bh:
+                    assert bh.kind == "mpi_bcast"
+                    streamed = list(
+                        iter_ordered_pool(
+                            pool,
+                            "dot",
+                            range(9),
+                            args_fn=lambda i: (bh, i),
+                            cache_keys_fn=lambda _i: {0: bh.key},
+                        )
+                    )
+                    driver_results["streamed"] = streamed
+                    assert streamed == [expected_sum + i for i in range(9)]
+
+                # Exception isolation + run_one + mid-flight scatter fallback.
+                pool.submit("fail_on", -1, meta="bad")
+                h_mid = pool.scatter({"k": 1}, broadcast=True)
+                assert h_mid.kind == "inline"
+                pool.submit("fail_on", 5, meta="good")
+                drained = {
+                    meta: (val, exc) for val, meta, exc in pool.drain()
+                }
+                assert isinstance(drained["bad"][1], ValueError)
+                assert drained["good"] == (10, None)
+                assert pool.run_one("fail_on", 7) == 14
+                driver_results["ok"] = True
+        except BaseException as exc:
+            errors.put(exc)
+
+    threads = [
+        threading.Thread(target=_run_rank, args=(r,)) for r in range(n_ranks)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+        assert not t.is_alive()
+    assert errors.empty(), errors.get()
+    assert driver_results.get("ok") is True
+
+
+def test_top_level_and_facade_lazy_exports_include_new_apis():
+    """Verify new 0.4.0 exports and lazy facade import hygiene."""
+    import subprocess
+
+    import arrayff.parallel as par
+
+    for sym in (
+        "ASE_PARALLEL_WORLD_HOOK",
+        "MPIWorkerPool",
+        "MPIWorkerPoolSession",
+        "bootstrap_dask_mpi",
+        "detect_available_cpus",
+        "isolate_ase_mpi",
+    ):
+        assert hasattr(par, sym), f"Missing {sym} on arrayff.parallel"
+
+    code = (
+        "import sys; "
+        "from arrayff.parallel.runtime import "
+        "resolve_engine, detect_available_cpus; "
+        "assert detect_available_cpus() >= 1; "
+        "assert 'dask' not in sys.modules; "
+        "assert 'ray' not in sys.modules; "
+        "assert 'mpi4py' not in sys.modules; "
+        "assert 'joblib' not in sys.modules"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_dask_worker_pool_actors_mode_and_coalescing_mocked(monkeypatch):
+    """DaskWorkerPool use_actors=True bypasses registry and supports cache."""
+
+    class _FakeActorFut:
+        def __init__(self, val: Any = None, exc: Exception | None = None):
+            self._val = val
+            self._exc = exc
+
+        def done(self) -> bool:
+            return True
+
+        def add_done_callback(self, fn: Any) -> None:
+            fn(self)
+
+        def result(self, timeout: float | None = None) -> Any:
+            del timeout
+            if self._exc is not None:
+                raise self._exc
+            return self._val
+
+    class _FakeActorProxy:
+        def __init__(self, obj: Any) -> None:
+            self._obj = obj
+
+        def invoke(self, *args: Any) -> _FakeActorFut:
+            try:
+                return _FakeActorFut(self._obj.invoke(*args))
+            except Exception as exc:
+                return _FakeActorFut(exc=exc)
+
+        def close(self) -> _FakeActorFut:
+            self._obj.close()
+            return _FakeActorFut(None)
+
+    class _FakeDaskClient:
+        def __init__(self) -> None:
+            self.scatter_calls = 0
+
+        def scheduler_info(self) -> dict[str, Any]:
+            return {"workers": {"tcp://w0:1": {}, "tcp://w1:1": {}}}
+
+        def scatter(self, data: Any, broadcast: bool = False) -> Any:
+            del broadcast
+            self.scatter_calls += 1
+            if isinstance(data, list) and len(data) == 1:
+                return [_FakeActorFut(data[0])]
+            return _FakeActorFut(data)
+
+        def submit(self, fn: Any, *args: Any, **kw: Any) -> _FakeActorFut:
+            resolved = [
+                a.result() if isinstance(a, _FakeActorFut) else a for a in args
+            ]
+            if kw.get("actors"):
+                return _FakeActorFut(_FakeActorProxy(fn(*resolved)))
+            return _FakeActorFut(fn(*resolved))
+
+        def gather(self, futs: list[_FakeActorFut], **kw: Any) -> list[Any]:
+            del kw
+            return [f.result() for f in futs]
+
+        def cancel(self, fut: Any) -> None:
+            del fut
+
+    fake_dist = types.ModuleType("distributed")
+    fake_dist.Future = _FakeActorFut  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "distributed", fake_dist)
+
+    client = _FakeDaskClient()
+    spec = {"dot": MethodCacheSpec(latest_slots={0: "arr"}, affinity_arg=0)}
+    arr = np.arange(16, dtype=np.float64)
+    with DaskWorkerPool(
+        _make_array_sum_worker,
+        client=client,
+        method_cache_specs=spec,
+        use_actors=True,
+        coalesce_ms=0.5,
+    ) as pool:
+        # Single bundled scatter for (factory, specs)!
+        assert client.scatter_calls == 1
+        assert pool.size == 2
+        pool.submit_many(
+            "dot",
+            [(arr, i) for i in range(6)],
+            metas=range(6),
+            cache_keys_iter=[{0: "v1"}] * 6,
+        )
+        got = {m: v for v, m, exc in pool.drain() if exc is None}
+        assert got == {i: float(np.sum(arr)) + i for i in range(6)}
+
+
+def test_mpi_hierarchical_bcast_and_mprobe_mocked(monkeypatch):
+    """Verify 2-level Bcast, MPI-3 Mprobe/Mrecv, and large-send cap."""
+    import queue
+    import threading
+    from arrayff.parallel import MPIWorkerPoolSession
+    from arrayff.parallel.backends import mpi as mpi_mod
+
+    class _FakeStatus:
+        def __init__(self) -> None:
+            self._src = 0
+            self._tag = 0
+            self._count = 0
+
+        def Get_source(self) -> int:
+            return self._src
+
+        def Get_tag(self) -> int:
+            return self._tag
+
+        def Get_count(self, _dt: Any = None) -> int:
+            return self._count
+
+    class _FakeMsg:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        def Recv(self, buf_spec: Any) -> None:
+            buf = buf_spec[0]
+            buf[: len(self._data)] = self._data
+
+    class _FakeReq:
+        def Test(self) -> bool:
+            return True
+
+        def Wait(self) -> None:
+            return None
+
+    class _GroupFabric:
+        def __init__(self, n: int) -> None:
+            self.n = n
+            self.bar = threading.Barrier(n)
+            self.bcast_val: Any = None
+            self.bcast_bytes: bytes = b""
+            self.bcast_count = 0
+            self.mboxes: list[list[tuple[int, int, bytes]]] = [
+                [] for _ in range(n)
+            ]
+            self.cond = threading.Condition()
+
+    class _FakeComm:
+        def __init__(
+            self,
+            fab: _GroupFabric,
+            rank: int,
+            node_fab: _GroupFabric | None = None,
+            node_rank: int = 0,
+            leaders_fab: _GroupFabric | None = None,
+            leader_rank: int | None = None,
+        ) -> None:
+            self._fab = fab
+            self._rank = rank
+            self._node_fab = node_fab
+            self._node_rank = node_rank
+            self._leaders_fab = leaders_fab
+            self._leader_rank = leader_rank
+            self.freed = False
+
+        def Get_rank(self) -> int:
+            return self._rank
+
+        def Get_size(self) -> int:
+            return self._fab.n
+
+        def Dup(self) -> _FakeComm:
+            return _FakeComm(
+                self._fab,
+                self._rank,
+                self._node_fab,
+                self._node_rank,
+                self._leaders_fab,
+                self._leader_rank,
+            )
+
+        def Free(self) -> None:
+            self.freed = True
+
+        def Split_type(self, _stype: int, key: int = 0) -> _FakeComm:
+            del key
+            assert self._node_fab is not None
+            return _FakeComm(self._node_fab, self._node_rank)
+
+        def Split(self, color: int, key: int = 0) -> Any:
+            del key
+            if color == -32766 or self._leader_rank is None:
+                return _COMM_NULL
+            assert self._leaders_fab is not None
+            return _FakeComm(self._leaders_fab, self._leader_rank)
+
+        def allreduce(self, val: int, op: Any = None) -> int:
+            del op
+            self._fab.bar.wait()
+            if self._rank == 0:
+                self._fab.bcast_val = 0
+            self._fab.bar.wait()
+            with self._fab.cond:
+                self._fab.bcast_val += val
+            self._fab.bar.wait()
+            return int(self._fab.bcast_val)
+
+        def bcast(self, val: Any, root: int = 0) -> Any:
+            if self._rank == root:
+                self._fab.bcast_val = val
+            self._fab.bar.wait()
+            res = self._fab.bcast_val
+            self._fab.bar.wait()
+            return res
+
+        def Bcast(self, buf_spec: Any, root: int = 0) -> None:
+            buf = buf_spec[0]
+            if self._rank == root:
+                self._fab.bcast_bytes = bytes(buf)
+                self._fab.bcast_count += 1
+            self._fab.bar.wait()
+            if self._rank != root:
+                buf[: len(self._fab.bcast_bytes)] = self._fab.bcast_bytes
+            self._fab.bar.wait()
+
+        def gather(self, val: Any, root: int = 0) -> Any:
+            if self._rank == root:
+                self._fab.bcast_val = [None] * self._fab.n
+            self._fab.bar.wait()
+            with self._fab.cond:
+                self._fab.bcast_val[self._rank] = val
+            self._fab.bar.wait()
+            res = list(self._fab.bcast_val) if self._rank == root else None
+            self._fab.bar.wait()
+            return res
+
+        def Isend(self, buf_spec: Any, dest: int, tag: int) -> _FakeReq:
+            data = bytes(buf_spec[0])
+            with self._fab.cond:
+                self._fab.mboxes[dest].append((self._rank, tag, data))
+                self._fab.cond.notify_all()
+            return _FakeReq()
+
+        def Send(self, buf_spec: Any, dest: int, tag: int) -> None:
+            self.Isend(buf_spec, dest=dest, tag=tag)
+
+        def _pop_match(
+            self, source: int, tag: int, status: _FakeStatus
+        ) -> _FakeMsg | None:
+            mb = self._fab.mboxes[self._rank]
+            for idx, (s, t, d) in enumerate(mb):
+                if (source == -2 or s == source) and (tag == -1 or t == tag):
+                    mb.pop(idx)
+                    status._src = s
+                    status._tag = t
+                    status._count = len(d)
+                    return _FakeMsg(d)
+            return None
+
+        def Improbe(
+            self, source: int, tag: int, status: _FakeStatus
+        ) -> _FakeMsg | None:
+            with self._fab.cond:
+                return self._pop_match(source, tag, status)
+
+        def Mprobe(
+            self, source: int, tag: int, status: _FakeStatus
+        ) -> _FakeMsg:
+            with self._fab.cond:
+                while True:
+                    msg = self._pop_match(source, tag, status)
+                    if msg is not None:
+                        return msg
+                    self._fab.cond.wait(timeout=0.05)
+
+    _COMM_NULL = object()
+    world_fab = _GroupFabric(4)
+    node0_fab = _GroupFabric(2)
+    node1_fab = _GroupFabric(2)
+    leaders_fab = _GroupFabric(2)
+
+    fake_mpi = types.SimpleNamespace(
+        BYTE=1,
+        ANY_TAG=-1,
+        ANY_SOURCE=-2,
+        SUM=0,
+        UNDEFINED=-32766,
+        COMM_TYPE_SHARED=1,
+        COMM_NULL=_COMM_NULL,
+        Status=_FakeStatus,
+    )
+    monkeypatch.setattr(mpi_mod, "require_mpi", lambda: (fake_mpi, None))
+
+    comms = [
+        _FakeComm(world_fab, 0, node0_fab, 0, leaders_fab, 0),
+        _FakeComm(world_fab, 1, node0_fab, 1, leaders_fab, None),
+        _FakeComm(world_fab, 2, node1_fab, 0, leaders_fab, 1),
+        _FakeComm(world_fab, 3, node1_fab, 1, leaders_fab, None),
+    ]
+    out_q: queue.Queue[Any] = queue.Queue()
+    spec = {"dot": MethodCacheSpec(latest_slots={0: "arr"}, affinity_arg=0)}
+    big_arr = np.ones(16384, dtype=np.float64)  # 128 KiB > 64 KiB cap
+
+    def _run_rank(r: int) -> None:
+        try:
+            with MPIWorkerPoolSession(
+                _make_array_sum_worker,
+                comm=comms[r],
+                method_cache_specs=spec,
+            ) as pool:
+                if pool is None:
+                    return
+                # 1. Exercise large-send backpressure (>64 KiB) + Mprobe/Mrecv.
+                raw_res = list(
+                    iter_ordered_pool(
+                        pool,
+                        "dot",
+                        range(6),
+                        args_fn=lambda i: (big_arr, i),
+                    )
+                )
+                # 2. Exercise 2-level hierarchical Bcast + eviction on exit.
+                with pool.scatter(big_arr, broadcast=True) as bh:
+                    assert bh.kind == "mpi_bcast"
+                    cached_res = list(
+                        iter_ordered_pool(
+                            pool,
+                            "dot",
+                            range(6),
+                            args_fn=lambda i, h=bh: (h, i),
+                            cache_keys_fn=lambda _i, k=bh.key: {0: k},
+                        )
+                    )
+                out_q.put((raw_res, cached_res))
+        except BaseException as exc:
+            out_q.put(exc)
+
+    threads = [threading.Thread(target=_run_rank, args=(r,)) for r in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+        assert not t.is_alive()
+
+    res = out_q.get_nowait()
+    assert not isinstance(res, BaseException), res
+    raw_res, cached_res = res
+    expected = [float(big_arr.size) + i for i in range(6)]
+    assert raw_res == expected
+    assert cached_res == expected
+    # Confirm 2-level hierarchical Bcast ran on leaders + each node.
+    assert leaders_fab.bcast_count == 2
+    assert node0_fab.bcast_count == 2
+    assert node1_fab.bcast_count == 2
+    assert world_fab.bcast_count == 0

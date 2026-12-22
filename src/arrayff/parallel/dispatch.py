@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
@@ -13,6 +15,7 @@ from arrayff.parallel.protocol import (
 )
 from arrayff.parallel.registry import (
     EXECUTOR_BACKENDS,
+    detect_available_cpus,
     get_executor,
     normalize_backend,
     resolve_engine,
@@ -21,6 +24,7 @@ from arrayff.parallel.registry import (
 __all__ = ["executor_map", "parallel_map"]
 
 _SCALAR_PASSTHROUGH = (int, float, bool, str, bytes, type(None))
+_MAX_AUTO_CHUNK = 64
 
 
 def _invoke_with_broadcasts(
@@ -34,6 +38,24 @@ def _invoke_with_broadcasts(
     return fn(*args, **kw)
 
 
+def _invoke_chunk(
+    fn: Callable[..., Any],
+    rows: list[tuple[Any, ...]],
+) -> list[Any]:
+    return [fn(*row) for row in rows]
+
+
+def _invoke_chunk_broadcasts(
+    fn: Callable[..., Any],
+    rows: list[tuple[Any, ...]],
+    shared_args: tuple[Any, ...],
+    shared_kwargs: dict[str, Any],
+) -> list[Any]:
+    s_args = tuple(resolve_broadcast(a) for a in shared_args)
+    s_kw = {k: resolve_broadcast(v) for k, v in shared_kwargs.items()}
+    return [fn(*row, *s_args, **s_kw) for row in rows]
+
+
 def _invoke_with_state_factory(
     fn: Callable[..., Any],
     item: Any,
@@ -43,31 +65,77 @@ def _invoke_with_state_factory(
     raw = resolve_broadcast(state_handle)
     if state_factory is None:
         return fn(item, raw)
-    # Cache per-worker derived state keyed by broadcast handle key + factory.
     cache_key = (
         state_handle.key
         if isinstance(state_handle, BroadcastHandle)
         else id(raw),
         id(state_factory),
     )
-    derived = _DERIVED_STATE_CACHE.get(cache_key)
-    if derived is None:
-        derived = state_factory(raw)
-        if len(_DERIVED_STATE_CACHE) >= 8:
-            _DERIVED_STATE_CACHE.clear()
+    with _DERIVED_STATE_LOCK:
+        derived = _DERIVED_STATE_CACHE.get(cache_key)
+        if derived is not None:
+            _DERIVED_STATE_CACHE.move_to_end(cache_key)
+            return fn(item, derived)
+    derived = state_factory(raw)
+    with _DERIVED_STATE_LOCK:
         _DERIVED_STATE_CACHE[cache_key] = derived
+        _DERIVED_STATE_CACHE.move_to_end(cache_key)
+        while len(_DERIVED_STATE_CACHE) > _DERIVED_STATE_MAX:
+            _DERIVED_STATE_CACHE.popitem(last=False)
     return fn(item, derived)
 
 
-_DERIVED_STATE_CACHE: dict[tuple[Any, int], Any] = {}
+def _invoke_chunk_state_factory(
+    fn: Callable[..., Any],
+    chunk: list[Any],
+    state_handle: Any,
+    state_factory: Callable[[Any], Any] | None,
+) -> list[Any]:
+    raw = resolve_broadcast(state_handle)
+    if state_factory is None:
+        return [fn(item, raw) for item in chunk]
+    cache_key = (
+        state_handle.key
+        if isinstance(state_handle, BroadcastHandle)
+        else id(raw),
+        id(state_factory),
+    )
+    with _DERIVED_STATE_LOCK:
+        derived = _DERIVED_STATE_CACHE.get(cache_key)
+        if derived is not None:
+            _DERIVED_STATE_CACHE.move_to_end(cache_key)
+    if derived is None:
+        derived = state_factory(raw)
+        with _DERIVED_STATE_LOCK:
+            _DERIVED_STATE_CACHE[cache_key] = derived
+            _DERIVED_STATE_CACHE.move_to_end(cache_key)
+            while len(_DERIVED_STATE_CACHE) > _DERIVED_STATE_MAX:
+                _DERIVED_STATE_CACHE.popitem(last=False)
+    return [fn(item, derived) for item in chunk]
+
+
+_DERIVED_STATE_LOCK = threading.Lock()
+_DERIVED_STATE_CACHE: OrderedDict[tuple[Any, int], Any] = OrderedDict()
+_DERIVED_STATE_MAX = 16
 
 
 def _after_fork_derived_cache() -> None:
-    _DERIVED_STATE_CACHE.clear()
+    with _DERIVED_STATE_LOCK:
+        _DERIVED_STATE_CACHE.clear()
 
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_after_fork_derived_cache)
+
+
+def _resolve_dispatch_chunksize(
+    n_items: int, n_workers: int, chunksize: int | None
+) -> int:
+    if chunksize is not None:
+        return max(1, int(chunksize))
+    if n_items <= max(1, n_workers) * 4:
+        return 1
+    return min(_MAX_AUTO_CHUNK, max(1, n_items // max(1, n_workers * 4)))
 
 
 def executor_map(
@@ -76,29 +144,48 @@ def executor_map(
     *iterables: Iterable[Any],
     shared_args: tuple[Any, ...] = (),
     shared_kwargs: dict[str, Any] | None = None,
+    chunksize: int | None = None,
 ) -> list[Any]:
     """Map ``fn`` across ``iterables`` using ``executor``.
 
     When ``executor.capabilities.supports_dynamic_scatter`` is True, non-scalar
     ``shared_args`` and ``shared_kwargs`` are deduplicated by object ``id`` and
     staged once via :meth:`ParallelExecutor.scatter`, then automatically
-    released once all results are gathered.
+    released once all results are gathered. Large fine-grained batches are
+    automatically chunked unless ``chunksize=1`` is specified.
     """
     rows = list(zip(*iterables, strict=True))
     if not rows:
         return []
     kw = dict(shared_kwargs or {})
     if len(iterables) == 1 and not shared_args and not kw:
-        return executor.map(fn, [row[0] for row in rows])
+        return executor.map(
+            fn, [row[0] for row in rows], chunksize=chunksize
+        )
 
     if not shared_args and not kw:
-        return executor.map(fn, *zip(*rows, strict=True))
+        return executor.map(
+            fn, *zip(*rows, strict=True), chunksize=chunksize
+        )
 
     caps = executor.capabilities
+    cs = _resolve_dispatch_chunksize(len(rows), executor.nworkers, chunksize)
     use_scatter = caps.supports_dynamic_scatter and (
         caps.is_distributed or caps.supports_shared_memory
     )
     if not use_scatter:
+        if cs > 1:
+            chunks = [rows[i : i + cs] for i in range(0, len(rows), cs)]
+            futs = [
+                executor.submit(
+                    _invoke_chunk_broadcasts, fn, ch, shared_args, kw
+                )
+                for ch in chunks
+            ]
+            out: list[Any] = []
+            for f in futs:
+                out.extend(executor.get(f))
+            return out
         futs = [executor.submit(fn, *row, *shared_args, **kw) for row in rows]
         return [executor.get(f) for f in futs]
 
@@ -123,6 +210,26 @@ def executor_map(
     try:
         s_args = tuple(_maybe_scatter(a) for a in shared_args)
         s_kw = {k: _maybe_scatter(v) for k, v in kw.items()}
+        if cs > 1:
+            chunks = [rows[i : i + cs] for i in range(0, len(rows), cs)]
+            if caps.is_distributed and not s_kw:
+                futs = [
+                    executor.submit(
+                        _invoke_chunk_broadcasts, fn, ch, s_args, {}
+                    )
+                    for ch in chunks
+                ]
+            else:
+                futs = [
+                    executor.submit(
+                        _invoke_chunk_broadcasts, fn, ch, s_args, s_kw
+                    )
+                    for ch in chunks
+                ]
+            out = []
+            for f in futs:
+                out.extend(executor.get(f))
+            return out
         if caps.is_distributed:
             # Ray/Dask natively unwrap top-level BroadcastHandles in submit().
             futs = [executor.submit(fn, *row, *s_args, **s_kw) for row in rows]
@@ -200,11 +307,36 @@ def parallel_map(
             f"{('auto', *EXECUTOR_BACKENDS)}."
         )
     seq = list(items)
+    is_dist = choice in ("ray", "dask", "dask-mpi", "mpi")
+    if choice == "mpi":
+        from arrayff.parallel.backends.mpi import MPIExecutor
+
+        eff_threads = (
+            1 if worker_threads is None else max(1, int(worker_threads))
+        )
+        req_mpi = None if workers <= 0 else int(workers)
+        with MPIExecutor(
+            nworkers=req_mpi,
+            worker_threads=eff_threads,
+            shared_state=shared_state,
+            state_factory=state_factory,
+            initializer=initializer,
+            initargs=initargs,
+            **kwargs,
+        ) as ex:
+            if not ex.is_driver or not seq:
+                return []
+            if shared_state is None:
+                return ex.map(fn, seq, chunksize=chunksize)
+            return ex.map_shared(fn, seq, chunksize=chunksize)
+
     if not seq:
         return []
-    n_workers = os.cpu_count() or 1 if workers <= 0 else int(workers)
-    n_workers = min(max(1, n_workers), len(seq))
-    is_dist = choice in ("ray", "dask", "dask-mpi", "mpi")
+    n_workers = detect_available_cpus() if workers <= 0 else int(workers)
+    if not is_dist:
+        n_workers = min(max(1, n_workers), len(seq))
+    else:
+        n_workers = 0 if workers <= 0 else max(1, int(workers))
 
     if choice == "serial" or (n_workers <= 1 and not is_dist):
         from arrayff.parallel.backends import local as _local
@@ -239,8 +371,10 @@ def parallel_map(
             nworkers=n_workers, thread_limit=worker_threads
         ) as ex:
             if shared_state is None:
-                return ex.map(fn, seq)
-            return ex.map(lambda x: fn(x, eff_state), seq)
+                return ex.map(fn, seq, chunksize=chunksize)
+            return ex.map(
+                lambda x: fn(x, eff_state), seq, chunksize=chunksize
+            )
 
     eff_threads = 1 if worker_threads is None else max(1, int(worker_threads))
 
@@ -279,36 +413,44 @@ def parallel_map(
                 state_factory=state_factory,
             )
 
-    if choice == "mpi":
-        from arrayff.parallel.backends.mpi import MPIExecutor
-
-        with MPIExecutor(
-            nworkers=n_workers,
-            worker_threads=eff_threads,
-            shared_state=shared_state,
-            state_factory=state_factory,
-            initializer=initializer,
-            initargs=initargs,
-            **kwargs,
-        ) as ex:
-            if not ex.is_driver:
-                return []
-            if shared_state is None:
-                return ex.map(fn, seq, chunksize=chunksize)
-            return ex.map_shared(fn, seq, chunksize=chunksize)
-
+    req_dist = None if n_workers <= 0 else n_workers
     with get_executor(
         choice,
-        nworkers=n_workers,
+        nworkers=req_dist,
         worker_threads=eff_threads,
         **kwargs,
     ) as ex:
         if shared_state is None:
             return ex.map(fn, seq, chunksize=chunksize)
         if state_factory is None:
-            return executor_map(ex, fn, seq, shared_args=(shared_state,))
+            return executor_map(
+                ex,
+                fn,
+                seq,
+                shared_args=(shared_state,),
+                chunksize=chunksize,
+            )
         handle = ex.scatter(shared_state, broadcast=True)
         try:
+            cs = _resolve_dispatch_chunksize(
+                len(seq), ex.nworkers, chunksize
+            )
+            if cs > 1:
+                chunks = [seq[i : i + cs] for i in range(0, len(seq), cs)]
+                futs = [
+                    ex.submit(
+                        _invoke_chunk_state_factory,
+                        fn,
+                        ch,
+                        handle,
+                        state_factory,
+                    )
+                    for ch in chunks
+                ]
+                out: list[Any] = []
+                for f in futs:
+                    out.extend(ex.get(f))
+                return out
             futs = [
                 ex.submit(
                     _invoke_with_state_factory,

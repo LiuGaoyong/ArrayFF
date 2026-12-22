@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import dataclasses as dc
+import mmap
 import os
+import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
-from multiprocessing import resource_tracker
 from multiprocessing.shared_memory import SharedMemory
 from types import TracebackType
 from typing import Any
 
 import numpy as np
+
+try:
+    import _posixshmem  # type: ignore[import]
+except ImportError:
+    _posixshmem = None  # type: ignore[assignment]
 
 __all__ = [
     "SharedArrayBundle",
@@ -159,18 +165,57 @@ class SharedArrayBundle:
             pass
 
 
-def _unregister_shm(shm: SharedMemory) -> None:
-    """Prevent worker resource_tracker from unlinking driver-owned segments."""
-    if (os.getpid(), shm.name) in _DRIVER_OWNED_SHM:
-        return
-    name = getattr(shm, "_name", shm.name)
-    try:
-        resource_tracker.unregister(name, "shared_memory")
-    except Exception:
-        pass
+class _ReadOnlyPosixShm:
+    """Lightweight read-only POSIX shared-memory mapping bypassing tracker.
+
+    Avoids ``multiprocessing.resource_tracker`` double-unregister ``KeyError``
+    races when driver and spawned children share one tracker process on
+    Python 3.12, and closes the underlying fd immediately after ``mmap``.
+    """
+
+    __slots__ = ("buf", "_mmap")
+
+    def __init__(self, name: str) -> None:
+        shm_name = name if name.startswith("/") else f"/{name}"
+        fd = _posixshmem.shm_open(shm_name, os.O_RDONLY, 0)
+        try:
+            size = os.fstat(fd).st_size
+            self._mmap: mmap.mmap | None = mmap.mmap(
+                fd, size, access=mmap.ACCESS_READ
+            )
+        finally:
+            os.close(fd)
+        self.buf: memoryview | None = memoryview(self._mmap)
+
+    def close(self) -> None:
+        buf = self.buf
+        self.buf = None
+        if buf is not None:
+            try:
+                buf.release()
+            except Exception:
+                pass
+        mm = self._mmap
+        self._mmap = None
+        if mm is not None:
+            try:
+                mm.close()
+            except Exception:
+                pass
 
 
-def _close_cached_shm(shm: SharedMemory | None) -> None:
+def _open_shm_readonly(name: str) -> Any:
+    """Open an existing driver-owned shared-memory segment without tracking."""
+    if sys.version_info >= (3, 13):
+        return SharedMemory(
+            name=name, create=False, track=False  # type: ignore[call-arg]
+        )
+    if _posixshmem is not None and os.name == "posix":
+        return _ReadOnlyPosixShm(name)
+    return SharedMemory(name=name, create=False)
+
+
+def _close_cached_shm(shm: Any) -> None:
     if shm is None:
         return
     try:
@@ -213,10 +258,9 @@ def resolve_shared_arrays(
                 arrays_c, meta_c, _ = hit
                 return dict(arrays_c), dict(meta_c)
 
-    shm = SharedMemory(name=ref.shm_name, create=False)
-    _unregister_shm(shm)
+    shm = _open_shm_readonly(ref.shm_name)
     arrays: dict[str, np.ndarray] = {}
-    keep_shm: SharedMemory | None = None
+    keep_shm: Any = None
     try:
         assert shm.buf is not None
         for name, shape, dtype_str, off, nbytes in ref.specs:
@@ -242,7 +286,7 @@ def resolve_shared_arrays(
 
     meta_out = dict(ref.meta)
     if cache:
-        evicted: list[SharedMemory | None] = []
+        evicted: list[Any] = []
         with _CACHE_LOCK:
             old = _WORKER_CACHE.pop(cache_key, None)
             if old is not None:

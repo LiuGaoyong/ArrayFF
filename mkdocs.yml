@@ -1,0 +1,164 @@
+site_name: ArrayFF
+site_url: https://liugaoyong.github.io/ArrayFF/
+site_description: Multi-backend differentiable force field library (NumPy, PyTorch, JAX) with Monte Carlo sampling and high-throughput HPC parallelism.
+site_author: LiuGaoyong
+repo_url: https://github.com/LiuGaoyong/ArrayFF
+repo_name: LiuGaoyong/ArrayFF
+copyright: "Copyright &copy; 2025-2026 LiuGaoyong — GPL-3.0-or-later"
+
+docs_dir: docs
+site_dir: site
+
+theme:
+  name: material
+  language: en
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+plugins:
+  - search
+  - autorefs:
+      resolve_closest: true
+  - i18n:
+      docs_structure: folder
+      fallback_to_default: true
+      reconfigure_material: true
+      reconfigure_search: true
+      languages:
+        - locale: en
+          default: true
+          name: English
+          build: true
+        - locale: zh
+          name: 简体中文
+          build: true
+          site_name: ArrayFF 中文文档
+          site_description: 基于多数组后端（NumPy、PyTorch、JAX）的可微分力场引擎，内置蒙特卡洛采样与高性能 HPC 并行框架。
+          nav_translations:
+            Home: 首页
+            Getting Started: 快速开始
+            Installation: 安装指南
+            Quick Start: 快速上手
+            Command Line (CLI): 命令行接口（CLI）
+            User Guide: 用户指南
+            Architecture & Backends: 架构与多后端调度
+            Potentials & Composites: 势函数与组合势
+            Monte Carlo Sampling: 蒙特卡洛采样（MC）
+            Parallel & HPC Engine: 并行与超算引擎（Parallel）
+            Performance & Scaling: 性能与并行效率分析
+            Examples: 使用示例
+            Overview: 示例总览
+            Potential Models: 势函数调用示例
+            Monte Carlo Workflows: 蒙特卡洛示例
+            Parallel & Slurm HPC: 并行与 Slurm 超算示例
+            API Reference: API 参考
+            API Overview: API 总览
+            Potentials & ASE: 势函数与 ASE 接口
+            Monte Carlo (mc): 蒙特卡洛模块（mc）
+            Parallel Engine (parallel): 并行引擎（parallel）
+            Neighbors, Training & CLI: 近邻、训练与命令行
+            Developer & Release: 开发者与发布
+            Release & GitHub Pages: 发布与 GitHub Pages 指南
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_style: google
+            show_source: true
+            show_root_heading: true
+            show_root_full_path: false
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            members_order: source
+            merge_init_into_class: true
+            separate_signature: true
+            show_signature_annotations: true
+            signature_crossrefs: false
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+extra_javascript:
+  - assets/javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/LiuGaoyong/ArrayFF
+    - icon: fontawesome/brands/python
+      link: https://pypi.org/project/arrayff/
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: getting-started/installation.md
+      - Quick Start: getting-started/quickstart.md
+      - Command Line (CLI): getting-started/cli.md
+  - User Guide:
+      - Architecture & Backends: user-guide/architecture.md
+      - Potentials & Composites: user-guide/potentials.md
+      - Monte Carlo Sampling: user-guide/monte-carlo.md
+      - Parallel & HPC Engine: user-guide/parallel.md
+      - Performance & Scaling: user-guide/performance.md
+  - Examples:
+      - Overview: examples/index.md
+      - Potential Models: examples/models.md
+      - Monte Carlo Workflows: examples/monte-carlo.md
+      - Parallel & Slurm HPC: examples/parallel-hpc.md
+  - API Reference:
+      - API Overview: api/index.md
+      - Potentials & ASE: api/models.md
+      - Monte Carlo (mc): api/mc.md
+      - Parallel Engine (parallel): api/parallel.md
+      - Neighbors, Training & CLI: api/neighbors-and-train.md
+  - Developer & Release:
+      - Release & GitHub Pages: developer/release-and-pages.md

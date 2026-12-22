@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 import os
-import pickle
-import tempfile
 import threading
 import uuid
 from collections.abc import Callable, Iterable
@@ -16,12 +14,14 @@ from arrayff.parallel.backends.local import (
     _has_broadcast_handle,
     _invoke_resolving_broadcasts,
     _resolve_nworkers,
+    _scatter_local_process,
 )
 from arrayff.parallel.protocol import (
     BroadcastHandle,
     ExecutorCapabilities,
     ParallelExecutor,
     _validate_return_when,
+    resolve_broadcast,
 )
 from arrayff.parallel.registry import mark_worker_process, require_joblib
 from arrayff.parallel.threads import (
@@ -82,38 +82,45 @@ def _joblib_init_worker(
         user_init(*user_initargs)
 
 
-def _joblib_run_item(
+def _joblib_run_chunk(
     fn: Callable[..., Any],
-    row: tuple[Any, ...],
+    chunk: list[tuple[Any, ...]],
     worker_threads: int,
-    state_run_id: str | None,
-    state_path: str | None,
+    state_handle: BroadcastHandle[Any] | None,
     state_factory: Callable[[Any], Any] | None,
-) -> Any:
+) -> list[Any]:
     mark_worker_process(True)
     limit_threads(worker_threads, overwrite=True)
-    if state_run_id is None or state_path is None:
-        return fn(*row)
+    if state_handle is None:
+        return [fn(*row) for row in chunk]
+    cache_key = (state_handle.key, id(state_factory))
     with _JOBLIB_CACHE_LOCK:
-        state = _JOBLIB_FILE_CACHE.get(state_run_id)
+        state = _JOBLIB_FILE_CACHE.get(cache_key)
     if state is None:
-        with open(state_path, "rb") as fh:
-            loaded = pickle.load(fh)
+        loaded = resolve_broadcast(state_handle)
         if state_factory is not None:
             loaded = state_factory(loaded)
         with _JOBLIB_CACHE_LOCK:
-            _JOBLIB_FILE_CACHE.clear()
-            _JOBLIB_FILE_CACHE[state_run_id] = loaded
+            if len(_JOBLIB_FILE_CACHE) >= 8:
+                _JOBLIB_FILE_CACHE.clear()
+            _JOBLIB_FILE_CACHE[cache_key] = loaded
             state = loaded
-    return fn(*row, state)
+    return [fn(*row, state) for row in chunk]
 
 
-def _joblib_run_item_inmem(
+def _joblib_run_chunk_bare(
     fn: Callable[..., Any],
-    row: tuple[Any, ...],
+    chunk: list[tuple[Any, ...]],
+) -> list[Any]:
+    return [fn(*row) for row in chunk]
+
+
+def _joblib_run_chunk_inmem(
+    fn: Callable[..., Any],
+    chunk: list[tuple[Any, ...]],
     shared_state: Any,
-) -> Any:
-    return fn(*row, shared_state)
+) -> list[Any]:
+    return [fn(*row, shared_state) for row in chunk]
 
 
 def _joblib_call(
@@ -171,6 +178,7 @@ class JoblibExecutor(ParallelExecutor):
             prefer is None and backend == "threading"
         )
         self._thread_pool: cf.ThreadPoolExecutor | None = None
+        self._proc_pool: Any = None
         self._limit_held = False
         if self._is_threaded:
             _acquire_process_thread_limit(self._worker_threads)
@@ -190,10 +198,12 @@ class JoblibExecutor(ParallelExecutor):
                     max_workers=self._nworkers
                 )
             return self._thread_pool
-        require_joblib()
-        from joblib.executor import get_memmapping_executor
+        if self._proc_pool is None:
+            require_joblib()
+            from joblib.executor import get_memmapping_executor
 
-        return get_memmapping_executor(self._nworkers)
+            self._proc_pool = get_memmapping_executor(self._nworkers)
+        return self._proc_pool
 
     @property
     def nworkers(self) -> int:
@@ -218,7 +228,7 @@ class JoblibExecutor(ParallelExecutor):
             return value
         if self._is_threaded:
             return BroadcastHandle.inline(value)
-        return BroadcastHandle.from_file(value)
+        return _scatter_local_process(value)
 
     def submit(
         self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
@@ -301,64 +311,61 @@ class JoblibExecutor(ParallelExecutor):
                 self._initializer,
                 self._initargs,
             )
-        if chunksize is not None:
-            parallel_kwargs["batch_size"] = max(1, int(chunksize))
-        else:
-            parallel_kwargs["batch_size"] = _auto_chunksize(
-                len(rows), n_jobs, None
-            )
+        cs = (
+            max(1, int(chunksize))
+            if chunksize is not None
+            else _auto_chunksize(len(rows), n_jobs, None)
+        )
+        chunks = [rows[i : i + cs] for i in range(0, len(rows), cs)]
+        parallel_kwargs["batch_size"] = 1
 
         if self._is_threaded:
             if shared_state is None:
-                return list(
-                    joblib.Parallel(**parallel_kwargs)(
-                        joblib.delayed(fn)(*row) for row in rows
-                    )
+                nested = joblib.Parallel(**parallel_kwargs)(
+                    joblib.delayed(_joblib_run_chunk_bare)(fn, ch)
+                    for ch in chunks
                 )
-            eff_state = (
-                state_factory(shared_state)
-                if state_factory is not None
-                else shared_state
-            )
-            return list(
-                joblib.Parallel(**parallel_kwargs)(
-                    joblib.delayed(_joblib_run_item_inmem)(fn, row, eff_state)
-                    for row in rows
+            else:
+                eff_state = (
+                    state_factory(shared_state)
+                    if state_factory is not None
+                    else shared_state
                 )
-            )
+                nested = joblib.Parallel(**parallel_kwargs)(
+                    joblib.delayed(_joblib_run_chunk_inmem)(fn, ch, eff_state)
+                    for ch in chunks
+                )
+            out: list[Any] = []
+            for part in nested:
+                out.extend(part)
+            return out
 
         if shared_state is None:
-            return list(
-                joblib.Parallel(**parallel_kwargs)(
-                    joblib.delayed(_joblib_run_item)(
-                        fn, row, self._worker_threads, None, None, None
-                    )
-                    for row in rows
+            nested = joblib.Parallel(**parallel_kwargs)(
+                joblib.delayed(_joblib_run_chunk)(
+                    fn, ch, self._worker_threads, None, None
                 )
+                for ch in chunks
             )
-        run_id = uuid.uuid4().hex
-        fd, state_path = tempfile.mkstemp(prefix="arrayff_joblib_", suffix=".p")
+            out = []
+            for part in nested:
+                out.extend(part)
+            return out
+
+        handle = _scatter_local_process(shared_state)
         try:
-            with os.fdopen(fd, "wb") as fh:
-                pickle.dump(shared_state, fh, protocol=pickle.HIGHEST_PROTOCOL)
-            return list(
-                joblib.Parallel(**parallel_kwargs)(
-                    joblib.delayed(_joblib_run_item)(
-                        fn,
-                        row,
-                        self._worker_threads,
-                        run_id,
-                        state_path,
-                        state_factory,
-                    )
-                    for row in rows
+            nested = joblib.Parallel(**parallel_kwargs)(
+                joblib.delayed(_joblib_run_chunk)(
+                    fn, ch, self._worker_threads, handle, state_factory
                 )
+                for ch in chunks
             )
+            out = []
+            for part in nested:
+                out.extend(part)
+            return out
         finally:
-            try:
-                os.unlink(state_path)
-            except OSError:
-                pass
+            handle.release()
 
     def shutdown(self, wait: bool = True) -> None:
         try:
