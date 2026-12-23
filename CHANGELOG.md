@@ -7,7 +7,7 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 | Version | Release Date | PyPI | GitHub Tag | Status |
 | --- | --- | --- | --- | --- |
-| `0.4.1` | Unreleased | — | — | Unreleased |
+| `0.4.1` | 2026-12-23 | [arrayff 0.4.1](https://pypi.org/project/arrayff/0.4.1/) | [`v0.4.1`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.1) | Published |
 | `0.4.0` | 2026-12-22 | [arrayff 0.4.0](https://pypi.org/project/arrayff/0.4.0/) | [`v0.4.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0) | Published |
 | `0.3.0` | 2026-12-21 | [arrayff 0.3.0](https://pypi.org/project/arrayff/0.3.0/) | [`v0.3.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.3.0) | Published |
 | `0.2.0` | 2026-12-05 | [arrayff 0.2.0](https://pypi.org/project/arrayff/0.2.0/) | [`v0.2.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.2.0) | Published |
@@ -17,7 +17,10 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 ---
 
-## [0.4.1] - Unreleased
+## [0.4.1] - 2026-12-23
+
+- **PyPI**: <https://pypi.org/project/arrayff/0.4.1/>
+- **GitHub**: <https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.1>
 
 ### Added
 - **LAMMPS tabulated pair potentials & `hybrid/overlay` loader (`TabulatedPair`, `load_lammps_hybrid`)**:
