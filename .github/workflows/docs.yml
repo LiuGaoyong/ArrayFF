@@ -59,6 +59,31 @@ jobs:
           NO_MKDOCS_2_WARNING: "1"
         run: uv run --no-sync mkdocs build --strict
 
+      - name: Verify rendered HTML has no raw icon shortcodes
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path("site")
+          errors = []
+          for html in sorted(root.rglob("*.html")):
+              body = re.sub(
+                  r"<(script|style|code|pre)\b[^>]*>.*?</\1>",
+                  "",
+                  html.read_text(encoding="utf-8"),
+                  flags=re.S,
+              )
+              for pat in (
+                  r":(?:material|octicons|fontawesome)-[a-z0-9-]+:",
+                  r"\{\s*\.(?:lg|middle)\b",
+              ):
+                  hits = re.findall(pat, body)
+                  if hits:
+                      errors.append(f"{html.relative_to(root)}: {hits[:5]}")
+          if errors:
+              print("Unrendered Material icon syntax found:\n" + "\n".join(errors))
+              sys.exit(1)
+          PY
+
       - name: Configure GitHub Pages
         if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v6
