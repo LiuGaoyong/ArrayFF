@@ -1,8 +1,8 @@
 # Potential Models Examples
 
-ArrayFF offers a single uniform interface across 24 registered classical,
-reactive, interlayer, dispersion, electrostatic, and machine-learned
-potentials.
+ArrayFF offers a single uniform interface across 26 registered classical,
+reactive, interlayer, dispersion, electrostatic, tabulated/hybrid, and
+machine-learned potentials.
 
 ## 1. Bundled Parameter Library & File-Based Potentials
 
@@ -76,7 +76,7 @@ composite = lj + qeq + d3
 res = composite.evaluate(water, properties=("energy", "forces", "charges"))
 print("Composite E:", res["energy"], "Charges:", res["charges"])
 
-# Option B: Spec string + ASE Calculator (per-component dicts use canonical names)
+# Option B: Spec string + ASE Calculator (accepts canonical names or aliases)
 water.calc = ArrayFFCalculator(
     "lj+qeq+d3",
     lj={"sigma": 3.16, "epsilon": 0.0067, "cutoff": 8.0},

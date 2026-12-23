@@ -11,6 +11,7 @@ systems.
 from __future__ import annotations
 
 import dataclasses as dc
+import warnings
 from math import ceil, log, pi, sqrt
 from typing import Any
 
@@ -18,7 +19,7 @@ import numpy as np
 from ase import Atoms
 
 from arrayff.core.dispatch import do, segment_sum
-from arrayff.core.exceptions import ScopeError
+from arrayff.core.exceptions import AccuracyWarning, ScopeError
 from arrayff.core.system import System
 from arrayff.core.tree import static_field
 from arrayff.models.electrostatics.solvers.base import (
@@ -29,6 +30,24 @@ from arrayff.models.electrostatics.solvers.base import (
 __all__ = ["PMESetup", "PMESolver", "pme_setup"]
 
 _SQRT_PI = sqrt(pi)
+#: Maximum total FFT grid points before capping with an AccuracyWarning.
+_PME_MAX_GRID_POINTS = 256**3
+
+
+def _prev_smooth_even(n: int) -> int:
+    """Largest even 5-smooth integer ``<= n`` (at least 8)."""
+    candidate = max(int(n), 8)
+    if candidate % 2 != 0:
+        candidate -= 1
+    while candidate > 8:
+        m = candidate
+        for prime in (2, 3, 5):
+            while m % prime == 0:
+                m //= prime
+        if m == 1:
+            return candidate
+        candidate -= 2
+    return 8
 
 
 def _next_smooth_even(n: int) -> int:
@@ -85,15 +104,29 @@ def pme_setup(
     s = sqrt(-log(accuracy))
     alpha = s / real_cutoff
     if grid_spacing is None:
-        # Target ~1.0 / (2.5 * alpha) spacing (tighter for higher accuracy),
-        # clamped to [0.4, 1.0] Angstrom for cubic B-spline (order=4).
-        spacing = max(0.4, min(1.0, 0.85 / max(alpha * s / 1.8, 1e-6)))
+        # Monotonic 4th-order SPME dimensionless grid spacing h * alpha.
+        h_alpha = min(0.5, 4.5 * (accuracy**0.25))
+        spacing = h_alpha / alpha
     else:
         if grid_spacing <= 0.0:
             raise ValueError("grid_spacing must be positive")
         spacing = float(grid_spacing)
     lengths = np.linalg.norm(np.asarray(cell, dtype=float), axis=1)
-    mesh = tuple(_next_smooth_even(ceil(float(L) / spacing)) for L in lengths)
+    mesh = [
+        _next_smooth_even(ceil(float(L) / spacing)) for L in lengths
+    ]
+    total_pts = mesh[0] * mesh[1] * mesh[2]
+    if total_pts > _PME_MAX_GRID_POINTS:
+        shrink = (_PME_MAX_GRID_POINTS / float(total_pts)) ** (1.0 / 3.0)
+        capped = [_prev_smooth_even(int(m * shrink)) for m in mesh]
+        warnings.warn(
+            f"PME mesh {tuple(mesh)} ({total_pts:,} grid points) exceeds "
+            f"the {_PME_MAX_GRID_POINTS:,} point limit; capping to "
+            f"{tuple(capped)} (pass grid_spacing explicitly to override).",
+            AccuracyWarning,
+            stacklevel=2,
+        )
+        mesh = capped
     return PMESetup(
         alpha=alpha,
         cutoff=max(real_cutoff, extra_cutoff),
@@ -259,12 +292,15 @@ class PMESolver(CoulombSolver):
         uy = frac[:, 1] * float(ny)
         uz = frac[:, 2] * float(nz)
 
-        ix0 = do("astype", do("floor", ux), "int64")
-        iy0 = do("astype", do("floor", uy), "int64")
-        iz0 = do("astype", do("floor", uz), "int64")
-        wx, dwx = _cubic_cardinal_bspline(ux - ix0)
-        wy, dwy = _cubic_cardinal_bspline(uy - iy0)
-        wz, dwz = _cubic_cardinal_bspline(uz - iz0)
+        fx0 = do("floor", ux)
+        fy0 = do("floor", uy)
+        fz0 = do("floor", uz)
+        ix0 = do("astype", fx0, "int64")
+        iy0 = do("astype", fy0, "int64")
+        iz0 = do("astype", fz0, "int64")
+        wx, dwx = _cubic_cardinal_bspline(ux - fx0)
+        wy, dwy = _cubic_cardinal_bspline(uy - fy0)
+        wz, dwz = _cubic_cardinal_bspline(uz - fz0)
 
         # Grid indices g_a = (i0 - a) mod N for a = 0..3.
         gx = do(
@@ -315,7 +351,7 @@ class PMESolver(CoulombSolver):
         from scipy.sparse import csr_matrix
 
         indptr = np.arange(0, (n_atoms + 1) * 64, 64, dtype=np.int32)
-        weights = np.ascontiguousarray(w3, dtype=np.float64).reshape(-1)
+        weights = np.ascontiguousarray(w3, dtype=w3.dtype).reshape(-1)
         indices = np.ascontiguousarray(flat_idx, dtype=np.int32)
         w_mat = csr_matrix((weights, indices, indptr), shape=(n_atoms, n_grid))
         return w_mat, w_mat.T.tocsr()
@@ -405,11 +441,12 @@ class PMESolver(CoulombSolver):
             w_mat, wt_mat = self._build_numpy_csr(
                 w3, flat_idx, system.n_atoms, n_grid
             )
-            bg_f = float(bg_coeff)
-            self_f = float(self_coeff)
+            bg_s = influence.dtype.type(bg_coeff)
+            self_s = influence.dtype.type(self_coeff)
 
             def matvec_np(v: Any) -> Any:
-                q_grid = wt_mat.dot(v).reshape(mesh)
+                v_arr = np.asarray(v, dtype=influence.dtype)
+                q_grid = wt_mat.dot(v_arr).reshape(mesh)
                 q_k = sp_fft.rfftn(q_grid)
                 phi_grid: Any = sp_fft.irfftn(
                     q_k * influence,
@@ -419,7 +456,8 @@ class PMESolver(CoulombSolver):
                     overwrite_x=True,
                 )
                 recip = w_mat.dot(np.asarray(phi_grid).reshape(-1))
-                return recip - bg_f * float(np.sum(v)) - self_f * v
+                out = recip - bg_s * np.sum(v_arr) - self_s * v_arr
+                return out.astype(v.dtype, copy=False)
 
             return matvec_np, diag, structure + ((w_mat, wt_mat),)
 
@@ -436,8 +474,10 @@ class PMESolver(CoulombSolver):
 
     def lattice_matrix(self, system: System, nbrs: Any) -> Any:
         """Assemble dense lattice matrix (only for diagnostics/tests)."""
-        matvec, _, _ = self.lattice_operator(system, nbrs)
         n = system.n_atoms
+        if n == 0:
+            return do("zeros", (0, 0), like=system.positions)
+        matvec, _, _ = self.lattice_operator(system, nbrs)
         eye = do("eye", n, like=system.positions)
         cols = [matvec(eye[i]) for i in range(n)]
         return do("stack", cols, axis=1)

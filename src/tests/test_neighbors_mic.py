@@ -360,3 +360,48 @@ def test_core_system_replace_and_dispatch_autograd_and_active_indices():
     idx = active_indices(m2d)
     assert idx is not None
     assert idx.tolist() == [1, 2]
+
+
+def test_mic_edge_cases_empty_tree_negative_cutoff_and_tilted_shifts():
+    from arrayff.neighbors._mic import lattice_shifts
+
+    # 1. Empty periodic MICKDTree retains validated cell & rejects singular PBC.
+    cell = np.diag([5.0, 5.0, 10.0])
+    empty_tree = MICKDTree(
+        np.empty((0, 3), dtype=float),
+        cell=cell,
+        pbc=[True, True, False],
+        cutoff=3.0,
+    )
+    assert empty_tree.periodic is True
+    assert empty_tree.cell is not None
+    np.testing.assert_allclose(empty_tree.cell, cell)
+
+    singular = np.array([[2.0, 0.0, 0.0], [4.0, 0.0, 0.0], [0.0, 0.0, 10.0]])
+    with pytest.raises(ValueError, match="linearly dependent"):
+        MICKDTree(
+            np.empty((0, 3), dtype=float),
+            cell=singular,
+            pbc=[True, True, False],
+            cutoff=3.0,
+        )
+
+    # 2. Negative / non-finite reach rejected; tilted non-periodic c-axis
+    #    stays decoupled in cartesian_lattice_shifts.
+    tilted = np.array([[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [15.0, 0.0, 4.0]])
+    pbc_2d = np.array([True, True, False])
+    shifts_tilted = cartesian_lattice_shifts(tilted, pbc_2d, 2.0)
+    shifts_ortho = cartesian_lattice_shifts(
+        np.diag([4.0, 4.0, 4.0]), pbc_2d, 2.0
+    )
+    np.testing.assert_allclose(shifts_tilted, shifts_ortho, atol=1e-12)
+    with pytest.raises(ValueError, match="reach"):
+        cartesian_lattice_shifts(tilted, pbc_2d, -1.0)
+    with pytest.raises(ValueError, match="reach"):
+        lattice_shifts(np.diag([4.0, 4.0, 4.0]), pbc_2d, -0.5)
+
+    # 3. Negative cutoff returns empty candidates; inf cutoff rejected for PBC.
+    pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    assert len(aabb_mic_candidates(pts, pts[:1], cell, pbc_2d, -1.0)) == 0
+    with pytest.raises(ValueError, match="finite"):
+        aabb_mic_candidates(pts, pts[:1], cell, pbc_2d, float("inf"))

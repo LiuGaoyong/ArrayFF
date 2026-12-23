@@ -53,7 +53,7 @@ class TersoffTorch(Tersoff, TorchPotential):
         )
         syms = list(self._potential_params.elements)
         self._param_symbols = syms
-        base = self._tables_for_symbols(syms)
+        base = self._tables_for_symbols(syms, allow_missing=True)
         self.A_param = nn.Parameter(base["A"].detach().clone())
         self.B_param = nn.Parameter(base["B"].detach().clone())
         self.lam1_param = nn.Parameter(base["lam1"].detach().clone())
@@ -74,6 +74,10 @@ class TersoffTorch(Tersoff, TorchPotential):
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
         syms = self._map_symbols(elements)
+        for ei in syms:
+            for ej in syms:
+                for ek in syms:
+                    self._potential_params.entry(ei, ej, ek)
         idx = torch.as_tensor(
             [self._param_symbols.index(s) for s in syms],
             dtype=torch.long,
@@ -113,29 +117,28 @@ class TersoffTorch(Tersoff, TorchPotential):
         h3 = self.h3_param.detach().cpu().numpy()
 
         syms = self._param_symbols
+        sym_idx = {s: i for i, s in enumerate(syms)}
         entries: dict[tuple[str, str, str], TersoffEntry] = {}
-        for i, ei in enumerate(syms):
-            for j, ej in enumerate(syms):
-                for k, ek in enumerate(syms):
-                    orig = self._potential_params.entry(ei, ej, ek)
-                    if j == k:
-                        entries[(ei, ej, ek)] = TersoffEntry(
-                            **{
-                                **orig.__dict__,
-                                "A": float(A[i, j]),
-                                "B": float(B[i, j]),
-                                "lambda1": float(lam1[i, j]),
-                                "lambda2": float(lam2[i, j]),
-                                "costheta0": float(h3[i, j, k]),
-                            }
-                        )
-                    else:
-                        entries[(ei, ej, ek)] = TersoffEntry(
-                            **{
-                                **orig.__dict__,
-                                "costheta0": float(h3[i, j, k]),
-                            }
-                        )
+        for (ei, ej, ek), orig in self._potential_params.entries.items():
+            i, j, k = sym_idx[ei], sym_idx[ej], sym_idx[ek]
+            if j == k:
+                entries[(ei, ej, ek)] = TersoffEntry(
+                    **{
+                        **orig.__dict__,
+                        "A": float(A[i, j]),
+                        "B": float(B[i, j]),
+                        "lambda1": float(lam1[i, j]),
+                        "lambda2": float(lam2[i, j]),
+                        "costheta0": float(h3[i, j, k]),
+                    }
+                )
+            else:
+                entries[(ei, ej, ek)] = TersoffEntry(
+                    **{
+                        **orig.__dict__,
+                        "costheta0": float(h3[i, j, k]),
+                    }
+                )
         return TersoffParameters(
             entries=entries, elements=tuple(syms), variant=self.variant
         )

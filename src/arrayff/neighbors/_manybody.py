@@ -235,18 +235,45 @@ class QuadrupletList:
 def _edge_codes(
     source: np.ndarray, target: np.ndarray, shift: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Integer codes of ``(source, target, shift)`` and of the reverse edge."""
+    """Sortable keys of ``(source, target, shift)`` and of the reverse edge."""
     n = int(max(source.max(initial=0), target.max(initial=0))) + 1
     reach = int(np.abs(shift).max(initial=0)) + 1
     width = 2 * reach + 1
 
-    def code(s, t, sh):
-        value = s.astype(np.int64) * n + t
-        for axis in range(3):
-            value = value * width + (sh[:, axis] + reach)
-        return value
+    # Guard against int64 overflow on large systems or huge periodic shifts.
+    if n * n * (width**3) < (1 << 62):
 
-    return code(source, target, shift), code(target, source, -shift)
+        def code(s, t, sh):
+            value = s.astype(np.int64) * n + t
+            for axis in range(3):
+                value = value * width + (sh[:, axis] + reach)
+            return value
+
+        return code(source, target, shift), code(target, source, -shift)
+
+    rec_dtype = np.dtype(
+        [
+            ("s", "<i8"),
+            ("t", "<i8"),
+            ("x", "<i8"),
+            ("y", "<i8"),
+            ("z", "<i8"),
+        ]
+    )
+
+    def struct_code(s, t, sh):
+        out = np.empty(len(s), dtype=rec_dtype)
+        out["s"] = s
+        out["t"] = t
+        out["x"] = sh[:, 0]
+        out["y"] = sh[:, 1]
+        out["z"] = sh[:, 2]
+        return out
+
+    return (
+        struct_code(source, target, shift),
+        struct_code(target, source, -shift),
+    )
 
 
 def build_quadruplets(

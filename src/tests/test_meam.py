@@ -843,3 +843,130 @@ def test_meam_l12_delta_ialloy_match_lammps(tmp_path):
     )
     assert np.isclose(float(e3), pe3, atol=1e-7)
     assert np.allclose(f3, fl3, atol=1e-6)
+
+
+def test_meam_erose1_zbl_symmetry_and_2nn_empty_edges(tmp_path: Path):
+    """Verify erose_form=1, short-range ZBL blending, unordered lattce/Cmin
+    symmetry, cmax>cmin and mix_ref_t guards, and 2NN empty-edge safety.
+    """
+    from ase import Atoms
+
+    from arrayff.io.meam_library import MEAMFile
+
+    # 1. erose_form=1 analytic forces match finite differences.
+    atoms_cu = bulk("Cu", "fcc", a=3.62, cubic=True)
+    atoms_cu.rattle(0.1, seed=11)
+    mf1 = MEAMFile(
+        rc=4.0,
+        delr=0.1,
+        erose_form=1,
+        attrac={(0, 0): 0.15},
+        repuls={(0, 0): 0.25},
+    )
+    m_ef1 = MEAM(LIBRARY, mf1, ("Cu",), backend="numpy")
+    f_ana = m_ef1.energy_and_forces(atoms_cu, method="analytic")[1]
+    f_fd = m_ef1.energy_and_forces(atoms_cu, method="finite-difference")[1]
+    np.testing.assert_allclose(f_ana, f_fd, atol=1e-6)
+
+    # 2. Short-range ZBL blending (zbl=1 default vs zbl=0) analytic == FD.
+    dimer = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [1.65, 0.0, 0.0]])
+    m_zbl1 = MEAM(LIBRARY, MEAMFile(rc=4.0, delr=0.1), ("Cu",), backend="numpy")
+    m_zbl0 = MEAM(
+        LIBRARY,
+        MEAMFile(rc=4.0, delr=0.1, zbl={(0, 0): 0}),
+        ("Cu",),
+        backend="numpy",
+    )
+    e1, f1 = m_zbl1.energy_and_forces(dimer)
+    e0, _ = m_zbl0.energy_and_forces(dimer)
+    assert abs(e1 - e0) > 0.5  # ZBL strongly changes compressed dimer
+    f1_fd = m_zbl1.energy_and_forces(dimer, method="finite-difference")[1]
+    np.testing.assert_allclose(f1, f1_fd, atol=1e-5)
+
+    # 3. Omitted lattce(i,j) and asymmetric Cmin preserve permutation symmetry.
+    cufe = Atoms("CuFe", positions=[[0.0, 0.0, 0.0], [2.4, 0.0, 0.0]])
+    fecu = Atoms("FeCu", positions=[[0.0, 0.0, 0.0], [2.4, 0.0, 0.0]])
+    mf_sym = MEAMFile(
+        rc=4.0,
+        delr=0.1,
+        cmin={(0, 1, 0): 1.2, (1, 0, 0): 1.8},
+    )
+    m_sym = MEAM(LIBRARY, mf_sym, ("Cu", "Fe"), backend="numpy")
+    assert m_sym.energy(cufe) == pytest.approx(m_sym.energy(fecu), abs=1e-12)
+    if pytest.importorskip("torch"):
+        m_sym_t = MEAM(LIBRARY, mf_sym, ("Cu", "Fe"), backend="torch")
+        assert m_sym_t.energy(cufe) == pytest.approx(
+            m_sym.energy(cufe), abs=1e-11
+        )
+        assert m_sym_t.energy(fecu) == pytest.approx(
+            m_sym.energy(fecu), abs=1e-11
+        )
+
+    # 4. Invalid cmax <= cmin and unsupported mix_ref_t / erose_form guards.
+    with pytest.raises(ValueError, match="Cmax must exceed Cmin"):
+        MEAM(
+            LIBRARY,
+            MEAMFile(cmin={(0, 0, 0): 2.0}, cmax={(0, 0, 0): 2.0}),
+            ("Cu",),
+            backend="numpy",
+        ).energy(dimer)
+    with pytest.raises(NotImplementedError, match="mix_ref_t"):
+        MEAM(LIBRARY, MEAMFile(mix_ref_t=1), ("Cu",), backend="numpy")
+    with pytest.raises(NotImplementedError, match="erose_form"):
+        MEAM(LIBRARY, MEAMFile(erose_form=3), ("Cu",), backend="numpy")
+
+    # 5. 2NN MEAM on isolated atom (0 edges) works on torch without IndexError.
+    iso = Atoms("Bi", positions=[[0.0, 0.0, 0.0]])
+    m_2nn_t = MEAM(
+        resolve_potential("library.meam", "meam"),
+        resolve_potential("Bi.meam", "meam"),
+        ("Bi",),
+        backend="torch",
+    )
+    res_iso = m_2nn_t.evaluate(iso, properties=("energy", "forces"))
+    assert np.isfinite(res_iso["energy"])
+    np.testing.assert_allclose(res_iso["forces"], np.zeros((1, 3)))
+
+
+def test_meam_erose1_and_zbl_match_lammps(tmp_path: Path):
+    """Verify erose_form=1 and short-range ZBL blending against live LAMMPS."""
+    from ase import Atoms
+
+    cmd = require_lammps(pair_styles=("meam",))
+    # 1. erose_form=1 on rattled Cu
+    atoms_cu = bulk("Cu", "fcc", a=3.62, cubic=True)
+    atoms_cu.rattle(0.12, seed=9)
+    mf_ef1 = tmp_path / "ef1.meam"
+    mf_ef1.write_text(
+        "rc = 4.0\ndelr = 0.1\nerose_form = 1\n"
+        "attrac(1,1) = 0.15\nrepuls(1,1) = 0.25\n"
+    )
+    m_ef1 = MEAM(LIBRARY, mf_ef1, ("Cu",), backend="numpy")
+    e_ef1, f_ef1 = m_ef1.energy_and_forces(atoms_cu)
+    pe1, fl1, _ = run_lammps_single_point(
+        cmd,
+        atoms_cu,
+        f"pair_style meam\npair_coeff * * {LIBRARY} Cu {mf_ef1} Cu",
+        specorder=["Cu"],
+    )
+    assert float(e_ef1) == pytest.approx(pe1, abs=1e-6)
+    np.testing.assert_allclose(f_ef1, fl1, atol=1e-5)
+
+    # 2. Short-range ZBL blending on compressed Cu dimer (a* < -1 and < -3).
+    for r_sep in (1.20, 1.65, 1.95):
+        dimer = Atoms(
+            "Cu2",
+            positions=[[5.0, 5.0, 5.0], [5.0 + r_sep, 5.0, 5.0]],
+            cell=[15.0, 15.0, 15.0],
+            pbc=True,
+        )
+        m_cu = MEAM(LIBRARY, CU, ("Cu",), backend="numpy")
+        e_cu, f_cu = m_cu.energy_and_forces(dimer)
+        pe_c, fl_c, _ = run_lammps_single_point(
+            cmd,
+            dimer,
+            f"pair_style meam\npair_coeff * * {LIBRARY} Cu {CU} Cu",
+            specorder=["Cu"],
+        )
+        assert float(e_cu) == pytest.approx(pe_c, abs=1e-5, rel=1e-5)
+        np.testing.assert_allclose(f_cu, fl_c, atol=1e-4, rtol=1e-4)

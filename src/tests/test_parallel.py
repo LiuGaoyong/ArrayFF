@@ -2653,3 +2653,157 @@ def test_local_pool_submit_preserves_pending_on_broken_pipe():
         out = {m: (v, e) for v, m, e in pool.drain()}
         assert set(out) == {"t0", "t1"}
         assert out["t1"] == (6, None)
+
+
+class _LargeEchoWorker:
+    def __init__(self, slot: int) -> None:
+        self.slot = slot
+
+    def echo_array(self, arr: np.ndarray, idx: int) -> tuple[int, np.ndarray]:
+        return idx, arr + float(idx)
+
+
+def _make_large_echo_worker(slot: int) -> _LargeEchoWorker:
+    return _LargeEchoWorker(slot)
+
+
+def test_local_pool_large_payload_pipelined_no_deadlock() -> None:
+    """Large duplex payloads with max_inflight_per_worker >= 2 must not
+    deadlock during submit/wait_batch or abrupt close().
+    """
+    import time
+
+    payload = np.arange(32768, dtype=np.float64)  # 256 KiB per message
+    with LocalWorkerPool(
+        _make_large_echo_worker, size=2, max_inflight_per_worker=4
+    ) as pool:
+        for i in range(12):
+            pool.submit("echo_array", payload, i, meta=i)
+        results: dict[int, float] = {}
+        deadline = time.monotonic() + 15.0
+        while pool.inflight_count > 0:
+            rem = deadline - time.monotonic()
+            assert rem > 0.0, "LocalWorkerPool deadlocked on large payloads"
+            batch = pool.wait_batch(max_returns=4, timeout=rem)
+            for val, meta, exc in batch:
+                assert exc is None
+                idx, out_arr = val
+                assert idx == meta
+                assert out_arr.shape == payload.shape
+                results[meta] = float(out_arr[0])
+        assert results == {i: float(i) for i in range(12)}
+
+    # Abrupt close() while large payloads are queued must not block.
+    pool2 = LocalWorkerPool(
+        _make_large_echo_worker, size=1, max_inflight_per_worker=4
+    )
+    for i in range(6):
+        pool2.submit("echo_array", payload, i, meta=i)
+    t0 = time.monotonic()
+    pool2.close()
+    assert time.monotonic() - t0 < 5.0
+
+
+def test_shared_array_zerocopy_survives_cache_eviction_and_clear() -> None:
+    """Active copy=False views must never SIGSEGV after cache clear or LRU
+    eviction (tested in an isolated subprocess).
+    """
+    import subprocess
+    import sys
+
+    code = """
+import numpy as np
+from arrayff.parallel.shm import (
+    SharedArrayBundle,
+    clear_shared_array_cache,
+    resolve_shared_arrays,
+)
+
+arr0 = np.arange(4096, dtype=np.float64)
+with SharedArrayBundle({"x": arr0}) as b0:
+    views, _ = resolve_shared_arrays(b0.ref, cache=True, copy=False)
+    v0 = views["x"]
+    clear_shared_array_cache()
+    assert float(v0.sum()) == float(arr0.sum())
+
+    # Trigger >16 LRU evictions while holding v1 alive.
+    views1, _ = resolve_shared_arrays(
+        b0.ref, cache=True, max_cache=4, copy=False
+    )
+    v1 = views1["x"]
+    bundles = [
+        SharedArrayBundle({"x": np.full(1024, float(i))}) for i in range(12)
+    ]
+    try:
+        for b in bundles:
+            resolve_shared_arrays(b.ref, cache=True, max_cache=4, copy=False)
+        assert float(v1.sum()) == float(arr0.sum())
+    finally:
+        clear_shared_array_cache()
+        for b in bundles:
+            b.close()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+    )
+    assert proc.returncode == 0, (
+        f"subprocess exited with rc={proc.returncode}\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+
+def test_shm_structured_dtype_fork_guard_and_ray_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Structured dtypes fall back cleanly from SHM, owner-PID guards prevent
+    cross-PID unlink, and released Ray handles raise RuntimeError.
+    """
+    import os
+
+    from arrayff.parallel.protocol import _unlink_if_owner
+
+    dt = np.dtype([("id", np.int32), ("val", np.float64)])
+    s_arr = np.array([(1, 2.5), (2, 3.5)], dtype=dt)
+    with pytest.raises(TypeError, match="structured dtype"):
+        SharedArrayBundle({"s": s_arr})
+
+    with LocalWorkerPool(_make_stateful_worker, size=1) as pool:
+        bh = pool.scatter(s_arr)
+        try:
+            assert bh.kind == "file"
+            np.testing.assert_array_equal(bh.resolve(), s_arr)
+        finally:
+            bh.release()
+
+    # Cross-PID guard on SharedArrayBundle.close() and file handle cleanup.
+    with SharedArrayBundle({"a": np.arange(8, dtype=np.float64)}) as bundle:
+        shm_name = bundle.ref.shm_name
+        bundle._owner_pid = os.getpid() + 999_999
+        bundle.close()
+        # Segment must still exist because close() ran under a non-owner PID.
+        arrs, _ = resolve_shared_arrays(bundle.ref, cache=False, copy=True)
+        np.testing.assert_array_equal(arrs["a"], np.arange(8, dtype=np.float64))
+        # Clean up properly as owner.
+        from multiprocessing.shared_memory import SharedMemory
+
+        seg = SharedMemory(name=shm_name, create=False)
+        seg.close()
+        seg.unlink()
+
+    fh = BroadcastHandle.from_file({"k": 1})
+    try:
+        path = fh._payload
+        assert isinstance(path, str) and os.path.exists(path)
+        _unlink_if_owner(path, os.getpid() + 999_999)
+        assert os.path.exists(path)
+    finally:
+        fh.release()
+
+    ray_bh = BroadcastHandle.from_ray_ref(object())
+    ray_bh.release()
+    with pytest.raises(RuntimeError, match="already been released"):
+        ray_bh.resolve()

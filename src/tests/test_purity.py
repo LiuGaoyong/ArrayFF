@@ -47,6 +47,7 @@ KERNEL_FUNCTIONS = {
     "bond_order_backward",
     "cos_gradient",
     "ratio_slope",
+    "_ratio_value_and_slope",
     "_angle_backward",
     "_reaxff_terms",
     "energy_gradient",
@@ -91,9 +92,12 @@ KERNEL_FUNCTIONS = {
     "_psi_single_terms",
     "_alloy_shell_terms",
     "_alloy_phi_ab",
+    "_apply_zbl_blend",
     "_phi_pair_terms",
     "compute_normals",
+    "compute_normals_pairs",
     "normals_backward",
+    "normals_backward_pairs",
     "taper_terms",
     "_kc_terms",
     "_ilp_terms",
@@ -106,12 +110,20 @@ KERNEL_FUNCTIONS = {
     "bispectrum_and_adjoint",
     "compute_yi",
     "_snap_terms",
+    "_table_terms",
+    "_eval_cubic",
     "_dftd3_terms",
 }
 #: Kernels must exist in each of these modules (guards against renames).
 EXPECTED = {
     "models/base.py": {"total_energy"},
     "models/pairwise/base.py": {"per_atom_energy", "analytic"},
+    "models/pairwise/table.py": {
+        "per_atom_energy",
+        "analytic",
+        "_table_terms",
+        "_eval_cubic",
+    },
     "models/eam/eam.py": {"per_atom_energy", "analytic"},
     "models/adp/adp.py": {"per_atom_energy", "analytic", "_adp_terms"},
     "models/sw/sw.py": {"per_atom_energy", "analytic", "_sw_terms"},
@@ -129,7 +141,9 @@ EXPECTED = {
     },
     "models/interlayer/normals.py": {
         "compute_normals",
+        "compute_normals_pairs",
         "normals_backward",
+        "normals_backward_pairs",
         "taper_terms",
     },
     "models/interlayer/kc.py": {"per_atom_energy", "analytic", "_kc_terms"},
@@ -169,7 +183,11 @@ EXPECTED = {
         "analytic",
         "_reaxff_terms",
     },
-    "models/reaxff/terms/angles.py": {"valence_angles", "_angle_backward"},
+    "models/reaxff/terms/angles.py": {
+        "valence_angles",
+        "_angle_backward",
+        "_ratio_value_and_slope",
+    },
     "models/reaxff/terms/torsions.py": {"torsions"},
     "models/meam/_reference.py": {
         "_g",
@@ -183,6 +201,7 @@ EXPECTED = {
         "_phi_terms",
         "_alloy_shell_terms",
         "_alloy_phi_ab",
+        "_apply_zbl_blend",
         "_phi_pair_terms",
     },
     "models/meam/_screening.py": {

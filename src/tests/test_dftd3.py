@@ -258,3 +258,30 @@ def test_dftd3_jax_matches_numpy_and_jit() -> None:
     tol = 1e-10 if bool(jax.config.read("jax_enable_x64")) else 1e-5
     assert e_j == pytest.approx(e_ref, rel=tol, abs=tol)
     np.testing.assert_allclose(f_j, f_ref, rtol=tol * 10, atol=tol * 10)
+
+
+def test_dftd3_zerom_negative_rs8_float32_autodiff() -> None:
+    """zerom damping with negative rs8 stays finite in float32 autodiff."""
+    pytest.importorskip("autograd")
+    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.8, 0.0, 0.0]])
+    pot = DFTD3(
+        damping="zerom",
+        s6=1.0,
+        s8=0.5,
+        rs6=1.2,
+        rs8=-0.5,
+        alp=14.0,
+        cutoff=8.0,
+        backend="numpy",
+        dtype=np.float32,
+    )
+    res_a = pot.evaluate(
+        atoms, properties=("energy", "forces"), method="analytic"
+    )
+    res_ad = pot.evaluate(
+        atoms, properties=("energy", "forces"), method="autodiff"
+    )
+    assert np.isfinite(res_a["energy"])
+    assert np.all(np.isfinite(res_a["forces"]))
+    assert np.all(np.isfinite(res_ad["forces"]))
+    np.testing.assert_allclose(res_a["forces"], res_ad["forces"], atol=1e-4)

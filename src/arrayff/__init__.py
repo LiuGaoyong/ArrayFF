@@ -22,9 +22,11 @@ if TYPE_CHECKING:
     from arrayff.models import (
         CompositePotential,
         LennardJones,
+        TabulatedPair,
         available_potentials,
         build_potential,
         get_potential,
+        load_lammps_hybrid,
     )
     from arrayff.models.electrostatics import QEq
 
@@ -38,12 +40,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "CompositePotential": ("arrayff.models", "CompositePotential"),
     "LennardJones": ("arrayff.models", "LennardJones"),
     "QEq": ("arrayff.models.electrostatics", "QEq"),
+    "TabulatedPair": ("arrayff.models", "TabulatedPair"),
     "TorchModel": ("arrayff.interfaces.torch", "TorchModel"),
     "available_potentials": ("arrayff.models", "available_potentials"),
     "build_potential": ("arrayff.models", "build_potential"),
     "core": ("arrayff.core", None),
     "data": ("arrayff.data", None),
     "get_potential": ("arrayff.models", "get_potential"),
+    "load_lammps_hybrid": ("arrayff.models", "load_lammps_hybrid"),
 }
 
 __all__ = [
@@ -51,6 +55,7 @@ __all__ = [
     "CompositePotential",
     "LennardJones",
     "QEq",
+    "TabulatedPair",
     "TorchModel",
     "__version__",
     "available_potentials",
@@ -58,6 +63,7 @@ __all__ = [
     "core",
     "data",
     "get_potential",
+    "load_lammps_hybrid",
 ]
 
 

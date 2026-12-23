@@ -116,6 +116,12 @@ class ExternalASEPotential(ExternalPotential):
         raw = getattr(self.calculator, "results", {})
         missing = [p for p in props if p not in raw]
         if changes or missing:
+            if changes:
+                reset = getattr(self.calculator, "reset", None)
+                if callable(reset):
+                    reset()
+                elif hasattr(self.calculator, "results"):
+                    self.calculator.results = {}
             self.calculator.calculate(work, props, changes)
             raw = self.calculator.results
         out: dict[str, Any] = {}

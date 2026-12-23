@@ -136,12 +136,22 @@ def write_sw(
         "# el1 el2 el3 epsilon sigma a lambda gamma costheta0 A B p q tol",
     ]
     for item in params.entries.values():
+        vals = (
+            item.epsilon,
+            item.sigma,
+            item.a,
+            item.lam,
+            item.gamma,
+            item.costheta0,
+            item.A,
+            item.B,
+            item.p,
+            item.q,
+            item.tol,
+        )
         lines.append(
             f"{item.el1} {item.el2} {item.el3} "
-            f"{item.epsilon:.12g} {item.sigma:.12g} {item.a:.12g} "
-            f"{item.lam:.12g} {item.gamma:.12g} {item.costheta0:.12g} "
-            f"{item.A:.12g} {item.B:.12g} {item.p:.12g} {item.q:.12g} "
-            f"{item.tol:.12g}"
+            + " ".join(repr(float(v)) for v in vals)
         )
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target

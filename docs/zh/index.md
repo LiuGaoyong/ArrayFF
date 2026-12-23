@@ -6,11 +6,11 @@ ArrayFF 是面向 LAMMPS 势引擎的纯 Python 现代替代实现——直接�
 
 <div class="grid cards" markdown>
 
--   :material-atom-variant:{ .lg .middle } **24 种高精度验证势与 141 个内置势文件**
+-   :material-atom-variant:{ .lg .middle } **26 种注册势规格与 143 个内置势文件**
 
     ---
 
-    覆盖对势（`LJ`、`LJ93`、`Morse`、`Buckingham`、`ZBL`）、多体势（`EMT`、`EAM/FS`、`ADP`、`SW`、`Tersoff`/`mod`/`modc`/`zbl`、`Vashishta`、`1NN/2NN MEAM`、`SNAP`、`UF2/UF3`）、二维层间势（`KC`、`ILP`）、反应力场（`ReaxFF`）、两体色散校正（`DFT-D3`）、电荷平衡（`Coulomb`、`QEq`、`EEM`、`PQEq`）以及外部 ASE / `NequIP` 适配。
+    覆盖对势（`LJ`、`LJ93`、`Morse`、`Buckingham`、`ZBL`、`TabulatedPair`）、多体势（`EMT`、`EAM/FS`、`ADP`、`SW`、`Tersoff`/`mod`/`modc`/`zbl`、`Vashishta`、`1NN/2NN MEAM`、`SNAP`、`UF2/UF3`）、二维层间势（`KC`、`ILP` 石墨烯/hBN 与 TMD）、反应力场（`ReaxFF`）、两体色散校正（`DFT-D3`）、电荷平衡（`Coulomb`、`QEq`、`EEM`、`PQEq`）、LAMMPS `hybrid/overlay` 加载器以及外部 ASE / `NequIP` 适配。
 
     [:octicons-arrow-right-24: 势函数与组合势](user-guide/potentials.md) · [:octicons-arrow-right-24: LAMMPS 精度验证](user-guide/validation-and-data.md)
 

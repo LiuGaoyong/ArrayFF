@@ -660,10 +660,16 @@ class InsertDeleteMove(Move):
                 raise ValueError("de_broglie must be positive")
             self.de_broglie = None if de_broglie is None else float(de_broglie)
 
-    def _exchange_volume(self, atoms: Atoms) -> float:
-        if self.z_bounds is None:
-            return float(atoms.get_volume())
+    def _validate_z_bounds_cell(
+        self, atoms: Atoms
+    ) -> tuple[np.ndarray, float]:
+        assert self.z_bounds is not None
         cell = np.asarray(atoms.cell.array, dtype=float)
+        if abs(float(cell[0, 2])) > 1e-12 or abs(float(cell[1, 2])) > 1e-12:
+            raise ValueError(
+                "z_bounds requires cell[0] and cell[1] to lie in the xy plane "
+                "(zero z components)"
+            )
         # Exact 3D Jacobian |(a0 x a1)_z| * (z_hi - z_lo) for sampling
         # (u, v, z) -> (u*a0_x + v*a1_x, u*a0_y + v*a1_y, z).
         area_xy = abs(
@@ -675,11 +681,23 @@ class InsertDeleteMove(Move):
                 "xy projection area"
             )
         dz = self.z_bounds[1] - self.z_bounds[0]
-        if bool(atoms.pbc[2]) and abs(float(cell[2, 2])) > 0.0:
-            if dz > abs(float(cell[2, 2])) + 1e-12:
+        if bool(atoms.pbc[2]):
+            lz = abs(float(cell[2, 2]))
+            if lz <= 0.0:
+                raise ValueError(
+                    "z_bounds with pbc[2]=True requires nonzero cell[2, 2]"
+                )
+            if dz > lz + 1e-12:
                 raise ValueError(
                     "z_bounds span exceeds periodic cell z length"
                 )
+        return cell, area_xy
+
+    def _exchange_volume(self, atoms: Atoms) -> float:
+        if self.z_bounds is None:
+            return float(atoms.get_volume())
+        _, area_xy = self._validate_z_bounds_cell(atoms)
+        dz = self.z_bounds[1] - self.z_bounds[0]
         return area_xy * dz
 
     def _candidates(self, atoms: Atoms, z: int) -> np.ndarray:
@@ -688,17 +706,25 @@ class InsertDeleteMove(Move):
         if fixed is not None:
             mask = mask & (~fixed)
         if self.z_bounds is not None:
-            zs = atoms.positions[:, 2]
-            mask = mask & (zs >= self.z_bounds[0]) & (zs <= self.z_bounds[1])
+            cell, _ = self._validate_z_bounds_cell(atoms)
+            pos_eff = np.asarray(atoms.positions, dtype=float)
+            z_lo, z_hi = self.z_bounds
+            if bool(atoms.pbc[2]) and len(pos_eff) > 0:
+                cz = float(cell[2, 2])
+                lz = abs(cz)
+                k = np.floor((pos_eff[:, 2] - z_lo) / lz)
+                sign_cz = 1.0 if cz > 0.0 else -1.0
+                pos_eff = pos_eff - (k * sign_cz)[:, None] * cell[2][None, :]
+            zs = pos_eff[:, 2]
+            mask = mask & (zs >= z_lo) & (zs <= z_hi)
             if (not bool(atoms.pbc[0]) or not bool(atoms.pbc[1])) and np.any(
                 mask
             ):
-                cell = np.asarray(atoms.cell.array, dtype=float)
                 mat_xy = np.array(
                     [[cell[0, 0], cell[1, 0]], [cell[0, 1], cell[1, 1]]],
                     dtype=float,
                 )
-                uv = np.linalg.solve(mat_xy, atoms.positions[:, :2].T).T
+                uv = np.linalg.solve(mat_xy, pos_eff[:, :2].T).T
                 if not bool(atoms.pbc[0]):
                     mask = mask & (uv[:, 0] >= 0.0) & (uv[:, 0] < 1.0)
                 if not bool(atoms.pbc[1]):

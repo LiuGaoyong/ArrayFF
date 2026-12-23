@@ -109,9 +109,10 @@ def call_dimer(
         param.setdefault("initial_eigenmode_method", "gauss")
         param.setdefault("displacement_method", "gauss")
 
-    # record initial energy
+    # record initial energy and forces
     atoms.calc.reset()
     atoms.get_potential_energy()
+    atoms.get_forces()
     target = atoms.copy()
     target.calc = SPC(target, **_filter_spc_results(atoms.calc.results))
     target.info["dimer_curvature"] = np.inf

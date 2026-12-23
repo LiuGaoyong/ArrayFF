@@ -26,6 +26,7 @@ from ase import Atoms
 from ase.data import atomic_numbers, chemical_symbols
 from ase.stress import voigt_6_to_full_3x3_stress
 
+from arrayff.core.exceptions import ScopeError
 from arrayff.core.optional import require
 from arrayff.data import resolve_potential
 from arrayff.models.base import Capabilities
@@ -154,9 +155,19 @@ def atoms_to_atomic_data(
             pairs = NeighborEdgeList.from_ase(
                 atoms, float(r_max), backend="numpy", builder=builder
             )
-        senders = np.asarray(pairs.source, dtype=np.int64) + offset
-        receivers = np.asarray(pairs.target, dtype=np.int64) + offset
+        src_local = np.asarray(pairs.source, dtype=np.int64)
+        tgt_local = np.asarray(pairs.target, dtype=np.int64)
         shifts = np.asarray(pairs.shift, dtype=np.float64)
+        if cache is not None and cache.skin > 0.0 and src_local.size > 0:
+            pos_np = pos_list[-1]
+            cell_np = cell_list[-1]
+            vec = pos_np[tgt_local] - pos_np[src_local] + shifts @ cell_np
+            keep = np.linalg.norm(vec, axis=1) <= float(r_max)
+            src_local = src_local[keep]
+            tgt_local = tgt_local[keep]
+            shifts = shifts[keep]
+        senders = src_local + offset
+        receivers = tgt_local + offset
         senders_list.append(senders)
         receivers_list.append(receivers)
         shifts_list.append(shifts)
@@ -432,7 +443,15 @@ class NequIP(ExternalPotential):
                 if r_max is not None
                 else (inferred_cut if inferred_cut is not None else 5.0)
             )
-            self.type_map = explicit_map
+            if explicit_map:
+                self.type_map = explicit_map
+            else:
+                inferred_tn = getattr(model, "type_names", None)
+                self.type_map = (
+                    _normalize_type_map(type_names=inferred_tn)
+                    if inferred_tn is not None
+                    else {}
+                )
         else:
             net, calc, inferred_cut, inferred_map = _load_nequip_artifact(
                 model,
@@ -740,7 +759,11 @@ class NequIP(ExternalPotential):
                     if s.size == 6
                     else s.reshape(3, 3)
                 )
-            if "energies" in props and "energies" in raw:
+            if "energies" in props:
+                if "energies" not in raw:
+                    raise ScopeError(
+                        "NequIP calculator did not provide per-atom 'energies'"
+                    )
                 out["energies"] = np.asarray(raw["energies"], dtype=float)
             return out
 
@@ -778,7 +801,11 @@ class NequIP(ExternalPotential):
                 .numpy()
                 .astype(float, copy=False)
             )
-        if "energies" in props and "energies" in res:
+        if "energies" in props:
+            if "energies" not in res:
+                raise ScopeError(
+                    "NequIP module did not provide per-atom 'energies'"
+                )
             converted["energies"] = (
                 res["energies"].detach().cpu().numpy().astype(float, copy=False)
             )

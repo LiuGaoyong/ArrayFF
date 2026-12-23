@@ -508,3 +508,73 @@ def test_ewald_pme_skin_invariance_rank1_and_torch_minres_grad():
     )
     np.testing.assert_allclose(ad_p["forces"], ana_p["forces"], atol=1e-10)
     np.testing.assert_allclose(ad_p["stress"], ana_p["stress"], atol=1e-10)
+
+
+def test_empty_atoms_and_empty_periodic_cell_no_crash():
+    """Empty Atoms and empty periodic cells must not crash solvers/models."""
+    import subprocess
+    import sys
+
+    from arrayff.core.system import System
+    from arrayff.models.adp import ADP
+    from arrayff.models.dispersion import DFTD3
+    from arrayff.models.eam import EAM
+    from arrayff.models.electrostatics.solvers.pme import PMESolver
+    from arrayff.models.emt import EMT
+    from arrayff.neighbors._table import NeighborEdgeList
+    from arrayff.neighbors.container import Neighbors
+
+    # Subprocess check so a BLAS cblas_dsyrk exit(255) cannot silently pass.
+    code = """
+from ase import Atoms
+from arrayff.models.electrostatics import QEq
+empty_pbc = Atoms(cell=[10.0, 10.0, 10.0], pbc=True)
+q = QEq(
+    chi={1: 4.5},
+    J={1: 10.0},
+    solver="ewald",
+    solver_method="dense",
+    backend="numpy",
+)
+res = q.evaluate(
+    empty_pbc, properties=("energy", "forces", "stress", "charges")
+)
+assert res["energy"] == 0.0
+assert res["forces"].shape == (0, 3)
+assert res["stress"].shape == (3, 3)
+assert res["charges"].shape == (0,)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    empty_pbc = Atoms(cell=[10.0, 10.0, 10.0], pbc=True)
+    pme_solver = PMESolver()
+    sys0 = System.from_atoms(empty_pbc)
+    nbrs0 = Neighbors(pairs=NeighborEdgeList.from_ase(empty_pbc, 5.0))
+    mat = pme_solver.lattice_matrix(sys0, nbrs0)
+    assert mat.shape == (0, 0)
+
+    for pot in (
+        DFTD3(backend="numpy"),
+        EAM("Cu_zhou.eam.alloy", backend="numpy"),
+        ADP("AlCu.adp", backend="numpy"),
+        EMT(backend="numpy"),
+        EMT(asap_cutoff=True, backend="numpy"),
+    ):
+        for atoms in (Atoms(), empty_pbc):
+            props = (
+                ("energy", "forces", "stress")
+                if atoms.cell.rank == 3
+                else ("energy", "forces")
+            )
+            res = pot.evaluate(atoms, properties=props)
+            assert res["energy"] == 0.0
+            assert res["forces"].shape == (0, 3)
+            if "stress" in props:
+                assert res["stress"].shape == (3, 3)

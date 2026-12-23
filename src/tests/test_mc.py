@@ -1121,3 +1121,50 @@ def test_mc_moves_revert_constraints_gcmc_and_timestamp():
     assert nvt.time == 0.0
     assert isinstance(ForceBiasMove(0.2), ForceBiasMove)
     assert isinstance(DisplacementMove(0.1), DisplacementMove)
+
+
+def test_gcmc_z_bounds_periodic_wrap_validation_and_record_step():
+    """GCMC wraps pbc[2]=True z_bounds windows, rejects tilted lateral cells,
+    and records 1-indexed steps so the final sample matches current_energy.
+    """
+    from arrayff.mc import InsertDeleteMove
+
+    # Cross-boundary z_bounds=(8, 12) in a 10 A periodic z box: dz = 4 A.
+    # Ideal gas target <N> = (V / Lambda^3) exp(beta mu) = 10.0.
+    atoms = Atoms(cell=[5.0, 5.0, 10.0], pbc=True)
+    vol = 5.0 * 5.0 * 4.0
+    temp = 1.0 / kB
+    target = 10.0
+    mu = float(np.log(target / vol))
+    gcmc = GrandCanonical(
+        atoms,
+        Zero(),
+        temp,
+        mu,
+        elements=[18],
+        de_broglie=1.0,
+        moves=[
+            InsertDeleteMove(elements=[18], z_bounds=(8.0, 12.0), weight=1.0)
+        ],
+        rng=123,
+    )
+    res = gcmc.run(8000, n_equil=2000, record_interval=5)
+    assert len(res.energies) == 8000 // 5
+    assert np.isclose(res.mean_n_atoms, target, rtol=0.15)
+
+    # Non-horizontal lateral cell vector must raise ValueError under z_bounds.
+    bad = Atoms(
+        "Ar",
+        positions=[[1.0, 1.0, 2.0]],
+        cell=[[5.0, 0.0, 1.0], [0.0, 5.0, 0.0], [0.0, 0.0, 10.0]],
+        pbc=True,
+    )
+    mv = InsertDeleteMove(elements=[18], z_bounds=(0.0, 5.0))
+    with pytest.raises(ValueError, match="xy plane"):
+        mv._exchange_volume(bad)
+
+    # 1-indexed recording: final recorded energy matches current_energy.
+    mc = NVT(_trap_atoms(1), Harmonic(k=1.0), 300.0, max_step=0.4, rng=9)
+    r_rec = mc.run(30, n_equil=5, record_interval=3)
+    assert len(r_rec.energies) == 10
+    assert float(r_rec.energies[-1]) == pytest.approx(r_rec.current_energy)

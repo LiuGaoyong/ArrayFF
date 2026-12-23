@@ -105,6 +105,8 @@ def _numpy_sym_gram(
     cos: np.ndarray, sin: np.ndarray, weight: np.ndarray, volume: float
 ) -> np.ndarray:
     """``(cos * weight @ cos.T + sin * weight @ sin.T) / volume`` via DSYRK."""
+    if cos.shape[0] == 0 or cos.shape[1] == 0:
+        return np.zeros((cos.shape[0], cos.shape[0]), dtype=np.float64)
     from scipy.linalg import blas
 
     blas_any: Any = blas

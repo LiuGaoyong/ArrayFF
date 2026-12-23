@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
+from ase.data import atomic_numbers
 
 from arrayff.models.pairwise.base import PairwisePotential
 from arrayff.models.pairwise.forms import (
@@ -35,6 +36,10 @@ class ZBL(PairwisePotential):
     ke:
         Coulomb constant in eV * Angstrom / e^2 (defaults to LAMMPS ``metal``
         value ``14.399645``).
+    pairs:
+        Optional collection of unordered element pairs ``(el_i, el_j)`` (atomic
+        numbers or chemical symbols) on which ZBL is active.  When omitted,
+        all species pairs interact via ZBL.
     """
 
     name = "zbl"
@@ -46,6 +51,7 @@ class ZBL(PairwisePotential):
         *,
         z: Mapping[int, float] | None = None,
         ke: float = ZBL_KE,
+        pairs: Sequence[tuple[int | str, int | str]] | None = None,
         layout: str = "edges",
         backend: str = "auto",
         dtype: Any = None,
@@ -63,6 +69,23 @@ class ZBL(PairwisePotential):
         self.z = (
             {int(k): float(v) for k, v in z.items()} if z is not None else None
         )
+        if pairs is None:
+            self.pairs: frozenset[tuple[int, int]] | None = None
+        else:
+            norm_pairs: set[tuple[int, int]] = set()
+            for a, b in pairs:
+                za = (
+                    int(atomic_numbers[a])
+                    if isinstance(a, str) and not a.isdigit()
+                    else int(a)
+                )
+                zb = (
+                    int(atomic_numbers[b])
+                    if isinstance(b, str) and not b.isdigit()
+                    else int(b)
+                )
+                norm_pairs.add((min(za, zb), max(za, zb)))
+            self.pairs = frozenset(norm_pairs)
         super().__init__(
             cutoff,
             shift=False,
@@ -95,6 +118,16 @@ class ZBL(PairwisePotential):
         if np.any(charges <= 0.0):
             raise ValueError("ZBL nuclear charges must be positive")
         pref = self.ke * charges[:, None] * charges[None, :]
+        if self.pairs is not None:
+            n_el = len(mapped)
+            active = np.zeros((n_el, n_el), dtype=bool)
+            for i in range(n_el):
+                zi = int(mapped[i])
+                for j in range(n_el):
+                    zj = int(mapped[j])
+                    if (min(zi, zj), max(zi, zj)) in self.pairs:
+                        active[i, j] = True
+            pref = np.where(active, pref, 0.0)
         z_pow = charges**ZBL_EXP
         inv_a = (z_pow[:, None] + z_pow[None, :]) / ZBL_A0
         params = PairParameters(

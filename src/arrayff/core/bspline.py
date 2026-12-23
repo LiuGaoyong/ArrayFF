@@ -47,6 +47,8 @@ def is_uniform(knots: np.ndarray, rtol: float = 1e-6) -> bool:
     if knots.ndim != 1 or len(knots) < 8:
         return False
     start, stop = knots[3], knots[-4]
+    if not (stop > start):
+        return False
     if not (np.all(knots[:4] == start) and np.all(knots[-4:] == stop)):
         return False
     interior = knots[3:-3]

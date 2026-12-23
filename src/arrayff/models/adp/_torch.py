@@ -22,6 +22,10 @@ class ADPTorch(ADP, TorchPotential):
     """Trainable PyTorch module for tabulated ADP potentials."""
 
     _cutoff_mask: torch.Tensor
+    _density_end: torch.Tensor
+    _rphi_end: torch.Tensor
+    _u_end: torch.Tensor
+    _w_end: torch.Tensor
 
     def __init__(
         self,
@@ -72,6 +76,23 @@ class ADPTorch(ADP, TorchPotential):
         self.register_buffer(
             "_cutoff_mask", torch.as_tensor(end_mask, dtype=dtype)
         )
+        den_end = np.array(self.table.density[..., -1:], dtype=float)
+        self.register_buffer(
+            "_density_end", torch.as_tensor(den_end, dtype=dtype)
+        )
+        for buf_name, raw_arr in (
+            ("_rphi_end", self.table.rphi),
+            ("_u_end", self.table.u),
+            ("_w_end", self.table.w),
+        ):
+            arr = np.array(raw_arr, dtype=float)
+            sym_arr = 0.5 * (arr + np.swapaxes(arr, 0, 1))
+            self.register_buffer(
+                buf_name,
+                torch.as_tensor(
+                    np.array(sym_arr[..., -1:], dtype=float), dtype=dtype
+                ),
+            )
         self._init_placement(dtype, device)
 
     def _effective_tables(
@@ -80,21 +101,20 @@ class ADPTorch(ADP, TorchPotential):
         torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
     ]:
         emb = self.embedded_param
-        den = self.density_param * self._cutoff_mask[None, :]
+        mask_d = self._cutoff_mask[None, :]
+        den = self.density_param * mask_d + self._density_end * (1.0 - mask_d)
+        mask_p = self._cutoff_mask[None, None, :]
         rphi = (
-            0.5
-            * (self.rphi_param + self.rphi_param.transpose(0, 1))
-            * self._cutoff_mask[None, None, :]
+            0.5 * (self.rphi_param + self.rphi_param.transpose(0, 1)) * mask_p
+            + self._rphi_end * (1.0 - mask_p)
         )
         u = (
-            0.5
-            * (self.u_param + self.u_param.transpose(0, 1))
-            * self._cutoff_mask[None, None, :]
+            0.5 * (self.u_param + self.u_param.transpose(0, 1)) * mask_p
+            + self._u_end * (1.0 - mask_p)
         )
         w = (
-            0.5
-            * (self.w_param + self.w_param.transpose(0, 1))
-            * self._cutoff_mask[None, None, :]
+            0.5 * (self.w_param + self.w_param.transpose(0, 1)) * mask_p
+            + self._w_end * (1.0 - mask_p)
         )
         return emb, den, rphi, u, w
 

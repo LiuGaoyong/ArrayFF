@@ -76,8 +76,10 @@ class TorchPotential(nn.Module):
             params,  # type: ignore
         ).sum()
         (gradient,) = torch.autograd.grad(
-            energy, positions, create_graph=self.training
+            energy, positions, create_graph=self.training, allow_unused=True
         )
+        if gradient is None:
+            return torch.zeros_like(positions)
         return -gradient
 
     def forward(self, atoms: Any) -> torch.Tensor:

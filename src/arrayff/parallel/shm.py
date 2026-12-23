@@ -85,6 +85,11 @@ class SharedArrayBundle:
                     f"SharedArrayBundle does not support object dtype for "
                     f"array {name!r}"
                 )
+            if raw.dtype.names is not None:
+                raise TypeError(
+                    f"SharedArrayBundle does not support structured dtype for "
+                    f"array {name!r}"
+                )
             orig_shape = tuple(int(d) for d in raw.shape)
             c_arr = (
                 raw
@@ -98,10 +103,11 @@ class SharedArrayBundle:
             contig.append((str(name), c_arr))
             offset = _align_up(offset + nbytes)
         total_size = max(1, offset)
+        self._owner_pid: int = os.getpid()
         self._shm: SharedMemory | None = SharedMemory(
             create=True, size=total_size
         )
-        _DRIVER_OWNED_SHM.add((os.getpid(), self._shm.name))
+        _DRIVER_OWNED_SHM.add((self._owner_pid, self._shm.name))
         try:
             assert self._shm.buf is not None
             mv = memoryview(self._shm.buf)
@@ -138,14 +144,17 @@ class SharedArrayBundle:
         if shm is None:
             return
         self._shm = None
-        _DRIVER_OWNED_SHM.discard((os.getpid(), shm.name))
+        is_owner = os.getpid() == self._owner_pid
+        if is_owner:
+            _DRIVER_OWNED_SHM.discard((self._owner_pid, shm.name))
         try:
             shm.close()
         finally:
-            try:
-                shm.unlink()
-            except FileNotFoundError:
-                pass
+            if is_owner:
+                try:
+                    shm.unlink()
+                except FileNotFoundError:
+                    pass
 
     def __enter__(self) -> SharedArrayBundle:
         return self
@@ -187,6 +196,24 @@ class _ReadOnlyPosixShm:
             os.close(fd)
         self.buf: memoryview | None = memoryview(self._mmap)
 
+    def detach_mmap(self) -> mmap.mmap | None:
+        """Release the helper memoryview and return the raw ``mmap`` object.
+
+        Used by zero-copy ``copy=False`` views so the underlying OS mapping
+        stays alive as long as any NumPy view references it and is unmapped
+        safely by ``mmap`` refcounting once all views and caches drop it.
+        """
+        buf = self.buf
+        self.buf = None
+        if buf is not None:
+            try:
+                buf.release()
+            except Exception:
+                pass
+        mm = self._mmap
+        self._mmap = None
+        return mm
+
     def close(self) -> None:
         buf = self.buf
         self.buf = None
@@ -206,22 +233,13 @@ class _ReadOnlyPosixShm:
 
 def _open_shm_readonly(name: str) -> Any:
     """Open an existing driver-owned shared-memory segment without tracking."""
+    if _posixshmem is not None and os.name == "posix":
+        return _ReadOnlyPosixShm(name)
     if sys.version_info >= (3, 13):
         return SharedMemory(
             name=name, create=False, track=False  # type: ignore[call-arg]
         )
-    if _posixshmem is not None and os.name == "posix":
-        return _ReadOnlyPosixShm(name)
     return SharedMemory(name=name, create=False)
-
-
-def _close_cached_shm(shm: Any) -> None:
-    if shm is None:
-        return
-    try:
-        shm.close()
-    except Exception:
-        pass
 
 
 def resolve_shared_arrays(
@@ -261,51 +279,71 @@ def resolve_shared_arrays(
     shm = _open_shm_readonly(ref.shm_name)
     arrays: dict[str, np.ndarray] = {}
     keep_shm: Any = None
+    detached_mm: mmap.mmap | None = None
+    used_view = False
     try:
-        assert shm.buf is not None
+        if not copy and isinstance(shm, _ReadOnlyPosixShm):
+            detached_mm = shm.detach_mmap()
+            assert detached_mm is not None
+            backing: Any = detached_mm
+        else:
+            assert shm.buf is not None
+            backing = shm.buf
         for name, shape, dtype_str, off, nbytes in ref.specs:
             dt = np.dtype(dtype_str)
             if nbytes == 0:
                 arr = np.empty(shape, dtype=dt)
             else:
                 view: np.ndarray = np.ndarray(
-                    shape, dtype=dt, buffer=shm.buf, offset=off
+                    shape, dtype=dt, buffer=backing, offset=off
                 )
-                arr = view.copy() if copy else view
+                if copy:
+                    arr = view.copy()
+                else:
+                    arr = view
+                    used_view = True
             if readonly:
                 arr.setflags(write=False)
             arrays[name] = arr
-        if not copy:
+        if not copy and detached_mm is None and used_view:
+            # Non-POSIX fallback: retain shm without eagerly munmapping while
+            # caller views may still reference its buffer.
             keep_shm = shm
     except Exception:
+        if detached_mm is not None:
+            try:
+                detached_mm.close()
+            except Exception:
+                pass
         shm.close()
         raise
     finally:
+        if detached_mm is not None and not used_view:
+            try:
+                detached_mm.close()
+            except Exception:
+                pass
         if keep_shm is None:
             shm.close()
 
     meta_out = dict(ref.meta)
     if cache:
-        evicted: list[Any] = []
         with _CACHE_LOCK:
-            old = _WORKER_CACHE.pop(cache_key, None)
-            if old is not None:
-                evicted.append(old[2])
+            _WORKER_CACHE.pop(cache_key, None)
             _WORKER_CACHE[cache_key] = (arrays, meta_out, keep_shm)
             _WORKER_CACHE.move_to_end(cache_key)
             cap = max(1, int(max_cache))
             while len(_WORKER_CACHE) > cap:
-                _, (_, _, ev_shm) = _WORKER_CACHE.popitem(last=False)
-                evicted.append(ev_shm)
-        for ev in evicted:
-            _close_cached_shm(ev)
+                _WORKER_CACHE.popitem(last=False)
     return dict(arrays), dict(meta_out)
 
 
 def clear_shared_array_cache() -> None:
-    """Clear the worker-local shared-array LRU cache and close mappings."""
+    """Clear the worker-local shared-array LRU cache safely.
+
+    Active zero-copy views keep their underlying ``mmap`` alive via Python
+    refcounting until all caller references are released, avoiding ``munmap``
+    use-after-free segfaults.
+    """
     with _CACHE_LOCK:
-        items = list(_WORKER_CACHE.values())
         _WORKER_CACHE.clear()
-    for _, _, shm in items:
-        _close_cached_shm(shm)

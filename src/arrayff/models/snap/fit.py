@@ -92,6 +92,8 @@ def ridge_fit(
         row = np.zeros(n_cols, dtype=float)
         for atom_idx, z in enumerate(atoms.numbers):
             slot = probe._slot_of(int(z))
+            if slot is None:
+                continue
             off = slot * stride
             row[off] += 1.0
             row[off + 1 : off + stride] += b_mat[atom_idx]

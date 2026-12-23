@@ -87,13 +87,17 @@ class EAM(Potential[dict[str, Any]]):
         if cached is not None:
             return cached
         mapped = self._map_elements(elements)
-        index = np.array([self.table.index_of(int(z)) for z in mapped])
+        index = np.array(
+            [self.table.index_of(int(z)) for z in mapped], dtype=np.int64
+        )
         size = len(elements)
-        rphi = self.table.rphi[np.ix_(index, index)].reshape(size * size, -1)
+        rphi = self.table.rphi[np.ix_(index, index)].reshape(
+            size * size, self.table.rphi.shape[-1]
+        )
         is_fs = self.table.is_fs
         if is_fs:
             density = self.table.density[np.ix_(index, index)].reshape(
-                size * size, -1
+                size * size, self.table.density.shape[-1]
             )
         else:
             density = self.table.density[index]

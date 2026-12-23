@@ -231,10 +231,10 @@ def _rose_terms(
     rr = r / re
     astar = alpha * (rr - 1.0)
     decay = do("exp", -astar)
-    d = do("where", astar < 0.0, repuls, attrac)
     a2 = astar * astar
     a3 = a2 * astar
     if erose_form == 2:
+        d = do("where", astar < 0.0, repuls, attrac)
         poly = 1.0 + astar + d * a3
         val = -esub * poly * decay
         if not slopes:
@@ -242,7 +242,20 @@ def _rose_terms(
         dpoly_da = 1.0 + 3.0 * d * a2
         dval = -esub * (dpoly_da - poly) * decay * (alpha / re)
         return val, dval
-    # erose_form == 0 (default) or 1
+    if erose_form == 1:
+        inv_r = 1.0 / r
+        da_dr = alpha / re
+        coeff = -attrac + repuls * inv_r
+        poly = 1.0 + astar + coeff * a3
+        val = -esub * poly * decay
+        if not slopes:
+            return val, None
+        dcoeff_dr = -repuls * inv_r * inv_r
+        dpoly_dr = da_dr + dcoeff_dr * a3 + coeff * (3.0 * a2 * da_dr)
+        dval = -esub * (dpoly_dr - poly * da_dr) * decay
+        return val, dval
+    # erose_form == 0 (default)
+    d = do("where", astar < 0.0, repuls, attrac)
     inv_rr = 1.0 / rr
     a3_term = d * a3 * inv_rr
     poly = 1.0 + astar + a3_term
@@ -390,6 +403,8 @@ def _phi_terms(
     series ``sum_{k=0}^{10} (-Z2 S_2nn / Z1)^k psi(a2^k r)`` with hoisted
     species tables and reused ``base0(a2^k r)`` exponentials across terms.
     """
+    if int(r.shape[0]) == 0:
+        return r * 0.0, (r * 0.0 if slopes else None)
     if not params.get("has_nn2", False):
         return _psi_single_terms(
             r, species, params, reference, choices, slopes
@@ -948,13 +963,75 @@ def _alloy_phi_ab(
     return phi, dphi
 
 
+def _apply_zbl_blend(
+    r, centre, neighbour, phi, dphi, params, slopes=True
+) -> tuple[Any, Any]:
+    """Blend short-range ``phi`` with LAMMPS ``MEAM::zbl`` on ``a* < -1``."""
+    if not params.get("has_zbl", False) or int(r.shape[0]) == 0:
+        return phi, dphi
+    zbl_on = params["pair_zbl"][centre, neighbour] != 0
+    if params.get("has_alloy_pairs", False):
+        re_ab = params["pair_re"][centre, neighbour]
+        alpha_ab = params["pair_alpha"][centre, neighbour]
+    else:
+        re_ab = params["re"][centre]
+        alpha_ab = params["alpha"][centre]
+    astar = alpha_ab * (r / re_ab - 1.0)
+    blend = do("logical_and", zbl_on, astar < -1.0)
+    x = 0.5 * (astar + 3.0)
+    in_mid = do("logical_and", x > 0.0, x < 1.0)
+    x_c = do("where", x <= 0.0, 0.0, do("where", x >= 1.0, 1.0, x))
+    t = 1.0 - x_c
+    t3 = t * t * t
+    inner = 1.0 - t3 * t
+    f = inner * inner
+
+    za = params["z_elem"][centre]
+    zb = params["z_elem"][neighbour]
+    a_scr = 0.4685 / (za**0.23 + zb**0.23)
+    r_safe = do("where", r > 1e-12, r, r * 0.0 + 1.0)
+    inv_r = 1.0 / r_safe
+    y = r_safe / a_scr
+    e1 = do("exp", -3.1998 * y)
+    e2 = do("exp", -0.94229 * y)
+    e3 = do("exp", -0.4029 * y)
+    e4 = do("exp", -0.20162 * y)
+    scr = 0.18175 * e1 + 0.50986 * e2 + 0.28022 * e3 + 0.028171 * e4
+    pref = 14.3997 * za * zb
+    phi_zbl = pref * inv_r * scr
+    phi_out = do("where", blend, f * phi + (1.0 - f) * phi_zbl, phi)
+    if not slopes:
+        return phi_out, None
+    dscr_dr = -(
+        0.18175 * 3.1998 * e1
+        + 0.50986 * 0.94229 * e2
+        + 0.28022 * 0.4029 * e3
+        + 0.028171 * 0.20162 * e4
+    ) / a_scr
+    dphi_zbl = pref * inv_r * (dscr_dr - scr * inv_r)
+    df_dx = do("where", in_mid, 8.0 * inner * t3, 0.0)
+    df_dr = df_dx * (0.5 * alpha_ab / re_ab)
+    dphi_out = do(
+        "where",
+        blend,
+        f * dphi + (1.0 - f) * dphi_zbl + df_dr * (phi - phi_zbl),
+        dphi,
+    )
+    return phi_out, dphi_out
+
+
 def _phi_pair_terms(
     r, centre, neighbour, params, reference, choices, slopes=True
 ) -> tuple[Any, Any]:
     """Pair potential ``phi_{ab}(r)`` for pure and alloy pairs."""
+    if int(r.shape[0]) == 0:
+        return r * 0.0, (r * 0.0 if slopes else None)
     if not params.get("has_alloy_pairs", False):
-        return _phi_terms(
+        phi, dphi = _phi_terms(
             r, centre, params, reference[centre], choices, slopes
+        )
+        return _apply_zbl_blend(
+            r, centre, neighbour, phi, dphi, params, slopes
         )
 
     same = centre == neighbour
@@ -965,11 +1042,14 @@ def _phi_pair_terms(
         n_same = int(same_idx.shape[0])
         n_diff = int(diff_idx.shape[0])
         if n_diff == 0:
-            return _phi_terms(
+            phi, dphi = _phi_terms(
                 r, centre, params, reference[centre], choices, slopes
             )
+            return _apply_zbl_blend(
+                r, centre, neighbour, phi, dphi, params, slopes
+            )
         if n_same == 0:
-            return _alloy_phi_ab(
+            phi, dphi = _alloy_phi_ab(
                 r,
                 centre,
                 neighbour,
@@ -977,6 +1057,9 @@ def _phi_pair_terms(
                 reference,
                 choices,
                 slopes,
+            )
+            return _apply_zbl_blend(
+                r, centre, neighbour, phi, dphi, params, slopes
             )
         n_e = int(r.shape[0])
         c_s = centre[same_idx]
@@ -996,11 +1079,15 @@ def _phi_pair_terms(
             phi_d, diff_idx, n_e
         )
         if not slopes:
-            return phi, None
+            return _apply_zbl_blend(
+                r, centre, neighbour, phi, None, params, False
+            )
         dphi = segment_sum(dphi_s, same_idx, n_e) + segment_sum(
             dphi_d, diff_idx, n_e
         )
-        return phi, dphi
+        return _apply_zbl_blend(
+            r, centre, neighbour, phi, dphi, params, True
+        )
 
     phi_same, dphi_same = _phi_terms(
         r, centre, params, reference[centre], choices, slopes
@@ -1010,6 +1097,8 @@ def _phi_pair_terms(
     )
     phi = do("where", same, phi_same, phi_ab)
     if not slopes:
-        return phi, None
+        return _apply_zbl_blend(
+            r, centre, neighbour, phi, None, params, False
+        )
     dphi = do("where", same, dphi_same, dphi_ab)
-    return phi, dphi
+    return _apply_zbl_blend(r, centre, neighbour, phi, dphi, params, True)

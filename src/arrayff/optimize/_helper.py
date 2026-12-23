@@ -246,10 +246,12 @@ def _trajectory_record(container: list[Atoms], object: Dynamics) -> None:
         d_atoms = object.atoms
         assert isinstance(d_atoms, MinModeAtoms)
         atoms0: Atoms = d_atoms.get_atoms()
-        assert isinstance(atoms0.calc, Calculator)
-        d_atoms.get_potential_energy()
+        energy = float(d_atoms.get_potential_energy())
+        forces = np.array(
+            d_atoms.get_forces(real=True), dtype=float, copy=True
+        )
         target = atoms0.copy()
-        target.calc = SPC(target, **_filter_spc_results(atoms0.calc.results))
+        target.calc = SPC(target, energy=energy, forces=forces)
         target.info["dimer_curvature"] = d_atoms.get_curvature()
         container.append(target)
     elif isinstance(object, Dynamics):

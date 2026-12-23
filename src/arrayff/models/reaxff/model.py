@@ -597,12 +597,24 @@ def _reaxff_terms(
         assert tapered is not None
         kernel = shielded(system, view, params, tapered)
         chi = params["atom"]["chi"][system.species]
-        charges, solver_ctx = model._solve_charges(
-            system, view, kernel, params, chi
-        )
         full = model.charge_response == "relaxed"
-        if not full:
-            charges = ad.stop_gradient(charges)
+        if full:
+            charges, solver_ctx = model._solve_charges(
+                system, view, kernel, params, chi
+            )
+        else:
+            r_q = ad.stop_gradient(view.r)
+            if r_q is view.r:
+                view_q = view
+                kernel_q = kernel
+            else:
+                view_q = view._replace(r=r_q)
+                kernel_q = shielded(
+                    system, view_q, params, taper(view_q, swa, swb)
+                )
+            charges, solver_ctx = model._solve_charges(
+                system, view_q, kernel_q, params, chi
+            )
         if "coulomb" in selected:
             terms["coulomb"] = coulomb(
                 system, view, charges, kernel, adjoint=picked("coulomb")
@@ -1020,17 +1032,21 @@ class ReaxFF(Potential[dict[str, Any]]):
     def charges_arrays(
         self, system: System, nbrs: Neighbors, params: dict[str, Any]
     ) -> Any:
-        """Equilibrated charges (detached)."""
+        """Equilibrated charges (geometry detached when frozen)."""
         fast = _reaxff_charges_half_numpy(self, system, nbrs, params)
         if fast is not None:
             return fast
         view = pair_view(system, nbrs.pairs)
         swa, swb = self._taper_radii(params)
+        if self.charge_response != "relaxed":
+            r_q = ad.stop_gradient(view.r)
+            if r_q is not view.r:
+                view = view._replace(r=r_q)
         kernel = shielded(system, view, params, taper(view, swa, swb))
         charges, _ = self._solve_charges(
             system, view, kernel, params, params["atom"]["chi"][system.species]
         )
-        return ad.stop_gradient(charges)
+        return charges
 
     def energy_terms(
         self,
@@ -1119,7 +1135,7 @@ class ReaxFF(Potential[dict[str, Any]]):
         if "charges" in want:
             if charges is None:
                 charges = self.charges_arrays(system, nbrs, params)
-            out["charges"] = ad.stop_gradient(charges)
+            out["charges"] = charges
         return out
 
     # -- user API ------------------------------------------------------------

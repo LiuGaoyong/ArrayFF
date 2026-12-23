@@ -55,3 +55,6 @@
         - write_uf3_json
         - read_ffield
         - write_ffield
+        - TableSection
+        - read_table
+        - write_table

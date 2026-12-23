@@ -515,8 +515,41 @@ class Trainer:
 
         stopped = False
         epoch = start
+        prev_weights: dict[str, float] | None = (
+            coeff_scheduler.weights_for(start) if start > 0 else None
+        )
+        eval_set = valid_set or train_set
+        prefix = "valid" if valid_set else "train_eval"
+        scheduled_cols: list[str] = []
+        for qty, attr in (
+            ("energy", "energy"),
+            ("forces", "forces"),
+            ("stress", "stress"),
+        ):
+            has_ref = any(getattr(ref, attr) is not None for ref in eval_set)
+            if not has_ref:
+                continue
+            ever_active = float(coeff_scheduler.base.get(qty, 0.0)) > 0.0 or (
+                any(
+                    float(stage.get(qty, 0.0)) > 0.0
+                    for stage in coeff_scheduler.milestones
+                )
+            )
+            if ever_active:
+                scheduled_cols.extend(
+                    [f"{prefix}_{qty}_mae", f"{prefix}_{qty}_rmse"]
+                )
+
         for epoch in range(start + 1, epochs + 1):
             weights = coeff_scheduler.weights_for(epoch)
+            if (
+                monitor == "loss"
+                and prev_weights is not None
+                and weights != prev_weights
+            ):
+                best = math.inf
+                stale = 0
+            prev_weights = weights
             losses = [
                 self._step(
                     model,
@@ -594,6 +627,9 @@ class Trainer:
             )
             if columns is None:
                 columns = list(row)
+                for extra_col in scheduled_cols:
+                    if extra_col not in columns:
+                        columns.append(extra_col)
                 with log_path.open("w", newline="") as handle:
                     csv.writer(handle).writerow(columns)
             with log_path.open("a", newline="") as handle:

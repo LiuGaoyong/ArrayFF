@@ -167,6 +167,15 @@ def _check_target(model: Any, path: pathlib.Path) -> None:
             raise ValueError(
                 f"{suffix!r} export requires a Tersoff model, got {name}"
             )
+        from arrayff.io.tersoff import _infer_variant
+
+        target_variant = _infer_variant(path, None)
+        model_variant = getattr(model, "variant", "standard")
+        if target_variant != model_variant:
+            raise ValueError(
+                f"Tersoff export path {path.name!r} implies variant "
+                f"{target_variant!r}, but model has variant {model_variant!r}"
+            )
         return
     if suffix == ".vashishta":
         if not name.startswith("Vashishta"):
@@ -251,15 +260,36 @@ def export_targets(
                 "a {component: file} export needs a TorchModel, got "
                 f"{type(model).__name__}"
             )
-        unknown = sorted(set(path) - set(model.names))
+        from arrayff.models.registry import canonical_name
+
+        resolved_map: dict[str, tuple[str, pathlib.Path]] = {}
+        unknown: list[str] = []
+        valid_names = set(model.names)
+        for name, target in path.items():
+            if name in valid_names:
+                canon = name
+            else:
+                try:
+                    canon = canonical_name(name)
+                except KeyError:
+                    canon = name
+            if canon not in valid_names:
+                unknown.append(name)
+                continue
+            if canon in resolved_map:
+                raise ValueError(
+                    f"duplicate export targets for component {canon!r}: "
+                    f"both {resolved_map[canon][0]!r} and {name!r} were given"
+                )
+            resolved_map[canon] = (name, pathlib.Path(target))
         if unknown:
             raise ValueError(
-                f"export names {unknown} are not components of "
+                f"export names {sorted(unknown)} are not components of "
                 f"{model.spec!r} ({list(model.names)})"
             )
         targets = [
-            (model.component(name), pathlib.Path(target))
-            for name, target in path.items()
+            (model.component(canon), target)
+            for canon, (_, target) in resolved_map.items()
         ]
     else:
         text = str(path)
@@ -350,7 +380,11 @@ def _json_parameters(model: Any) -> dict[str, Any]:
             "form": "explicit",
             "sigma": _plain_value(model.sigma),
             "epsilon": _plain_value(model.epsilon),
-            "cutoff": float(model.cutoff),
+            "cutoff": (
+                _plain_value(model._element_cutoffs)
+                if getattr(model, "_element_cutoffs", None) is not None
+                else float(model.cutoff)
+            ),
             "shift": bool(model.shift),
             "smooth": bool(model.smooth),
         }
@@ -365,6 +399,8 @@ def _json_parameters(model: Any) -> dict[str, Any]:
         data: dict[str, Any] = {
             "model": kind,
             "cutoff": float(model.cutoff),
+            "shift": bool(model.shift),
+            "smooth": bool(model.smooth),
         }
         for key, raw in model.raw.items():
             data[key] = _per_element(elements, torch.exp(raw))
@@ -460,6 +496,10 @@ def _json_parameters(model: Any) -> dict[str, Any]:
             key: _per_element(elements, hardness),
             "shielding": float(model.shielding),
             "q_total": float(model.q_total),
+            "kernel": str(getattr(model.kernel, "name", "shielded")),
+            "ke": float(model.ke),
+            "ewald_cutoff": float(model._ewald.real_cutoff),
+            "ewald_accuracy": float(model._ewald.accuracy),
         }
     if name in ("QEq", "EEM"):
         key = "J" if name == "QEq" else "eta"
@@ -470,6 +510,10 @@ def _json_parameters(model: Any) -> dict[str, Any]:
             key: _plain_value(hardness_val),
             "shielding": float(model.shielding),
             "q_total": float(model.q_total),
+            "kernel": str(getattr(model.kernel, "name", "shielded")),
+            "ke": float(model.ke),
+            "ewald_cutoff": float(model._ewald.real_cutoff),
+            "ewald_accuracy": float(model._ewald.accuracy),
         }
     if name == "PQEqTorch":
         import torch
@@ -732,7 +776,10 @@ def _export_one(model: Any, path: pathlib.Path) -> list[pathlib.Path]:
             if hasattr(model, "as_parameters")
             else model.potential_params
         )
-        c_path, p_path = write_snap(params, path)
+        c_target = (
+            path.with_suffix(".snapcoeff") if suffix == ".snap" else path
+        )
+        c_path, p_path = write_snap(params, c_target)
         return [c_path, p_path]
     if suffix == ".json":
         path.write_text(

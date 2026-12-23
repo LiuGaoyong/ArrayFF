@@ -33,8 +33,10 @@ and switch backends without code changes.
      `Mprobe`/`Improbe`/`Message.Recv` raw protocol-5 byte frames, **two-level
      node-aware hierarchical `MPI_Bcast`** (`MPI.COMM_TYPE_SHARED` intra-node
      SHM + single-per-node inter-node RDMA leader broadcast, cutting 80 MB
-     128-rank broadcast time by **91×–109×**), large-send rendezvous
-     backpressure, and automatic worker broadcast eviction on handle exit.
+     128-rank broadcast time by **91×–109×**), transparent 1 GiB chunking for
+     serialized messages exceeding 2 GiB (with zero framing overhead for normal
+     messages $\le 1$ GiB), large-send rendezvous backpressure, and automatic
+     worker broadcast eviction on handle exit.
    - `DaskWorkerPool` / `DaskMPISession` (`bootstrap_dask_mpi()`): $O(1)$
      callback-driven completion queue, single-bundle factory scatter, optional
      `coalesce_ms` batching, and optional `use_actors=True` direct 2-hop

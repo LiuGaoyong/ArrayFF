@@ -267,30 +267,32 @@ def write_snap(
     ncoeff = 1 + n_lin + (n_lin * (n_lin + 1) // 2 if quad else 0)
     clines = [f"# {comment}", "", f"{len(params.elements)} {ncoeff}"]
     for el in params.elements:
-        clines.append(f"{el.symbol} {el.radelem:.12g} {el.weight:.12g}")
-        clines.append(f"{el.beta0:.16e}")
+        clines.append(
+            f"{el.symbol} {repr(float(el.radelem))} {repr(float(el.weight))}"
+        )
+        clines.append(repr(float(el.beta0)))
         for v in el.beta:
-            clines.append(f"{float(v):.16e}")
+            clines.append(repr(float(v)))
         if quad:
             assert el.alpha is not None
             for i in range(n_lin):
                 for j in range(i, n_lin):
-                    clines.append(f"{float(el.alpha[i, j]):.16e}")
+                    clines.append(repr(float(el.alpha[i, j])))
     c_path.write_text("\n".join(clines) + "\n", encoding="utf-8")
 
     plines = [
         f"# {comment}",
-        f"rcutfac {params.rcutfac:.12g}",
+        f"rcutfac {repr(float(params.rcutfac))}",
         f"twojmax {params.twojmax}",
-        f"rfac0 {params.rfac0:.12g}",
-        f"rmin0 {params.rmin0:.12g}",
+        f"rfac0 {repr(float(params.rfac0))}",
+        f"rmin0 {repr(float(params.rmin0))}",
         f"switchflag {params.switchflag}",
         f"bzeroflag {params.bzeroflag}",
         f"quadraticflag {params.quadraticflag}",
         f"chemflag {params.chemflag}",
         f"bnormflag {params.bnormflag}",
         f"wselfallflag {params.wselfallflag}",
-        f"wself {params.wself:.12g}",
+        f"wself {repr(float(params.wself))}",
         f"diagonalstyle {params.diagonalstyle}",
     ]
     p_path.write_text("\n".join(plines) + "\n", encoding="utf-8")

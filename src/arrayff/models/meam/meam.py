@@ -543,6 +543,15 @@ class MEAM(Potential[dict[str, Any]]):
                 else resolve_potential(meam, self.data_subdir)
             )
             self.file = read_meam_file(meam_path)
+        if int(self.file.erose_form) not in (0, 1, 2):
+            raise NotImplementedError(
+                f"MEAM erose_form={self.file.erose_form} is not implemented "
+                "(supported: 0, 1, 2)"
+            )
+        if int(self.file.mix_ref_t) != 0:
+            raise NotImplementedError(
+                f"MEAM mix_ref_t={self.file.mix_ref_t} is not implemented"
+            )
         self.element_names = tuple(elements)
         unknown = [
             name for name in self.element_names if name not in self.library
@@ -632,12 +641,10 @@ class MEAM(Potential[dict[str, Any]]):
         default: float,
     ) -> float:
         lo, hi = (s1, s2) if s1 <= s2 else (s2, s1)
-        if (s1, s2, s3) in table:
-            return float(table[(s1, s2, s3)])
-        if (s2, s1, s3) in table:
-            return float(table[(s2, s1, s3)])
         if (lo, hi, s3) in table:
             return float(table[(lo, hi, s3)])
+        if (hi, lo, s3) in table:
+            return float(table[(hi, lo, s3)])
         return default
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:
@@ -661,6 +668,8 @@ class MEAM(Potential[dict[str, Any]]):
                     cmax[a, b, c] = self._lookup_triple(
                         self.file.cmax, slots[a], slots[b], slots[c], _CMAX
                     )
+        if np.any(cmax <= cmin):
+            raise ValueError("MEAM Cmax must exceed Cmin")
 
         re_arr = np.array(
             [
@@ -732,12 +741,16 @@ class MEAM(Potential[dict[str, Any]]):
         pair_is_l12 = np.zeros((size, size), dtype=np.int64)
         pair_l12_maj = np.zeros((size, size), dtype=np.int64)
         pair_l12_min = np.zeros((size, size), dtype=np.int64)
+        pair_zbl = np.ones((size, size), dtype=np.int64)
         any_pair_nn2 = bool(np.any(nn2_self > 0))
         any_pair_l12 = False
 
         for a in range(size):
             for b in range(size):
                 sa, sb = slots[a], slots[b]
+                pair_zbl[a, b] = int(
+                    self._lookup_pair(self.file.zbl, sa, sb, 1)
+                )
                 if a == b:
                     sp = specs[a]
                     pair_re[a, b] = re_arr[a]
@@ -756,10 +769,11 @@ class MEAM(Potential[dict[str, Any]]):
                         sp.s3,
                     )
                     continue
+                default_lat = (
+                    found[a].lattice if sa <= sb else found[b].lattice
+                )
                 lat_ab = str(
-                    self._lookup_pair(
-                        self.file.lattce, sa, sb, found[a].lattice
-                    )
+                    self._lookup_pair(self.file.lattce, sa, sb, default_lat)
                 )
                 sp = _lattice_spec(lat_ab)
                 is_l12 = lat_ab == "l12"
@@ -861,6 +875,9 @@ class MEAM(Potential[dict[str, Any]]):
             "beta": np.array([e.beta for e in found], dtype=float),
             "t": np.array([self._ts(e) for e in found]),
             "z": np.array([float(e.z) for e in found]),
+            "z_elem": np.array(
+                [float(e.atomic_number) for e in found], dtype=float
+            ),
             "z2": np.array([sp.z2 for sp in specs]),
             "a2": np.array([sp.a2 for sp in specs]),
             "s2nn": s2nn_arr,
@@ -903,6 +920,8 @@ class MEAM(Potential[dict[str, Any]]):
         params["pair_is_l12"] = self._to_backend(pair_is_l12)
         params["pair_l12_maj"] = self._to_backend(pair_l12_maj)
         params["pair_l12_min"] = self._to_backend(pair_l12_min)
+        params["pair_zbl"] = self._to_backend(pair_zbl)
+        params["has_zbl"] = bool(np.any(pair_zbl != 0))
         params["zero_angular_ref"] = bool(np.all(sums == 0.0))
         params["has_nn2"] = any_pair_nn2
         params["has_alloy_pairs"] = size > 1

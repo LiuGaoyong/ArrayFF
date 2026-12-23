@@ -12,8 +12,10 @@ from arrayff.core.exceptions import ScopeError
 from arrayff.core.system import System
 from arrayff.models.base import Capabilities, Potential
 from arrayff.models.interlayer.normals import (
+    build_intralayer_hex_neighbors,
     build_intralayer_triples,
     infer_layers,
+    infer_tmd_sublayers,
 )
 from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import pair_view
@@ -33,6 +35,7 @@ class _InterlayerPotential(Potential[dict[str, Any]]):
         batched=False,
     )
     _needs_normals: bool = True
+    _use_tmd_normals: bool = False
 
     def __init__(
         self,
@@ -41,6 +44,7 @@ class _InterlayerPotential(Potential[dict[str, Any]]):
         *,
         taper: bool,
         layers: Sequence[int] | np.ndarray | None,
+        sublayers: Sequence[int] | np.ndarray | None = None,
         backend: str,
         dtype: Any,
         device: Any,
@@ -55,6 +59,9 @@ class _InterlayerPotential(Potential[dict[str, Any]]):
         self.taper = bool(taper)
         self.explicit_layers = (
             None if layers is None else np.asarray(layers, dtype=np.int64)
+        )
+        self.explicit_sublayers = (
+            None if sublayers is None else np.asarray(sublayers, dtype=np.int64)
         )
         self._param_cache: dict[tuple[int, ...], dict[str, Any]] = {}
         super().__init__(
@@ -118,7 +125,13 @@ class _InterlayerPotential(Potential[dict[str, Any]]):
             rcut_mat = self._rcut_normal_matrix(sys_np.elements)
             rcut_e = rcut_mat[sys_np.species[src], sys_np.species[tgt]]
             layers = infer_layers(
-                atoms, src, tgt, dist, rcut_e, self.explicit_layers
+                atoms,
+                src,
+                tgt,
+                dist,
+                rcut_e,
+                self.explicit_layers,
+                covalent=self._use_tmd_normals,
             )
             sx = np.asarray(pairs_np.shift_x, dtype=np.int64)
             sy = np.asarray(pairs_np.shift_y, dtype=np.int64)
@@ -132,7 +145,60 @@ class _InterlayerPotential(Potential[dict[str, Any]]):
                 shift_z=sz[inter_idx],
             ).to_backend(self.backend, device=self.device)
             topo: dict[str, Any] = {"inter_pairs": inter_pairs}
-            if self._needs_normals:
+            if self._needs_normals and self._use_tmd_normals:
+                vecs_np = np.asarray(view_np.vectors, dtype=float)
+                sublayers = infer_tmd_sublayers(
+                    atoms,
+                    src,
+                    tgt,
+                    vecs_np,
+                    dist,
+                    layers,
+                    rcut_e,
+                    self.explicit_sublayers,
+                )
+                edge_a, edge_b, atom_a, atom_b, pair_mask = (
+                    build_intralayer_hex_neighbors(
+                        len(atoms),
+                        src,
+                        tgt,
+                        vecs_np,
+                        dist,
+                        layers,
+                        sublayers,
+                        rcut_e,
+                    )
+                )
+                if len(src) > 0:
+                    stacked = np.concatenate(
+                        [edge_a.ravel(), edge_b.ravel()]
+                    )
+                    used_e, inv_e = np.unique(stacked, return_inverse=True)
+                    normal_pairs = NeighborEdgeList(
+                        source=src[used_e],
+                        target=tgt[used_e],
+                        shift_x=sx[used_e],
+                        shift_y=sy[used_e],
+                        shift_z=sz[used_e],
+                    ).to_backend(self.backend, device=self.device)
+                    half_n = edge_a.size
+                    remapped_a = inv_e[:half_n].reshape(edge_a.shape).astype(
+                        np.int64
+                    )
+                    remapped_b = inv_e[half_n:].reshape(edge_b.shape).astype(
+                        np.int64
+                    )
+                else:
+                    normal_pairs = inter_pairs
+                    remapped_a = edge_a
+                    remapped_b = edge_b
+                topo["nb_edge_a"] = self._to_backend(remapped_a)
+                topo["nb_edge_b"] = self._to_backend(remapped_b)
+                topo["nb_atom_a"] = self._to_backend(atom_a)
+                topo["nb_atom_b"] = self._to_backend(atom_b)
+                topo["nb_pair_mask"] = self._to_backend(pair_mask)
+                topo["normal_pairs"] = normal_pairs
+            elif self._needs_normals:
                 edge_idx, nb_atoms, nb_count = build_intralayer_triples(
                     len(atoms), src, tgt, dist, layers, rcut_e
                 )
@@ -164,6 +230,15 @@ class _InterlayerPotential(Potential[dict[str, Any]]):
                     arr = np.asarray(atoms.arrays[lkey], dtype=np.int64)
                     layer_sig += (lkey, arr.tobytes())
                     break
+        if self._use_tmd_normals:
+            if self.explicit_sublayers is not None:
+                layer_sig += (
+                    "explicit_sublayer",
+                    self.explicit_sublayers.tobytes(),
+                )
+            elif "sublayer" in atoms.arrays:
+                sub_arr = np.asarray(atoms.arrays["sublayer"], dtype=np.int64)
+                layer_sig += ("sublayer", sub_arr.tobytes())
 
         return self._neighbors.get(
             atoms,

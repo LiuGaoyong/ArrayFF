@@ -1,16 +1,17 @@
 # 势函数与组合势
 
-ArrayFF 内置 **24 种注册势函数**（全部提供可训练 `*Torch` 模块）、支持任意外部 ASE 计算器的 `ExternalASEPotential`、加和组合框架 `CompositePotential`，以及位于 `arrayff.data` 中的 **11 家族共 141 个内置标准势文件**。
+ArrayFF 内置 **26 种注册势规格**（其中 24 种提供可训练 `*Torch` 模块，另含 `table`/`tabulated` 查表对势与 `hybrid` 混合脚本加载器）、支持任意外部 ASE 计算器的 `ExternalASEPotential`、加和组合框架 `CompositePotential`，以及位于 `arrayff.data` 中的 **11 家族共 143 个内置标准势文件**。
 
 ## 内置势函数族总览
 
 | 类别 | 注册名称（含别名） | 类与可训练模块 | NumPy / Torch / JAX | 解析力/应力 | 逐原子能量 | 批处理 | 核心特性 |
 | --- | --- | --- | :---: | :---: | :---: | :---: | --- |
-| 对势（Pairwise） | `lj`（`lennard-jones`）、`lj93`、`morse`、`buck`（`buckingham`）、`zbl` | `LennardJones`、`LJ93`、`Morse`、`Buckingham`、`ZBL`（`*Torch`） | 是 / 是 / 是 | 是 | 是 | 是 | OpenKIM 118 元素通用 LJ、显式原子对表、平滑截断切换、ZBL 多项式切换 |
+| 对势（Pairwise） | `lj`（`lennard-jones`）、`lj93`、`morse`、`buck`（`buckingham`）、`zbl`、`table`（`tabulated`） | `LennardJones`、`LJ93`、`Morse`、`Buckingham`、`ZBL`（`*Torch`）、`TabulatedPair` | 是 / 是 / 是 | 是 | 是 | 是 | OpenKIM 118 元素通用 LJ、显式原子对表、平滑截断切换、指定元素对 `ZBL(pairs=...)`、LAMMPS `pair_style table`（`LINEAR`/`SPLINE`、`R`/`RSQ`） |
 | 嵌入原子势 | `emt`、`eam`（`eam_fs`、`eam/fs`）、`adp` | `EMT`、`EAM`、`ADP`（`*Torch`） | 是 / 是 / 是 | 是 | 是 | 是 | 与 ASE 精确对齐的 EMT、`eam/alloy`（`setfl`）、Finnis-Sinclair `eam/fs`、偶极/四极 `.adp` |
-| 键序与角向多体势 | `sw`（`stillinger-weber`）、`tersoff`（`tersoff_mod`、`tersoff_zbl`）、`vashishta`、`meam` | `StillingerWeber`、`Tersoff`、`Vashishta`、`MEAM`（`*Torch`） | 是 / 是 / 是 | 是 | 是 | 是 | 多元素 `.sw`；`.tersoff`/`.tersoff.mod`/`.tersoff.modc`/`.tersoff.zbl`；`.vashishta`；1NN & 2NN MEAM（`fcc`/`bcc`/`hcp`/`dia`/`sc`/`dim`/`b1`/`b2`/`l12`、`nn2=1`、`ialloy`、`delta(i,j)`、`erose_form`） |
-| 二维层间范德华势 | `kc`（`kolmogorov-crespi`）、`ilp` | `KolmogorovCrespi`、`ILP`（`*Torch`） | 是 / 是 / 是 | 是 | 是 | 否 | LAMMPS `.KC`/`.KC-full` 与 `.ILP`（`ilp/graphene/hbn`，如 `BNCH.ILP`），自动分层与法向解析反传 |
-| 基组与样条势 | `snap`、`uf2`、`uf3` | `SNAP`、`UF2`、`UF3`（`*Torch`） | 是 / 是 / 是 | 是 | 是 | 是 | 线性/二次/多化学（`chemflag=1`）SNAP 与三次 B 样条 UF2/UF3，均支持闭式 `ridge_fit` |
+| 键序与角向多体势 | `sw`（`stillinger-weber`）、`tersoff`（`tersoff_mod`、`tersoff_zbl`）、`vashishta`、`meam` | `StillingerWeber`、`Tersoff`、`Vashishta`、`MEAM`（`*Torch`） | 是 / 是 / 是 | 是 | 是 | 是 | 多元素 `.sw`；`.tersoff`/`.tersoff.mod`/`.tersoff.modc`/`.tersoff.zbl`（Devanathan-1998 ZBL 常数）；`.vashishta`；1NN & 2NN MEAM（`fcc`/`bcc`/`hcp`/`dia`/`sc`/`dim`/`b1`/`b2`/`l12`、`nn2=1`、`ialloy`、`delta(i,j)`、`zbl`、`erose_form=0\|1\|2`） |
+| 二维层间范德华势 | `kc`（`kolmogorov-crespi`）、`ilp` | `KolmogorovCrespi`、`ILP`（`*Torch`） | 是 / 是 / 是 | 是 | 是 | 否 | LAMMPS `.KC`/`.KC-full` 与 `.ILP`（`ilp/graphene/hbn` 及三原子层 `ilp/tmd` 如 `MoS2.ILP`/`TMD.ILP`），自动分层/亚层推断与法向解析反传 |
+| 基组与样条势 | `snap`、`uf2`、`uf3` | `SNAP`、`UF2`、`UF3`（`*Torch`） | 是 / 是 / 是 | 是 | 是 | 是 | 线性/二次/多化学（`chemflag=1`）SNAP（支持 `ignore_missing=True` 用于混合势子集）与三次 B 样条 UF2/UF3，均支持闭式 `ridge_fit` |
+| 混合势加载器 | `hybrid` | `load_lammps_hybrid`（`CompositePotential`） | 是 / 是 / 是 | 按子势 | 按子势 | 否 | 解析 LAMMPS `pair_style hybrid/overlay` 势脚本（组合 `zbl`、`snap`、`table` 等，含内置 `W_2940_2017_2_He_JW2013.snap`） |
 | 外部 MLIP / ASE | `nequip`、`ExternalASEPotential` | `NequIP`（`NequIPTorch`）、`ExternalASEPotential` | `torch` / `numpy` | 是 | 是 | `NequIP`: 是 | 编译版 `.nequip.pth` / `NequIPGNNModel`（`arrayff[nequip]`）；任意外部 ASE 计算器（独立缓冲不破坏外部缓存） |
 | 反应力场 | `reaxff` | `ReaxFF`（`ReaxFFTorch`） | 是 / 是 / 是 | 是 | 否 | 否 | 完整 14 项 LAMMPS `ffield` 对齐，`solver_method="auto"`（$N \ge 1536$ 自动切 CSR-CG），`charge_response="frozen" \| "relaxed"` |
 | 色散校正 | `dftd3`（`d3`） | `DFTD3`（`DFTD3Torch`） | 是 / 是 / 是 | 是 | 是 | 是 | Grimme **两体** DFT-D3（`bj`/`bjm`/`zero`/`zerom` 四种阻尼、9 组内置预设、94 元素表 `Z=1–94`、含配位数链式解析力/应力） |
@@ -54,7 +55,7 @@ ArrayFF 内置 **24 种注册势函数**（全部提供可训练 `*Torch` 模块
 - 能量、受力与应力自动累加，电荷由电荷子模型输出；
 - 短程子模型自动共享同一张 `NeighborCache`，电荷模型与 ReaxFF 维护独立近邻表；
 - 色散校正（`dftd3`/`d3`）与电荷平衡（`qeq`、`eem`、`pqeq`、`coul`）可无缝叠加到经典势、反应力场（`"reaxff+d3"`）或外部 ASE/`NequIP` 势（`"nequip+d3"`）；`ExternalASEPotential` 为后端无关组件，可在任意组合势中自由混搭；
-- 向 `build_potential`、`ArrayFFCalculator` 或 `TorchModel` 传入分组件参数字典时，请使用规范注册名（如 `dftd3={...}`、`buck={...}`、`coul={...}`，而非别名）；
+- 向 `build_potential`、`ArrayFFCalculator`、`TorchModel` 或 `export_targets` 传入分组件参数字典时，规范注册名与注册别名均可自动路由（如 `dftd3={...}` 或 `d3={...}`、`buck={...}` 或 `buckingham={...}`、`coul={...}` 或 `coulomb={...}`）；若同时传入同一组件的规范名与别名则抛出 `ValueError`；
 - 所有内置模型及 `*Torch` 模块均支持 `element_map`，可将非标准 LAMMPS 物种标签（如 `"Si1"`、`"Si(D)"`、`"C_g"`）映射至原子序数。
 
 具体示例与精度数据请参阅 [势函数调用示例](../examples/models.md) 与 [验证精度与内置势库](validation-and-data.md)。

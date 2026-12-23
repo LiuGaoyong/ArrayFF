@@ -201,11 +201,10 @@ class MonteCarlo(Dynamics):
                 move.revert(self.atoms, trial)
                 self._local.discard()
             self._pending_forces = None
-        self._record()
 
     def _record(self) -> None:
         done = self.nsteps
-        if done < self._n_equil:
+        if done <= self._n_equil:
             return
         if (done - self._n_equil) % self._record_interval != 0:
             return
@@ -253,6 +252,7 @@ class MonteCarlo(Dynamics):
         while self.nsteps < self.max_steps:
             self.step()
             self.nsteps += 1
+            self._record()
             if self.observers:
                 self._sync_calc()
             self.log()

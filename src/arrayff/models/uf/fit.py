@@ -28,7 +28,7 @@ from ase import Atoms
 
 from arrayff.core.bspline import bspline_basis, clamped_knots
 from arrayff.io.uf3 import UF3Parameters
-from arrayff.models.uf.uf3 import UF3
+from arrayff.models.uf.uf3 import UF2, UF3
 from arrayff.neighbors.pairs import pair_view
 
 __all__ = ["DesignMatrix", "design_matrix", "ridge_fit", "template"]
@@ -298,8 +298,11 @@ def design_matrix(
     fit_onebody: bool = False,
 ) -> DesignMatrix:
     """Feature blocks of ``structures`` for the knots of ``model``."""
-    if model.backend != "numpy":
-        model = type(model)(
+    if hasattr(model, "as_potential"):
+        model = model.as_potential(backend="numpy")  # type: ignore[operator]
+    elif model.backend != "numpy":
+        cls = UF2 if model.bodies < 3 else UF3
+        model = cls(
             model.potential_params,
             backend="numpy",
             builder=model.builder,
@@ -339,6 +342,18 @@ def _apply(model: UF3, labels: list[tuple], solution: np.ndarray) -> UF3:
             coeff[a, b, c] = value
             if key[1] == key[2]:
                 coeff[b, a, c] = value
+    if hasattr(model, "as_potential"):
+        return type(model)(
+            parameters,
+            dtype=model.dtype,
+            device=model.device,
+            builder=model.builder,
+            skin=model.skin,
+            layout=model.layout,
+            max_neighbors=model.max_neighbors,
+            max_triplets=model.max_triplets,
+            element_map=getattr(model, "_element_map", None),
+        )
     return type(model)(
         parameters,
         backend=model.backend,
@@ -407,8 +422,8 @@ def ridge_fit(
             force_weight
             * np.concatenate([np.asarray(f, float).reshape(-1) for f in forces])
         )
-    if use_stress:
-        assert stresses is not None and matrix.stress is not None
+    if use_stress and matrix.stress is not None:
+        assert stresses is not None
         rows = [
             np.asarray(s, float)[tuple(np.array(_VOIGT).T)]
             for s, atoms in zip(stresses, structures, strict=True)

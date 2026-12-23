@@ -17,15 +17,19 @@ from arrayff.core.system import System, graph_sum, graph_volume
 from arrayff.data import resolve_potential
 from arrayff.io.tersoff import TersoffParameters, read_tersoff
 from arrayff.models.base import Capabilities, Potential
-from arrayff.models.pairwise.forms import ZBL_A0, ZBL_EXP, ZBL_KE
+from arrayff.models.pairwise.forms import ZBL_EXP
 from arrayff.neighbors._manybody import flat_pairs, triplets_from_edges
 from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import pair_view
 
 __all__ = ["Tersoff"]
 
-_ZBL_C = (0.18175, 0.50986, 0.28022, 0.02817)
-_ZBL_D = (3.19980, 0.94229, 0.40290, 0.20162)
+# LAMMPS pair_tersoff_zbl.cpp (Devanathan et al., 1998) metal-unit constants:
+# global_a_0 = 0.529 A, global_epsilon_0 = 0.00552635 e^2/(eV*A).
+_ZBL_A0_TERSOFF = 0.8854 * 0.529
+_ZBL_KE_TERSOFF = 1.0 / (4.0 * math.pi * 0.00552635)
+_ZBL_C = (0.1818, 0.5099, 0.2802, 0.02817)
+_ZBL_D = (3.2, 0.9423, 0.4029, 0.2016)
 
 
 def _fc_standard(
@@ -288,7 +292,9 @@ class Tersoff(Potential[dict[str, Any]]):
     def _symbols(self, elements: np.ndarray) -> list[str]:
         return self._map_symbols(elements)
 
-    def _tables_for_symbols(self, syms: Sequence[str]) -> dict[str, Any]:
+    def _tables_for_symbols(
+        self, syms: Sequence[str], *, allow_missing: bool = False
+    ) -> dict[str, Any]:
         s = len(syms)
         A = np.zeros((s, s))
         B = np.zeros((s, s))
@@ -305,8 +311,11 @@ class Tersoff(Potential[dict[str, Any]]):
         zbl_cut = np.zeros((s, s))
         zbl_scale = np.zeros((s, s))
 
+        entries = self._potential_params.entries
         for i, ei in enumerate(syms):
             for j, ej in enumerate(syms):
+                if allow_missing and (ei, ej, ej) not in entries:
+                    continue
                 e = self._potential_params.entry(ei, ej, ej)
                 A[i, j] = e.A
                 B[i, j] = e.B
@@ -320,9 +329,11 @@ class Tersoff(Potential[dict[str, Any]]):
                 c0[i, j] = e.c0
                 if self.variant == "zbl":
                     zi, zj = e.Z_i, e.Z_j
-                    zbl_pref[i, j] = ZBL_KE * zi * zj
+                    zbl_pref[i, j] = _ZBL_KE_TERSOFF * zi * zj
                     if zi > 0.0 and zj > 0.0:
-                        zbl_inva[i, j] = (zi**ZBL_EXP + zj**ZBL_EXP) / ZBL_A0
+                        zbl_inva[i, j] = (
+                            zi**ZBL_EXP + zj**ZBL_EXP
+                        ) / _ZBL_A0_TERSOFF
                     zbl_cut[i, j] = e.ZBLcut
                     zbl_scale[i, j] = e.ZBLexpscale
 
@@ -343,6 +354,8 @@ class Tersoff(Potential[dict[str, Any]]):
         for i, ei in enumerate(syms):
             for j, ej in enumerate(syms):
                 for k, ek in enumerate(syms):
+                    if allow_missing and (ei, ej, ek) not in entries:
+                        continue
                     e = self._potential_params.entry(ei, ej, ek)
                     m3[i, j, k] = e.m
                     gamma3[i, j, k] = e.gamma

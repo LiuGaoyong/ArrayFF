@@ -246,12 +246,17 @@ class MEAMTorch(MEAM, TorchPotential):
                         else:
                             sa, sb = slots[i], slots[j]
                             if int(self._lookup_pair(self.file.nn2, sa, sb, 0)):
+                                default_lat = (
+                                    found[i].lattice
+                                    if sa <= sb
+                                    else found[j].lattice
+                                )
                                 lat_ab = str(
                                     self._lookup_pair(
                                         self.file.lattce,
                                         sa,
                                         sb,
-                                        found[i].lattice,
+                                        default_lat,
                                     )
                                 )
                                 if lat_ab == "l12":

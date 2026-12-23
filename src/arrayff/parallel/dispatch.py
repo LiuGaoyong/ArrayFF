@@ -234,6 +234,7 @@ def executor_map(
             owned.append(handle)
         return handle
 
+    futs: list[Any] = []
     try:
         s_args = tuple(_maybe_scatter(a) for a in shared_args)
         s_kw = {k: _maybe_scatter(v) for k, v in kw.items()}
@@ -275,6 +276,13 @@ def executor_map(
                 for row in rows
             ]
         return [executor.get(f) for f in futs]
+    except BaseException:
+        for f in futs:
+            try:
+                executor.cancel(f)
+            except Exception:
+                pass
+        raise
     finally:
         keepalive.clear()
         for handle in owned:
@@ -382,10 +390,11 @@ def parallel_map(
             initializer(*initargs)
         if shared_state is None:
             return [fn(item) for item in seq]
+        raw_state = resolve_broadcast(shared_state)
         eff_state = (
-            state_factory(shared_state)
+            state_factory(raw_state)
             if state_factory is not None
-            else shared_state
+            else raw_state
         )
         prev = _local._WORKER_SHARED_STATE
         _local._WORKER_SHARED_STATE = eff_state
@@ -399,10 +408,15 @@ def parallel_map(
 
         if initializer is not None:
             initializer(*initargs)
+        raw_state = (
+            resolve_broadcast(shared_state)
+            if shared_state is not None
+            else None
+        )
         eff_state = (
-            state_factory(shared_state)
-            if (shared_state is not None and state_factory is not None)
-            else shared_state
+            state_factory(raw_state)
+            if (raw_state is not None and state_factory is not None)
+            else raw_state
         )
         with ThreadExecutor(
             nworkers=n_workers, thread_limit=worker_threads
@@ -467,8 +481,14 @@ def parallel_map(
                 shared_args=(shared_state,),
                 chunksize=chunksize,
             )
-        handle = ex.scatter(shared_state, broadcast=True)
+        owned_handle = not isinstance(shared_state, BroadcastHandle)
+        handle = (
+            ex.scatter(shared_state, broadcast=True)
+            if owned_handle
+            else shared_state
+        )
         cache_token = f"pmap:{handle.key}:{uuid.uuid4().hex}"
+        futs: list[Any] = []
         try:
             cs = _resolve_dispatch_chunksize(
                 len(seq), ex.nworkers, chunksize
@@ -502,5 +522,13 @@ def parallel_map(
                 for item in seq
             ]
             return [ex.get(f) for f in futs]
+        except BaseException:
+            for f in futs:
+                try:
+                    ex.cancel(f)
+                except Exception:
+                    pass
+            raise
         finally:
-            handle.release()
+            if owned_handle:
+                handle.release()

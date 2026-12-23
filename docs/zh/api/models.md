@@ -7,14 +7,16 @@
       members:
         - available_potentials
         - build_potential
+        - canonical_name
         - get_potential
         - parse_spec
         - register_potential
 
-## 基类、加和组合势与外部适配器
+## 基类、加和组合势、混合加载器与外部适配器
 
 ::: arrayff.models.base.Potential
 ::: arrayff.models.composite.CompositePotential
+::: arrayff.models.hybrid.load_lammps_hybrid
 ::: arrayff.models.external.base.ExternalASEPotential
 ::: arrayff.models.external.nequip.NequIP
 
@@ -29,6 +31,7 @@
 ::: arrayff.models.pairwise.morse.Morse
 ::: arrayff.models.pairwise.buck.Buckingham
 ::: arrayff.models.pairwise.zbl.ZBL
+::: arrayff.models.pairwise.table.TabulatedPair
 
 ## 嵌入原子、键序与角向多体势
 

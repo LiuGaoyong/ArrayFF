@@ -90,14 +90,17 @@ def evaluate_model(
                     ).detach()
                 )
             except ValueError:
-                loss = math.nan
-            loss_total += loss * len(batch)
-            count += len(batch)
+                loss = None
+            if loss is not None:
+                loss_total += loss * len(batch)
+                count += len(batch)
             for name, values in residuals.items():
                 collected.setdefault(name, []).append(
                     values.detach().cpu().numpy()
                 )
-    metrics: dict[str, float] = {"loss": loss_total / max(count, 1)}
+    metrics: dict[str, float] = {
+        "loss": loss_total / count if count > 0 else math.nan
+    }
     for name in ("energy", "forces", "stress"):
         if name not in collected:
             continue

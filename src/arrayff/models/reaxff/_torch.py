@@ -33,6 +33,7 @@ reader applies.
 from __future__ import annotations
 
 import copy
+import itertools
 import pathlib
 from collections.abc import Mapping
 from typing import Any
@@ -98,24 +99,31 @@ def _records(
     Returns ``(records, positions, owners)``: ``positions[n]`` is a table
     index (species indices, plus the slot for angle lists) filled by row
     ``owners[n]`` of ``records``.  Records shared by several keys keep one
-    row (identity, as the reader stores them).
+    row (identity, as the reader stores them).  When multiple atomic numbers
+    map to the same force-field symbol, every matching slot combination is
+    populated from the shared row.
     """
-    slot = {symbol: n for n, symbol in enumerate(symbols)}
+    sym_slots: dict[str, list[int]] = {}
+    for n, symbol in enumerate(symbols):
+        sym_slots.setdefault(symbol, []).append(n)
     records: list[dict] = []
     seen: dict[int, int] = {}
     positions: list[tuple[int, ...]] = []
     owners: list[int] = []
     for key, value in mapping.items():
-        if not all(symbol in slot for symbol in key):
+        if not all(symbol in sym_slots for symbol in key):
             continue
+        slot_combos = list(
+            itertools.product(*(sym_slots[symbol] for symbol in key))
+        )
         for c, record in enumerate(value if multi else [value]):
             row = seen.get(id(record))
             if row is None:
                 row = seen[id(record)] = len(records)
                 records.append(record)
-            index = tuple(slot[symbol] for symbol in key)
-            positions.append(index + ((c,) if multi else ()))
-            owners.append(row)
+            for index in slot_combos:
+                positions.append(index + ((c,) if multi else ()))
+                owners.append(row)
     return records, positions, owners
 
 
@@ -281,11 +289,15 @@ class ReaxFFTorch(ReaxFF, TorchPotential):
         light = np.array([ff.atoms[s]["mass"] < 21.0 for s in self.symbols])
         self.register_buffer("_light", torch.as_tensor(light))
         override = np.zeros((len(_OVERRIDES), size, size), dtype=bool)
-        slot = {s: n for n, s in enumerate(self.symbols)}
+        sym_slots: dict[str, list[int]] = {}
+        for n, s in enumerate(self.symbols):
+            sym_slots.setdefault(s, []).append(n)
         for (sa, sb), record in ff.offdiagonal.items():
-            if sa in slot and sb in slot:
-                for k, (_, key, _) in enumerate(_OVERRIDES):
-                    override[k, slot[sa], slot[sb]] = record[key] > 0.0
+            if sa in sym_slots and sb in sym_slots:
+                for ia in sym_slots[sa]:
+                    for ib in sym_slots[sb]:
+                        for k, (_, key, _) in enumerate(_OVERRIDES):
+                            override[k, ia, ib] = record[key] > 0.0
         self.register_buffer("_override", torch.as_tensor(override))
         frozen = np.zeros(len(ff.general), dtype=bool)
         frozen[list(_FIXED_GENERAL)] = True

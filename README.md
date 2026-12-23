@@ -131,33 +131,37 @@ atoms.calc = ArrayFFCalculator(
 
 ## Models & Backend Support
 
-ArrayFF ships **24 registered potential specs** (all with trainable `*Torch`
-modules), `ExternalASEPotential` (wrapping any external ASE `Calculator`),
-`CompositePotential`, and **141 bundled parameter files across 11 families**
-under `arrayff.data` (`resolve_potential`, `list_potentials`). Every built-in
-model and `*Torch` wrapper supports `element_map` (including non-chemical LAMMPS
-labels such as `"Si1"` or `"C_g"`).
+ArrayFF ships **26 registered potential specs** (24 with trainable `*Torch`
+modules, plus `table`/`tabulated` and `hybrid`), `ExternalASEPotential`
+(wrapping any external ASE `Calculator`), `CompositePotential`, and **143
+bundled parameter files across 11 families** under `arrayff.data`
+(`resolve_potential`, `list_potentials`). Every built-in model and `*Torch`
+wrapper supports `element_map` (including non-chemical LAMMPS labels such as
+`"Si1"` or `"C_g"`).
 
 | Category | Spec (`aliases`) | Class / Torch Module | Analytic F/σ | Per-Atom E | Batched | Highlights & Validation Reference |
 | --- | --- | --- | :---: | :---: | :---: | --- |
-| Pairwise | `lj` (`lennard-jones`), `lj93`, `morse`, `buck` (`buckingham`), `zbl` | `LennardJones`, `LJ93`, `Morse`, `Buckingham`, `ZBL` (`*Torch`) | yes | yes | yes | OpenKIM 118-element shifted LJ, pair tables, smooth switch; matches LAMMPS `lj/cut`, `mie/cut`, `morse`, `buck`, `zbl` ($<10^{-13}$ eV/atom) |
+| Pairwise | `lj` (`lennard-jones`), `lj93`, `morse`, `buck` (`buckingham`), `zbl`, `table` (`tabulated`) | `LennardJones`, `LJ93`, `Morse`, `Buckingham`, `ZBL` (`*Torch`), `TabulatedPair` | yes | yes | yes | OpenKIM 118-element shifted LJ, pair tables, smooth switch, pair-scoped `ZBL(pairs=...)`, LAMMPS `pair_style table` (`LINEAR`/`SPLINE`, `R`/`RSQ`); matches LAMMPS ($<10^{-13}$ eV/atom) |
 | Embedded Atom | `emt`, `eam` (`eam_fs`, `eam/fs`), `adp` | `EMT`, `EAM`, `ADP` (`*Torch`) | yes | yes | yes | ASE-exact EMT; `setfl` & Finnis-Sinclair `eam/fs` not-a-knot splines; dipole/quadrupole `.adp` |
-| Bond-Order & Angular | `sw` (`stillinger-weber`), `tersoff` (`tersoff_mod`, `tersoff_zbl`), `vashishta`, `meam` | `StillingerWeber`, `Tersoff`, `Vashishta`, `MEAM` (`*Torch`) | yes | yes | yes | Multi-element `.sw`; `.tersoff` / `.tersoff.mod` / `.tersoff.modc` / `.tersoff.zbl`; `.vashishta`; 1NN & 2NN MEAM (`fcc`/`bcc`/`hcp`/`dia`/`sc`/`dim`/`b1`/`b2`/`l12`, `nn2=1`, `ialloy`, `delta(i,j)`, `erose_form`) |
-| 2D Interlayer | `kc` (`kolmogorov-crespi`), `ilp` | `KolmogorovCrespi`, `ILP` (`*Torch`) | yes | yes | no | LAMMPS `.KC`/`.KC-full` & `.ILP`, automatic layer detection, closed-form local normal backpropagation |
+| Bond-Order & Angular | `sw` (`stillinger-weber`), `tersoff` (`tersoff_mod`, `tersoff_zbl`), `vashishta`, `meam` | `StillingerWeber`, `Tersoff`, `Vashishta`, `MEAM` (`*Torch`) | yes | yes | yes | Multi-element `.sw`; `.tersoff` / `.tersoff.mod` / `.tersoff.modc` / `.tersoff.zbl` (Devanathan-1998 ZBL, $<10^{-14}$ eV/atom); `.vashishta`; 1NN & 2NN MEAM (`fcc`/`bcc`/`hcp`/`dia`/`sc`/`dim`/`b1`/`b2`/`l12`, `nn2=1`, `ialloy`, `delta(i,j)`, `zbl`, `erose_form=0\|1\|2`) |
+| 2D Interlayer | `kc` (`kolmogorov-crespi`), `ilp` | `KolmogorovCrespi`, `ILP` (`*Torch`) | yes | yes | no | LAMMPS `.KC`/`.KC-full` & `.ILP` (`ilp/graphene/hbn` & tri-layer `ilp/tmd` `MoS2.ILP`/`TMD.ILP`), automatic layer/sublayer detection, closed-form local normal backpropagation |
 | Basis & MLIP | `snap`, `uf2`, `uf3`, `nequip` | `SNAP`, `UF2`, `UF3`, `NequIP` (`*Torch`) | yes | yes | yes | Linear/quadratic/multi-chem (`chemflag=1`) SNAP & cubic B-spline UF2/UF3 with closed-form `ridge_fit`; optional PyTorch `NequIP` (`.nequip.pth` / `NequIPGNNModel`) |
+| Hybrid Loader | `hybrid` | `load_lammps_hybrid` (`CompositePotential`) | per-part | per-part | no | Loads LAMMPS `pair_style hybrid/overlay` scripts (combining `zbl`, `snap`, `table`, etc., incl. bundled `W_2940_2017_2_He_JW2013.snap`) |
 | Reactive | `reaxff` | `ReaxFF` (`ReaxFFTorch`) | yes | no | no | Full 14-term LAMMPS `ffield` parity ($<10^{-14}$ eV/atom), `solver_method="auto"` (CSR-CG at $N \ge 1536$), `charge_response="frozen" \| "relaxed"`, 19 bundled `ffield`s |
 | Dispersion | `dftd3` (`d3`) | `DFTD3` (`DFTD3Torch`) | yes | yes | yes | Grimme two-body DFT-D3 with `bj`/`bjm`/`zero`/`zerom` damping, 9 built-in presets (`pbe`, `rpbe`, `b3lyp`, `pbe0`) or custom parameters, 94-element table (`Z=1–94`), CN chain-rule analytic forces/stress |
 | Electrostatics | `coul` (`coulomb`), `qeq`, `eem`, `pqeq` | `Coulomb`, `QEq`, `EEM`, `PQEq` (`*Torch`) | yes | `dsf`/`wolf` | `dsf`/`wolf` | Direct, Ewald, Smooth PME ($O(N \log N)$), Wolf/DSF; `QEq`/`EEM` default `solver_method="auto"` (dense Cholesky $<512$, PME + MINRES $\ge 512$); `PQEq` with 103-element `preset="universal"` (H–Lr, Naserifar 2017) & envelope-theorem analytic forces/stress |
 
-- **Multi-backend & `jit=True`**: All 23 native potentials run on NumPy, PyTorch,
-  and JAX (`NequIP` runs on PyTorch). 22 of 24 registered specs have `_auto_jit=True`
-  (`PQEq`, `NequIP`, and `ExternalASEPotential` run with `_auto_jit=False`).
+- **Multi-backend & `jit=True`**: All 24 native potentials run on NumPy, PyTorch,
+  and JAX (`NequIP` runs on PyTorch; `hybrid` returns a `CompositePotential`).
+  23 of 26 registered specs have `_auto_jit=True` (`PQEq`, `NequIP`, `hybrid`,
+  and `ExternalASEPotential` run with `_auto_jit=False`).
   Pair-bucketed models (`pads_pairs=True`: `LJ`, `LJ93`, `Morse`, `Buckingham`,
-  `ZBL`, `EMT`, `EAM`, `ADP`, `SNAP`, `UF2`/`UF3`, and `DFTD3`) pad edge lists
-  to reuse compiled XLA/TorchScript kernels across Verlet rebuilds. For `QEq`/`EEM`,
-  JAX `jit` supports both dense and Krylov (`cg`/`minres`, via `jax.lax.custom_linear_solve`)
-  paths, while PyTorch `jit` compiles analytic paths.
-- See the full **35-benchmark LAMMPS / ASE accuracy table**, **141 bundled files
+  `ZBL`, `TabulatedPair`, `EMT`, `EAM`, `ADP`, `SNAP`, `UF2`/`UF3`, and
+  `DFTD3`) pad edge lists to reuse compiled XLA/TorchScript kernels across
+  Verlet rebuilds. For `QEq`/`EEM`, JAX `jit` supports both dense and Krylov
+  (`cg`/`minres`, via `jax.lax.custom_linear_solve`) paths, while PyTorch `jit`
+  compiles analytic paths.
+- See the full **35-benchmark LAMMPS / ASE accuracy table**, **143 bundled files
   index**, and **derivative/JIT matrix** in the online documentation:
   [Potentials & Composites](https://liugaoyong.github.io/ArrayFF/user-guide/potentials/) ·
   [Validation & Bundled Data](https://liugaoyong.github.io/ArrayFF/user-guide/validation-and-data/).
@@ -297,8 +301,9 @@ See [Optimization & Mixed-PBC Geometry](https://liugaoyong.github.io/ArrayFF/use
 - **Persistent worker pools (`WorkerPoolProtocol`)**: `SerialWorkerPool`,
   `LocalWorkerPool` (`epoll`/`kqueue` + protocol-5 framing + zero-copy POSIX
   `SharedArrayBundle`), native RDMA `MPIWorkerPool` / `MPIWorkerPoolSession`
-  (`MPI_Isend` / MPI-3 `Mprobe` + two-level node-aware hierarchical `MPI_Bcast`),
-  `DaskWorkerPool` (`dask-mpi` + optional `use_actors=True` 2-hop RPCs), and
+  (`MPI_Isend` / MPI-3 `Mprobe`, two-level node-aware hierarchical `MPI_Bcast`,
+  and transparent chunking for messages `> 1 GiB`), `DaskWorkerPool` (`dask-mpi`
+  + optional `use_actors=True` 2-hop RPCs), and
   `RayWorkerPool`—all sharing O(1) cache-affinity routing (`MethodCacheSpec`,
   `BroadcastHandle`) and HPC safety guards (`detect_available_cpus()`,
   `limit_threads()`, `in_worker_process()`, `isolate_ase_mpi()`).
@@ -388,21 +393,14 @@ See [`tutorial/README.md`](tutorial/README.md) or the [Tutorials Guide](https://
 
 - **ReaxFF**: the triple-bond switch (integer), masses, hydrogen-bond types, and
   which interactions exist stay as in the initial force field during training.
-  For force-matching parameter training with `ReaxFFTorch`, pass
-  `charge_response="relaxed"` so charge gradients propagate accurately into
-  trainable parameters.
+  ReaxFF does not expose per-atom energies, and the ReaxFF-LG format
+  (`ffield.reax.lg`) is not yet supported.
 - **MEAM**: `ibar=3` is checked against autodiff only, not live LAMMPS; LAMMPS
-  short-range `zbl`, `erose_form=1`, `mixture_ref_t`, and `gsmooth_factor` are
-  not yet implemented.
-- **ILP**: implements the single-atomic-layer `ilp/graphene/hbn` normal and
-  layer-detection model; tri-layer TMD potentials (`MoS2.ILP`, `TMD.ILP`) are
-  not yet supported by `ilp/tmd` sublayer normals.
-- **GCMC (`InsertDeleteMove` with `z_bounds`)**: requires laterally orthogonal
-  cells (`cell[0, 2] == cell[1, 2] == 0`) and `z_bounds` strictly inside
-  `[0, L_z)` (or `pbc[2] == False`).
-- **Composite spec kwargs**: per-component option dicts passed to
-  `build_potential` / `ArrayFFCalculator` / `TorchModel` must use canonical
-  registered names (e.g., `dftd3={...}` rather than alias `d3={...}`).
+  `mixture_ref_t` and `gsmooth_factor` are not yet implemented.
+- **GCMC (`InsertDeleteMove` with `z_bounds`)**: requires `cell[0]` and
+  `cell[1]` to lie in the `xy` plane (`cell[0, 2] == cell[1, 2] == 0`) and
+  `z_hi - z_lo <= |cell[2, 2]|` when `pbc[2] == True` (tilted `cell[2]` and
+  cross-boundary periodic windows are supported).
 - **PQEq**: `relax(tol=1e-12)` is bounded by `float64` (shell gradients can
   stall around `1e-12`–`5e-12`), some clusters in strong external fields may not
   converge with defaults, and the `PQEqTorch` dense-vs-MINRES sensitivity
@@ -433,9 +431,9 @@ python src/tests-benchmark/bench_lammps_accuracy.py --live   # live LAMMPS valid
 | Package | Contents |
 | --- | --- |
 | `arrayff.core` | dispatch (`do`), autodiff, jit, `System`, B-splines, switching functions |
-| `arrayff.data` | 141 bundled parameter files across 11 families (`resolve_potential`, `list_potentials`) |
+| `arrayff.data` | 143 bundled parameter files across 11 families (`resolve_potential`, `list_potentials`) |
 | `arrayff.neighbors` | neighbor lists, mixed-PBC `MICKDTree` / `displacements_mic`, triplets/quadruplets, Verlet `NeighborCache` |
-| `arrayff.models` | 24 registered potentials, charge models, `ExternalASEPotential`, registry, `CompositePotential` |
+| `arrayff.models` | 26 registered specs (24 trainable `*Torch` modules, `TabulatedPair`, `hybrid`), charge models, `ExternalASEPotential`, registry, `CompositePotential` |
 | `arrayff.engine` | `Evaluator` (analytic vs. autodiff split, compilation, strain stress) |
 | `arrayff.io` | LAMMPS & JSON readers/writers and unified `export()` |
 | `arrayff.interfaces` | `ArrayFFCalculator` (ASE), `TorchModel` (PyTorch) |

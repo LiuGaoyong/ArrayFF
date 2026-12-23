@@ -7,14 +7,16 @@
       members:
         - available_potentials
         - build_potential
+        - canonical_name
         - get_potential
         - parse_spec
         - register_potential
 
-## Base, Composite & External Adapters
+## Base, Composite, Hybrid & External Adapters
 
 ::: arrayff.models.base.Potential
 ::: arrayff.models.composite.CompositePotential
+::: arrayff.models.hybrid.load_lammps_hybrid
 ::: arrayff.models.external.base.ExternalASEPotential
 ::: arrayff.models.external.nequip.NequIP
 
@@ -29,6 +31,7 @@
 ::: arrayff.models.pairwise.morse.Morse
 ::: arrayff.models.pairwise.buck.Buckingham
 ::: arrayff.models.pairwise.zbl.ZBL
+::: arrayff.models.pairwise.table.TabulatedPair
 
 ## Embedded-Atom, Bond-Order & Angular Potentials
 

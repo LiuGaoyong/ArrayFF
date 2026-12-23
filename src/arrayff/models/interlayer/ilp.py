@@ -1,6 +1,8 @@
 """Interlayer Potential (ILP) for 2D layered materials (graphene, h-BN, TMDs).
 
-Matches LAMMPS ``pair_style ilp/graphene/hbn``.
+Matches LAMMPS ``pair_style ilp/graphene/hbn`` (3-neighbour mono-atomic
+layers) and ``pair_style ilp/tmd`` (6-neighbour same-sublayer normals for
+tri-atomic MX2 transition metal dichalcogenides).
 """
 
 from __future__ import annotations
@@ -18,13 +20,33 @@ from arrayff.io.interlayer import MEV_TO_EV, ILPParameters, read_ilp
 from arrayff.models.interlayer._base import _InterlayerPotential
 from arrayff.models.interlayer.normals import (
     compute_normals,
+    compute_normals_pairs,
     normals_backward,
+    normals_backward_pairs,
     taper_terms,
 )
 from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import half_edge_table, pair_view
 
 __all__ = ["ILP"]
+
+_TMD_ELEMENTS = frozenset({"Mo", "W", "S", "Se", "Te"})
+_ILP_STYLES = ("auto", "graphene", "tmd")
+
+
+def _resolve_ilp_style(params: ILPParameters, style: str) -> str:
+    key = str(style).strip().lower()
+    if key not in _ILP_STYLES:
+        raise ValueError(
+            f"Unknown ILP style {style!r}; expected one of {_ILP_STYLES}"
+        )
+    if key != "auto":
+        return key
+    if set(params.elements) & _TMD_ELEMENTS:
+        return "tmd"
+    if params.entries and all(e.rcut >= 3.0 for e in params.entries.values()):
+        return "tmd"
+    return "graphene"
 
 
 def _ilp_half_table(system: System, pairs: Any, is_sym: bool) -> Any:
@@ -51,7 +73,17 @@ class ILP(_InterlayerPotential):
         Apply the 7th-order LAMMPS taper function (default ``True``).
     layers:
         Optional explicit integer layer ID per atom; otherwise inferred from
-        ``atoms.arrays["mol-id"]`` / ``"layer"`` or intralayer connectivity.
+        ``atoms.arrays["mol-id"]`` / ``"layer"`` / ``"mol_id"`` or intralayer
+        connectivity.
+    style:
+        Normal-vector convention: ``"auto"`` (default; selects ``"tmd"`` for
+        TMD files such as ``MoS2.ILP`` / ``TMD.ILP`` and ``"graphene"`` for
+        graphene / h-BN files), ``"graphene"`` (``ilp/graphene/hbn``), or
+        ``"tmd"`` (``ilp/tmd`` 6-neighbour sublayer normals).
+    sublayers:
+        Optional explicit integer sublayer ID per atom for ``style="tmd"``;
+        otherwise read from ``atoms.arrays["sublayer"]`` or inferred from 3D
+        tri-atomic MX2 geometry.
     """
 
     name = "ilp"
@@ -63,6 +95,8 @@ class ILP(_InterlayerPotential):
         *,
         taper: bool = True,
         layers: Sequence[int] | np.ndarray | None = None,
+        style: str = "auto",
+        sublayers: Sequence[int] | np.ndarray | None = None,
         backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
@@ -78,11 +112,14 @@ class ILP(_InterlayerPotential):
             if isinstance(potential, ILPParameters)
             else read_ilp(resolve_potential(potential, self.data_subdir))
         )
+        self.style = _resolve_ilp_style(params, style)
+        self._use_tmd_normals = self.style == "tmd"
         super().__init__(
             params,
             cutoff,
             taper=taper,
             layers=layers,
+            sublayers=sublayers,
             backend=backend,
             dtype=dtype,
             device=device,
@@ -93,6 +130,9 @@ class ILP(_InterlayerPotential):
             method=method,
             element_map=element_map,
         )
+
+    def _extra_table_options(self) -> tuple[Any, ...]:
+        return (self.style,)
 
     @property
     def potential_params(self) -> ILPParameters:
@@ -200,14 +240,29 @@ class ILP(_InterlayerPotential):
             if normal_pairs is not use_pairs
             else vec
         )
-        nb_edges = extras.get("nb_edges", params.get("nb_edges"))
-        nb_count = extras.get("nb_count", params.get("nb_count"))
-        normals, n_cache = compute_normals(
-            normal_vec,
-            nb_edges,
-            nb_count,
-            with_cache=with_derivatives,
-        )
+        use_pair_normals = "nb_pair_mask" in extras or "nb_pair_mask" in params
+        if use_pair_normals:
+            nb_edge_a = extras.get("nb_edge_a", params.get("nb_edge_a"))
+            nb_edge_b = extras.get("nb_edge_b", params.get("nb_edge_b"))
+            nb_pair_mask = extras.get(
+                "nb_pair_mask", params.get("nb_pair_mask")
+            )
+            normals, n_cache = compute_normals_pairs(
+                normal_vec,
+                nb_edge_a,
+                nb_edge_b,
+                nb_pair_mask,
+                with_cache=with_derivatives,
+            )
+        else:
+            nb_edges = extras.get("nb_edges", params.get("nb_edges"))
+            nb_count = extras.get("nb_count", params.get("nb_count"))
+            normals, n_cache = compute_normals(
+                normal_vec,
+                nb_edges,
+                nb_count,
+                with_cache=with_derivatives,
+            )
         active = active_indices(inside)
         if active is not None:
             if len(active) == 0:
@@ -350,14 +405,26 @@ class ILP(_InterlayerPotential):
             g_n = segment_sum(gn_i, src, n_atoms) + segment_sum(
                 gn_j, tgt, n_atoms
             )
-            nb_atoms = extras.get("nb_atoms", params.get("nb_atoms"))
-            f_n, v_n = normals_backward(
-                g_n,
-                n_cache,
-                nb_atoms,
-                n_atoms,
-                with_stress=with_stress,
-            )
+            if use_pair_normals:
+                nb_atom_a = extras.get("nb_atom_a", params.get("nb_atom_a"))
+                nb_atom_b = extras.get("nb_atom_b", params.get("nb_atom_b"))
+                f_n, v_n = normals_backward_pairs(
+                    g_n,
+                    n_cache,
+                    nb_atom_a,
+                    nb_atom_b,
+                    n_atoms,
+                    with_stress=with_stress,
+                )
+            else:
+                nb_atoms = extras.get("nb_atoms", params.get("nb_atoms"))
+                f_n, v_n = normals_backward(
+                    g_n,
+                    n_cache,
+                    nb_atoms,
+                    n_atoms,
+                    with_stress=with_stress,
+                )
             forces = forces + f_n
             if with_stress and virial is not None and v_n is not None:
                 virial = virial + (

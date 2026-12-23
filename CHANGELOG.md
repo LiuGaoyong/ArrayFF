@@ -7,6 +7,7 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 | Version | Release Date | PyPI | GitHub Tag | Status |
 | --- | --- | --- | --- | --- |
+| `0.4.1` | Unreleased | — | — | Unreleased |
 | `0.4.0` | 2026-12-22 | [arrayff 0.4.0](https://pypi.org/project/arrayff/0.4.0/) | [`v0.4.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0) | Published |
 | `0.3.0` | 2026-12-21 | [arrayff 0.3.0](https://pypi.org/project/arrayff/0.3.0/) | [`v0.3.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.3.0) | Published |
 | `0.2.0` | 2026-12-05 | [arrayff 0.2.0](https://pypi.org/project/arrayff/0.2.0/) | [`v0.2.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.2.0) | Published |
@@ -16,10 +17,43 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 ---
 
-## [Unreleased]
+## [0.4.1] - Unreleased
+
+### Added
+- **LAMMPS tabulated pair potentials & `hybrid/overlay` loader (`TabulatedPair`, `load_lammps_hybrid`)**:
+  - Added `arrayff.io.table` (`TableSection`, `read_table`, `write_table`) supporting LAMMPS `pair_style table` (`R` and `RSQ` grids, `LINEAR` and `SPLINE` interpolation, `N`/`R`/`RSQ`/`FPRIME` header keywords).
+  - Added multi-backend `TabulatedPair` (registered as `"table"` / `"tabulated"`, `pads_pairs=True`, analytic forces/stress, per-atom energies, batched evaluation) and `ZBL(pairs=...)` pair-scoped switching.
+  - Added `load_lammps_hybrid` (registered as `"hybrid"`) to load LAMMPS `pair_style hybrid/overlay` scripts combining `zbl`, `snap`, `table`, and pairwise terms; bundled `He_He_JW2013.table` and `W_He_JW2013.table` under `arrayff/data/snap/` (bringing the bundled library to 143 files across 11 families) so `W_2940_2017_2_He_JW2013.snap` matches live LAMMPS to `<1e-9` eV.
+- **Full tri-layer `ILP` (`ilp/tmd`) support**: Added automatic 3D sublayer inference and 6-neighbor cyclic sublayer normal construction in `arrayff.models.interlayer` (`ILP(style="auto"|"graphene"|"tmd", sublayers=...)`), supporting `MoS2.ILP` and `TMD.ILP` (validated against live LAMMPS `ilp/tmd` to `<1e-10` eV and eV/Å) with full `ILPTorch` compatibility.
+- **MEAM short-range `zbl(i,j)` blending & `erose_form=1`**: Implemented LAMMPS short-range ZBL screening blend and `erose_form=1` universal EOS in `MEAM` and `MEAMTorch` (validated against live LAMMPS to `<1e-10` eV).
+- **MPI >2 GiB transparent chunking (`arrayff.parallel.backends.mpi`)**: Added automatic 1 GiB chunked framing for point-to-point sends/receives and broadcasts (`_mpi_bcast_bytes`, `_mpi_bcast_bytes_hier`, `_mpi_isend_bytes`, `_mpi_send_bytes`, `_mpi_recv_bytes_*`) exceeding 32-bit MPI counts, with zero framing overhead on messages `<= 1 GiB`.
+- **Registry alias routing (`canonical_name`)**: `build_potential`, `ArrayFFCalculator`, `TorchModel`, and `export_targets` now accept registered aliases (e.g. `d3={...}`, `buckingham={...}`, `coulomb={...}`) as well as canonical names and raise `ValueError` on conflicting canonical + alias kwargs.
+
+### Fixed
+- **Crash, `SIGSEGV`, deadlock, and empty-system safety**:
+  - Fixed read-only POSIX shared memory lifetime (`SharedArrayBundle` keeps its underlying `mmap` alive while views reference it, preventing `SIGSEGV` after close/GC); added `BroadcastHandle.released` property.
+  - Fixed `LocalWorkerPool` spawn/respawn deadlock on large payloads (non-blocking `selectors` send/receive loop, bounded respawn draining, `_spawn_worker` leak cleanup, explicit `WorkerLostError` propagation).
+  - Hardened empty-system (`len(atoms) == 0`) handling across `EwaldSolver`, `PMESolver`, `DFTD3`, `EAM`, `ADP`, `EMT`, and spline interpolation (`interp.py`).
+- **Physics, math, statistics, and `NaN` correctness**:
+  - Fixed `EAMTorch` / `ADPTorch` cubic-spline boundary derivatives (`not-a-knot`) and parameter-gradient stability.
+  - Fixed `MonteCarlo` (`SwapMove` Hastings ratio for `bonded_only=True`, `InsertDeleteMove` cross-boundary periodic `z_bounds` wrapping and tilted `cell[2]` validation, `NPT` `VolumeMove` fractional coordinate scaling, `TimeStampedMove` `FixAtoms` zero-displacement protection, `GrandCanonical` zero-temperature/empty-species edge cases).
+  - Fixed `ReaxFF` angle & torsion division-by-zero / `acos(±1)` `NaN` gradients at linear/coplanar geometries, and `DFTD3` `r=0` / zero-pair damping guards.
+  - Enabled JAX `jax_enable_x64` reliably on backend initialization and guarded `MEAM` 2NN empty-triplet and symmetry handling.
+  - Fixed `Tersoff/ZBL` to use LAMMPS Devanathan-1998 ZBL constants (improving `SiC.tersoff.zbl` live LAMMPS Energy MAE from `1.14e-08` to `5.33e-15` eV/atom and Force RMSE from `1.56e-07` to `1.10e-13` eV/Å) and added sparse-triple support (`SiCGe.tersoff`) in `TersoffTorch`.
+  - Fixed `SNAP` `r <= rmin0` clamping and LAMMPS `sgn(sin(theta0))` sign convention (improving `InP_JCPA2020` live LAMMPS Force RMSE from `1.00e-10` to `4.35e-15` eV/Å) and added `SNAP(ignore_missing=True)` plus `.snap` script `pair_coeff` parsing.
+  - Fixed `Vashishta` empty 2-body pairs skipping 3-body terms and `EMT` `_cutoff_for`/`_derived` honoring explicit `cutoff`.
+- **Differentiable training, electrostatics, interfaces, optimization, and I/O**:
+  - Fixed `ReaxFF`, `QEq`, and `EEM` `"frozen"` charge response to detach geometry only (preserving Hellmann-Feynman / LAMMPS forces while keeping exact parameter gradients in `ReaxFFTorch`, `QEqTorch`, and `EEMTorch`), fixed multi-`Z` same-symbol `ReaxFFTorch` mapping, forwarded `QEqTorch`/`EEMTorch` solver/PME kwargs, fixed `PQEqTorch` double `element_map` application & eval-mode implicit solve skip, added `allow_unused=True` in `TorchPotential.forces_tensor`, positive-value validation in `PairwiseTorch`, `UF` `ridge_fit` `*Torch` and non-periodic cluster support, `CompositePotential.capabilities.batched = False`, and `Evaluator._autodiff` key trimming (`want`).
+  - Fixed `PQEq` constrained iterative solver (`_numpy_projected_pcg` -> `_numpy_projected_pminres` -> dense fallback), unified warm starts, and explicit `NotImplementedError` on mixed PBC; fixed `PMESolver` monotonic accuracy scaling (`h_alpha`), `256**3` grid-cap warning, and NumPy `float32` precision preservation across `PMESolver` and `QEq`/`EEM` Krylov solvers.
+  - Fixed `ArrayFFCalculator.check_state` tracking of `("mol-id", "mol_id", "layer", "sublayer")`, `ExternalASEPotential` calculator reset on geometry changes, and `NequIP` `type_names` inference, `skin > 0` edge filtering, and missing-`"energies"` `ScopeError`.
+  - Fixed `call_optimization` / `call_dimer` trajectory recording at exact `R0` (including forces on frame 0), `evaluate_model` unlabeled batch `NaN` prevention, and `Trainer` `LossCoeffScheduler` CSV logging & early-stopping reset on stage transitions.
+  - Fixed I/O round-trip fidelity across `export`, `eam_setfl` (reject `is_fs=True`), `reaxff_ffield` (warn on duplicate symbols), `uf3` (warn on nonzero `onebody`), `Tersoff` variant suffix checks, explicit `LJ` cutoffs, `MorseTorch`/`LJ93Torch`/`BuckinghamTorch`/`QEq`/`EEM` JSON metadata preservation, `.snap` export pairs, and full `repr(float(v))` precision across text writers.
+- **Parallel backends, core dispatch, and neighbor caches**:
+  - Hardened `RayWorkerPool` (released handle checks, hosted-mode `max_concurrency=1`, init failure cleanup, `_close_worker` before `ray.kill`, `BaseException` handling in `run_one`), `DaskWorkerPool` (`_SlotUninitializedError` recovery, actor locking, `_attach_cb=False` for `run_one`, callback dedup, queue cleanup, `BroadcastHandle` unwrap in `DaskExecutor.map(chunksize=1)`), and `JoblibExecutor` / `dispatch` (caller-owned handle preservation, `resolve_broadcast`, pending-future cancellation on `BaseException`, init-cache cap).
+  - Fixed `do("arange", ...)` integer dtype preservation on torch/numpy, `BSpline.is_uniform` `stop > start` guard, `_edge_codes` `int64` overflow fallback, and `NeighborCache` `_memo_get` (`mol_id`/`sublayer` hashing) & `_absorb_wrap` table deduplication.
 
 ### Documentation
-- Comprehensive documentation audit and bilingual (`docs/en/`, `docs/zh/`) expansion: fixed `DFTD3` two-body scope & 94-element (`Z=1–94`) preset listing, `TimeStampedMove` mass-scaling exponent & `MCRunResult.time` ASE time units, `tutorial/0-Diffusion-tfMC/tfMC.md` statistical-mechanics equations, `docs/zh/index.md` hero cards HTML, `PQEq(preset="universal")` coverage, export suffix tables, neighbor API descriptions, known limitations, broken tutorial links, and runnable examples; added dedicated guides and API references for training/export, optimization/MIC geometry, LAMMPS accuracy validation, bundled potentials, and tutorials; streamlined `README.md` and synchronized `CHANGELOG.md` with published PyPI releases.
+- Comprehensive documentation audit and bilingual (`docs/en/`, `docs/zh/`) expansion: fixed `DFTD3` two-body scope & 94-element (`Z=1–94`) preset listing, `TimeStampedMove` mass-scaling exponent & `MCRunResult.time` ASE time units, `tutorial/0-Diffusion-tfMC/tfMC.md` statistical-mechanics equations, `docs/zh/index.md` hero cards HTML, `PQEq(preset="universal")` coverage, export suffix tables, neighbor API descriptions, known limitations, broken tutorial links, and runnable examples; added dedicated guides and API references for training/export, optimization/MIC geometry, LAMMPS accuracy validation, bundled potentials, and tutorials; updated counts and capabilities for `0.4.1` (26 registered specs, 143 bundled files, `TabulatedPair`, `load_lammps_hybrid`, `ILP` `ilp/tmd`, `MEAM` `zbl`/`erose_form=1`, MPI >2 GiB chunking, updated live LAMMPS accuracy table); streamlined `README.md` and synchronized `CHANGELOG.md` with published PyPI releases.
 
 ---
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import dataclasses as dc
 import json
 import pathlib
+import warnings
 from datetime import datetime
 from typing import Any
 
@@ -180,6 +181,13 @@ def write_uf3_lammps(
     author: str = "arrayff",
 ) -> None:
     """Write ``parameters`` as a LAMMPS ``pair_style uf3`` file."""
+    if any(abs(float(v)) > 0.0 for v in parameters.onebody.values()):
+        warnings.warn(
+            "write_uf3_lammps does not store non-zero onebody energy offsets; "
+            "use write_uf3_json (.json) to preserve them",
+            UserWarning,
+            stacklevel=2,
+        )
     stamp = datetime.now().isoformat(sep=" ")
     header = f"#UF3 POT UNITS: metal DATE: {stamp} AUTHOR: {author} CITATION:"
     trims = f"{parameters.leading_trim} {parameters.trailing_trim}"

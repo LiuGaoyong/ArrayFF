@@ -17,12 +17,14 @@ from arrayff.models.dispersion import DFTD3
 from arrayff.models.eam.eam import EAM
 from arrayff.models.electrostatics.fixed import Coulomb
 from arrayff.models.emt.emt import EMT
+from arrayff.models.hybrid import load_lammps_hybrid
 from arrayff.models.interlayer import ILP, KolmogorovCrespi
 from arrayff.models.meam import MEAM
 from arrayff.models.pairwise.buck import Buckingham
 from arrayff.models.pairwise.lj import LennardJones
 from arrayff.models.pairwise.lj93 import LennardJones93 as LJ93
 from arrayff.models.pairwise.morse import Morse
+from arrayff.models.pairwise.table import TabulatedPair
 from arrayff.models.pairwise.zbl import ZBL
 from arrayff.models.reaxff import ReaxFF
 from arrayff.models.snap import SNAP
@@ -55,6 +57,7 @@ __all__ = [
     "SNAPTorch",  # type: ignore
     "StillingerWeber",
     "SWTorch",  # type: ignore
+    "TabulatedPair",
     "Tersoff",
     "TersoffTorch",  # type: ignore
     "UF2",
@@ -86,6 +89,7 @@ __all__ = [
     "available_potentials",
     "build_potential",
     "get_potential",
+    "load_lammps_hybrid",
     "parse_spec",
     "register_potential",
 ]  # type: ignore

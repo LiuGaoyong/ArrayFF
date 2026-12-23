@@ -40,8 +40,8 @@ rather than hardcoding `np.*` or `torch.*` calls (verified automatically by
 | `torch` + `autoray` (or `device="cuda"` / `"mps"`) | `torch` | `True` (for `_auto_jit=True` models) |
 | Hard dependencies only (`numpy`) | `numpy` | `False` (eager) |
 
-22 of 24 registered specs have `_auto_jit=True` (`PQEq`, `NequIP`, and
-`ExternalASEPotential` set `_auto_jit=False`). Pass `backend="numpy"`
+23 of 26 registered specs have `_auto_jit=True` (`PQEq`, `NequIP`, `hybrid`,
+and `ExternalASEPotential` set `_auto_jit=False`). Pass `backend="numpy"`
 explicitly for short scripts or worker pools evaluating heterogeneous
 structures where JIT compilation latency outweighs execution time.
 
@@ -72,7 +72,8 @@ compiles analytic paths only.
 
 Compiled kernels are keyed on array shapes. Pair-bucketed models
 (`pads_pairs=True`: `LennardJones`, `LJ93`, `Morse`, `Buckingham`, `ZBL`,
-`EMT`, `EAM`, `ADP`, `SNAP`, `UF2`/`UF3` without 3-body terms, and `DFTD3`)
+`TabulatedPair`, `EMT`, `EAM`, `ADP`, `SNAP`, `UF2`/`UF3` without 3-body terms,
+and `DFTD3`)
 pad edge lists to bucketed lengths with masked entries so Verlet rebuilds
 typically reuse a single compiled kernel. Many-body triplet models (`MEAM`,
 `ReaxFF`, 3-body `UF3`, `SW`, `Tersoff`, `Vashishta`) recompile when pair or

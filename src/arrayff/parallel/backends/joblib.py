@@ -143,10 +143,12 @@ def _joblib_call(
     if init_token is not None and user_init is not None:
         with _JOBLIB_CACHE_LOCK:
             need_init = init_token not in _JOBLIB_INIT_DONE
-            if need_init:
-                _JOBLIB_INIT_DONE.add(init_token)
         if need_init:
             user_init(*user_initargs)
+            with _JOBLIB_CACHE_LOCK:
+                if len(_JOBLIB_INIT_DONE) >= 256:
+                    _JOBLIB_INIT_DONE.clear()
+                _JOBLIB_INIT_DONE.add(init_token)
     if _has_broadcast_handle(args, kwargs):
         return _invoke_resolving_broadcasts(fn, args, kwargs)
     return fn(*args, **kwargs)
@@ -332,10 +334,11 @@ class JoblibExecutor(ParallelExecutor):
                     for ch in chunks
                 )
             else:
+                raw_state = resolve_broadcast(shared_state)
                 eff_state = (
-                    state_factory(shared_state)
+                    state_factory(raw_state)
                     if state_factory is not None
-                    else shared_state
+                    else raw_state
                 )
                 nested = joblib.Parallel(**parallel_kwargs)(
                     joblib.delayed(_joblib_run_chunk_inmem)(fn, ch, eff_state)
@@ -358,7 +361,12 @@ class JoblibExecutor(ParallelExecutor):
                 out.extend(part)
             return out
 
-        handle = _scatter_local_process(shared_state)
+        owned_handle = not isinstance(shared_state, BroadcastHandle)
+        handle = (
+            _scatter_local_process(shared_state)
+            if owned_handle
+            else shared_state
+        )
         cache_token = f"joblib:{handle.key}:{uuid.uuid4().hex}"
         try:
             nested = joblib.Parallel(**parallel_kwargs)(
@@ -377,7 +385,8 @@ class JoblibExecutor(ParallelExecutor):
                 out.extend(part)
             return out
         finally:
-            handle.release()
+            if owned_handle:
+                handle.release()
 
     def shutdown(self, wait: bool = True) -> None:
         try:

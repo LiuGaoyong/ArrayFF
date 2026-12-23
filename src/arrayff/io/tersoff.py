@@ -199,6 +199,10 @@ def read_tersoff(
     )
 
 
+def _fmt(v: float) -> str:
+    return repr(float(v))
+
+
 def write_tersoff(
     params: TersoffParameters,
     path: str | pathlib.Path,
@@ -211,35 +215,67 @@ def write_tersoff(
     kind = params.variant
     for item in params.entries.values():
         if kind == "standard":
-            lines.append(
-                f"{item.el1} {item.el2} {item.el3} "
-                f"{item.m:.12g} {item.gamma:.12g} {item.lambda3:.12g} "
-                f"{item.c:.12g} {item.d:.12g} {item.costheta0:.12g} "
-                f"{item.n:.12g} {item.beta:.12g} {item.lambda2:.12g} "
-                f"{item.B:.12g} {item.R:.12g} {item.D:.12g} "
-                f"{item.lambda1:.12g} {item.A:.12g}"
+            vals: tuple[float, ...] = (
+                item.m,
+                item.gamma,
+                item.lambda3,
+                item.c,
+                item.d,
+                item.costheta0,
+                item.n,
+                item.beta,
+                item.lambda2,
+                item.B,
+                item.R,
+                item.D,
+                item.lambda1,
+                item.A,
             )
         elif kind == "zbl":
-            lines.append(
-                f"{item.el1} {item.el2} {item.el3} "
-                f"{item.m:.12g} {item.gamma:.12g} {item.lambda3:.12g} "
-                f"{item.c:.12g} {item.d:.12g} {item.costheta0:.12g} "
-                f"{item.n:.12g} {item.beta:.12g} {item.lambda2:.12g} "
-                f"{item.B:.12g} {item.R:.12g} {item.D:.12g} "
-                f"{item.lambda1:.12g} {item.A:.12g} "
-                f"{item.Z_i:.12g} {item.Z_j:.12g} "
-                f"{item.ZBLcut:.12g} {item.ZBLexpscale:.12g}"
+            vals = (
+                item.m,
+                item.gamma,
+                item.lambda3,
+                item.c,
+                item.d,
+                item.costheta0,
+                item.n,
+                item.beta,
+                item.lambda2,
+                item.B,
+                item.R,
+                item.D,
+                item.lambda1,
+                item.A,
+                item.Z_i,
+                item.Z_j,
+                item.ZBLcut,
+                item.ZBLexpscale,
             )
         else:
-            extra_c0 = f" {item.c0:.12g}" if kind == "modc" else ""
-            lines.append(
-                f"{item.el1} {item.el2} {item.el3} "
-                f"{item.m:.12g} {item.lambda3:.12g} {item.costheta0:.12g} "
-                f"{item.eta:.12g} {item.beta:.12g} {item.lambda2:.12g} "
-                f"{item.B:.12g} {item.R:.12g} {item.D:.12g} "
-                f"{item.lambda1:.12g} {item.A:.12g} {item.n:.12g} "
-                f"{item.c1:.12g} {item.c2:.12g} {item.c3:.12g} "
-                f"{item.c4:.12g} {item.c5:.12g}{extra_c0}"
+            base = (
+                item.m,
+                item.lambda3,
+                item.costheta0,
+                item.eta,
+                item.beta,
+                item.lambda2,
+                item.B,
+                item.R,
+                item.D,
+                item.lambda1,
+                item.A,
+                item.n,
+                item.c1,
+                item.c2,
+                item.c3,
+                item.c4,
+                item.c5,
             )
+            vals = base + ((item.c0,) if kind == "modc" else ())
+        lines.append(
+            f"{item.el1} {item.el2} {item.el3} "
+            + " ".join(_fmt(v) for v in vals)
+        )
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target

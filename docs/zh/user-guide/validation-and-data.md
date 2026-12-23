@@ -21,7 +21,7 @@ ArrayFF 中的每一种内置势函数均经过外部权威引擎（LAMMPS `lmp_
 | `sw` (多元素) | `GaN.sw` | GaN 纤锌矿 32 原子 (5) | LAMMPS `sw` | 8.53e-15 | 2.68e-14 | |
 | `tersoff` | `SiC.tersoff` | SiC 闪锌矿 64 原子 (5) | LAMMPS `tersoff` | 8.35e-15 | 1.08e-13 | |
 | `tersoff` (mod) | `Si.tersoff.mod` | Si 金刚石 64 原子 (5) | LAMMPS `tersoff/mod` | 3.02e-15 | 2.36e-14 | |
-| `tersoff` (zbl) | `SiC.tersoff.zbl` | SiC 闪锌矿 64 原子 (5) | LAMMPS `tersoff/zbl` | 1.14e-08 | 1.56e-07 | |
+| `tersoff` (zbl) | `SiC.tersoff.zbl` | SiC 闪锌矿 64 原子 (5) | LAMMPS `tersoff/zbl` | 5.33e-15 | 1.10e-13 | |
 | `vashishta` | `SiC.vashishta` | SiC 闪锌矿 64 原子 (5) | LAMMPS `vashishta` | 1.46e-14 | 3.25e-14 | |
 | `meam` (1NN) | `library.meam` + `Cu.meam` | Cu FCC 32 原子 (5) | LAMMPS `meam` | 5.56e-11 | 1.84e-08 | |
 | `meam` (2NN) | `library_2nn` + `MoCoNi...` | MoCo B2 16 原子 (5) | LAMMPS `meam` | 8.24e-11 | 2.37e-08 | |
@@ -30,7 +30,7 @@ ArrayFF 中的每一种内置势函数均经过外部权威引擎（LAMMPS `lmp_
 | `ilp` | `BNCH.ILP` | 双层石墨烯 16 原子 (5) | LAMMPS `ilp/graphene/hbn` | 1.84e-16 | 4.93e-16 | |
 | `snap` (线性) | `Cu_Zuo_JPCA2020` | Cu FCC 32 原子 (5) | LAMMPS `snap` | 9.24e-15 | 7.35e-15 | |
 | `snap` (二次) | `Si_Zuo_JPCA2020.quadratic` | Si 金刚石 8 原子 (5) | LAMMPS `snap` | 4.26e-15 | 7.60e-15 | |
-| `snap` (多化学) | `InP_JCPA2020` (`chemflag=1`) | InP 闪锌矿 8 原子 (5) | LAMMPS `snap` | 3.38e-15 | 1.00e-10 | |
+| `snap` (多化学) | `InP_JCPA2020` (`chemflag=1`) | InP 闪锌矿 8 原子 (5) | LAMMPS `snap` | 3.73e-15 | 4.35e-15 | |
 | `coul` (`direct`) | 团簇 `direct` | Na4Cl4 团簇 8 原子 (5) | LAMMPS `coul/cut` | 3.11e-15 | 1.30e-15 | |
 | `coul` (`ewald`) | 周期 `ewald` | NaCl 64 原子 (5) | LAMMPS `coul/long` (ewald) | 7.30e-07 | 4.42e-07 | `ewald_accuracy=1e-8` |
 | `coul` (`pme`) | 光滑 PME (`h=0.35 Å`) | NaCl 64 原子 (5) | LAMMPS `coul/long` (ewald) | 1.88e-05 | 1.38e-04 | 三次 B 样条 FFT 网格误差 |
@@ -43,9 +43,9 @@ ArrayFF 中的每一种内置势函数均经过外部权威引擎（LAMMPS `lmp_
 | `nequip` | `NequIPGNNModel` | Si 金刚石 8 原子 (5) | `NequIPCalculator` | 3.47e-18 | 2.05e-16 | |
 | `qeq` | 高斯 Ewald / 屏蔽核 | NaCl 8 原子 (5) / (H2O)2 (5) | `Autodiff` + LAMMPS `qeq/shielded` | 2.66e-15 | 2.80e-15 | 应力 RMSE 2.24e-16 eV/Å³；电荷 MAE 2.87e-15 e |
 | `eem` | 高斯 Ewald / 屏蔽核 | NaCl 8 原子 (5) / (H2O)2 (5) | `Autodiff` + LAMMPS `qeq/shielded` | 2.66e-15 | 2.80e-15 | 应力 RMSE 2.24e-16 eV/Å³；电荷 MAE 2.87e-15 e |
-| `pqeq` | 周期核-壳 Ewald | H2O 周期盒 6 原子 (5) | `Autodiff`（解析 vs 自动微分） | 5.80e-14 | 1.59e-12 | 应力 RMSE 3.44e-15 eV/Å³ |
+| `pqeq` | 周期核-壳 Ewald | H2O 周期盒 6 原子 (5) | `Autodiff`（解析 vs 自动微分） | 1.02e-13 | 6.06e-13 | 应力 RMSE 2.60e-14 eV/Å³ |
 
-此外，`DFTD3`（`bj`/`bjm`/`zero`/`zerom`）在团簇与周期体系上均经 `method="autodiff"` 与有限差分验证力与应力；`Tersoff`（`tersoff/mod/c`、`Si.tersoff.modc`）及 2NN `MEAM` 的 $L1_2$ / `delta(i,j)` / `ialloy=1` 均通过 LAMMPS 实测对齐；蒙特卡洛采样器通过能量均分、理想气体 $\langle V \rangle$/$\langle N \rangle$、NVE 能量守恒与 LAMMPS `fix tfmc` 对照验证。
+此外，`DFTD3`（`bj`/`bjm`/`zero`/`zerom`）在团簇与周期体系上均经 `method="autodiff"` 与有限差分验证力与应力；`Tersoff`（`tersoff/mod/c`、`Si.tersoff.modc`）、2NN `MEAM`（$L1_2$、`delta(i,j)`、`ialloy=1`、`zbl`、`erose_form=1`）、三原子层 `ILP`（`ilp/tmd`、`MoS2.ILP` / `TMD.ILP`）、`TabulatedPair` 以及 LAMMPS `hybrid/overlay` 脚本（`W_2940_2017_2_He_JW2013.snap`）均通过 LAMMPS 实测对齐；蒙特卡洛采样器通过能量均分、理想气体 $\langle V \rangle$/$\langle N \rangle$、NVE 能量守恒与 LAMMPS `fix tfmc` 对照验证。
 
 ### 本地复现离线快照与在线 LAMMPS 验证
 
@@ -58,7 +58,7 @@ pytest -q -m slow                                            # JAX 编译 + 实�
 
 ## 2. 内置势文件库（`arrayff.data`）
 
-ArrayFF 在 `src/arrayff/data/` 下随包内置 **11 个家族共 141 个已验证势参数文件**。所有文件型势函数均支持直接传入精确文件名或无歧义词干自动检索，也可通过 Python 接口查询：
+ArrayFF 在 `src/arrayff/data/` 下随包内置 **11 个家族共 143 个已验证势参数文件**。所有文件型势函数均支持直接传入精确文件名或无歧义词干自动检索，也可通过 Python 接口查询：
 
 ```python
 from arrayff.data import available_kinds, list_potentials, resolve_potential
@@ -76,7 +76,7 @@ path = resolve_potential("Cu_zhou.eam.alloy", "eam")
 | `interlayer` | 11 | `CC.KC`、`CC.KC-full`、`BNCH.ILP`、`BNC_MBD_bulk.ILP`、`CHAu.ILP` |
 | `meam` | 9 | `library.meam`、`Cu.meam`、`Ni.meam`、`AlSiMgCuFe.meam`、`MoCoNiVFeAlCr_2nn.meam` |
 | `reaxff` | 19 | `ffield.reax.cho`、`ffield.reax.ZnOH`、`AgZnO.ff`、`AuCSOH.ff`、`CuCHO.ff`、`CuSCHO.ff`、`PtO.ff`、`ffield.CeO`、`ffield.reax.NiYSZCHO` |
-| `snap` | 54 | `Ta06A`、`Cu_Zuo_JPCA2020`、`Si_Zuo_JPCA2020`（线性与二次）、`InP_JCPA2020`、`WBe_Wood_PRB2019` |
+| `snap` | 56 | `Ta06A`、`Cu_Zuo_JPCA2020`、`Si_Zuo_JPCA2020`（线性与二次）、`InP_JCPA2020`、`WBe_Wood_PRB2019`、`W_2940_2017_2_He_JW2013.snap`（含 `He_He_JW2013.table` / `W_He_JW2013.table`） |
 | `sw` | 4 | `Si.sw`、`GaN.sw`、`CdTe.sw`、`CdTeZnSeHgS0.sw` |
 | `tersoff` | 14 | `Si.tersoff`、`Si.tersoff.mod`、`Si.tersoff.modc`、`SiC.tersoff`、`SiC.tersoff.zbl`、`SiC_1990.tersoff`、`BNC.tersoff`、`GaN.tersoff` |
 | `uf3` | 1 | `Nb.uf3` |
@@ -84,11 +84,9 @@ path = resolve_potential("Cu_zhou.eam.alloy", "eam")
 
 ## 3. 已知局限（Limitations）
 
-- **ReaxFF**：训练过程中三键开关（整数）、原子质量、氢键类型及已存在的相互作用组合保持初始 `ffield` 设置不变；不提供逐原子能量；尚未支持 ReaxFF-LG 格式（`ffield.reax.lg`）。使用 `ReaxFFTorch` 对电荷参数（`chi`、`eta`、`gamma`）进行力匹配训练时，请开启 `charge_response="relaxed"`。
-- **MEAM**：`ibar=3` 仅经 `method="autodiff"` 校验，尚未对照 LAMMPS 实测；LAMMPS 短距 `zbl`、`erose_form=1`、`mixture_ref_t` 与 `gsmooth_factor` 尚未实现。
-- **ILP**：当前仅实现单原子层二维材料的 `ilp/graphene/hbn` 自动分层与 3 近邻法向构建，尚不支持需要 `ilp/tmd` 6 近邻亚层法向的三原子层 TMD 势文件（`MoS2.ILP`、`TMD.ILP`）。
-- **GCMC（带 `z_bounds` 的 `InsertDeleteMove`）**：要求侧向晶矢正交（`cell[0, 2] == cell[1, 2] == 0`）且 `z_bounds` 严格位于 `[0, L_z)` 内（或 `pbc[2] == False`）。
-- **组合势组件字典键名**：向 `build_potential` / `ArrayFFCalculator` / `TorchModel` 传入分组件字典时需使用规范注册名（如 `dftd3={...}`，而非别名 `d3={...}`）。
+- **ReaxFF**：训练过程中三键开关（整数）、原子质量、氢键类型及已存在的相互作用组合保持初始 `ffield` 设置不变；不提供逐原子能量；尚未支持 ReaxFF-LG 格式（`ffield.reax.lg`）。
+- **MEAM**：`ibar=3` 仅经 `method="autodiff"` 校验，尚未对照 LAMMPS 实测；LAMMPS `mixture_ref_t` 与 `gsmooth_factor` 尚未实现。
+- **GCMC（带 `z_bounds` 的 `InsertDeleteMove`）**：要求侧向晶矢位于 `xy` 平面（`cell[0, 2] == cell[1, 2] == 0`），且在 `pbc[2] == True` 时满足 `z_hi - z_lo <= |cell[2, 2]|`（已支持倾斜 `cell[2]` 与跨周期边界窗口）。
 - **DFT-D3**：仅实现两体 Grimme D3 色散项（`bj`、`bjm`、`zero`、`zerom`），未包含三体 Axilrod-Teller-Muto（ATM）项。
 - **PQEq**：`relax(tol=1e-12)` 受限于双精度浮点极限（壳层梯度可能在 `1e-12` 至 `5e-12` 附近收敛停滞）；强外场下的部分团簇在默认参数下可能不收敛；`PQEqTorch` 稠密与 MINRES 灵敏度阈值（`implicit_dense_max_size=128`）与硬件相关。生产计算请使用 `preset="universal"`（103 元素，Naserifar 2017）或显式参数，而非 5 元素原型表 `preset="default"`。
 - **电荷平衡边界条件**：`QEq`、`EEM` 与 `PQEq` 的 Ewald/PME 求解器支持 0D 团簇与 3D 周期晶胞，暂不支持 1D/2D 混合周期边界。

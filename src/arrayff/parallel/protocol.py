@@ -91,6 +91,12 @@ def _unlink_quiet(path: str) -> None:
         pass
 
 
+def _unlink_if_owner(path: str, owner_pid: int) -> None:
+    if os.getpid() != owner_pid:
+        return
+    _unlink_quiet(path)
+
+
 def _close_bundle_quiet(bundle: Any) -> None:
     try:
         bundle.close()
@@ -244,8 +250,8 @@ class BroadcastHandle[T]:
                     key=token,
                     payload=path,
                     resource=path,
-                    cleanup=_unlink_quiet,
-                    cleanup_args=(path,),
+                    cleanup=_unlink_if_owner,
+                    cleanup_args=(path, os.getpid()),
                     _owner=True,
                 )
             except OSError:
@@ -366,6 +372,11 @@ class BroadcastHandle[T]:
             return self._payload
         return None
 
+    @property
+    def released(self) -> bool:
+        """Whether :meth:`release` has been called on this handle."""
+        return self._released
+
     def resolve(self) -> T:
         """Materialize the underlying read-only object in driver or worker."""
         kind = self._kind
@@ -410,6 +421,8 @@ class BroadcastHandle[T]:
                 f"MPI broadcast handle {self._key!r} not found in worker cache."
             )
         if kind == "ray":
+            if self._payload is None:
+                raise RuntimeError("BroadcastHandle has already been released.")
             from arrayff.parallel.registry import require_ray
 
             return cast(T, require_ray().get(self._payload))

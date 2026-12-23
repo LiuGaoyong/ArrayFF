@@ -229,18 +229,34 @@ def _radial_damping(
     alp8 = tables["alp8"]
     t6_raw = r_bohr * inv_rs6_r0 + r0_beta
     t8_raw = r_bohr * inv_r0 + r0_beta
-    t6 = do("where", t6_raw > 1.0e-12, t6_raw, 1.0e-12)
-    t8 = do("where", t8_raw > 1.0e-12, t8_raw, 1.0e-12)
-    d6 = 1.0 / (1.0 + 6.0 * (t6 ** (-alp6)))
-    d8 = 1.0 / (1.0 + 6.0 * (t8 ** (-alp8)))
+    t6_pos = t6_raw > 0.0
+    t8_pos = t8_raw > 0.0
+    t6 = do("where", t6_pos, t6_raw, 0.0)
+    t8 = do("where", t8_pos, t8_raw, 0.0)
+    t6_p = t6**alp6
+    t8_p = t8**alp8
+    d6 = t6_p / (t6_p + 6.0)
+    d8 = t8_p / (t8_p + 6.0)
     f6 = d6 / r6
     f8 = d8 / r8
     radial = s6 * f6 + s8_tq * f8
     if not need_grad:
         return radial, None
     inv_rb = 1.0 / r_bohr
-    dd6 = d6 * (1.0 - d6) * (alp6 / t6) * inv_rs6_r0
-    dd8 = d8 * (1.0 - d8) * (alp8 / t8) * inv_r0
+    t6_safe = do("where", t6_pos, t6, 1.0)
+    t8_safe = do("where", t8_pos, t8, 1.0)
+    dd6 = do(
+        "where",
+        t6_pos,
+        d6 * (1.0 - d6) * (alp6 / t6_safe) * inv_rs6_r0,
+        0.0,
+    )
+    dd8 = do(
+        "where",
+        t8_pos,
+        d8 * (1.0 - d8) * (alp8 / t8_safe) * inv_r0,
+        0.0,
+    )
     df6 = dd6 / r6 - 6.0 * f6 * inv_rb
     df8 = dd8 / r8 - 8.0 * f8 * inv_rb
     return radial, s6 * df6 + s8_tq * df8
@@ -813,7 +829,7 @@ class DFTD3(Potential[dict[str, Any]]):
         }
         if separable:
             counts = valid_a.sum(axis=1)
-            m = max(1, int(counts.max()))
+            m = max(1, int(counts.max())) if counts.size else 1
             cn_ref = np.zeros((s, m), dtype=np.float64)
             cn_valid = np.zeros((s, m), dtype=bool)
             slot_idx = [np.flatnonzero(valid_a[si]) for si in range(s)]

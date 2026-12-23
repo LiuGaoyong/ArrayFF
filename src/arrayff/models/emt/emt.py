@@ -127,7 +127,7 @@ def _cutoff(
     """
     if s0_table is None:
         s0_table = {s: p[1] for s, p in EMT_PARAMETERS.items()}
-    if asap_cutoff and numbers is not None:
+    if asap_cutoff and numbers is not None and len(numbers) > 0:
         symbols = {chemical_symbols[int(z)] for z in np.unique(numbers)}
         s0_max = max(s0_table[s] for s in symbols) * Bohr
     else:
@@ -209,6 +209,8 @@ class EMT(Potential[dict[str, Any]]):
         return super()._batch_context(atoms_list)
 
     def _cutoff_for(self, atoms) -> float:
+        if self.explicit_cutoff is not None:
+            return self.explicit_cutoff
         if not self.asap_cutoff:
             return self.cutoff
         mapped = self._map_elements(np.asarray(atoms.numbers))
@@ -225,6 +227,8 @@ class EMT(Potential[dict[str, Any]]):
                     f"No EMT potential for {symbol} (Z={int(z)})"
                 )
             rows.append(self.table[symbol])
+        if not rows:
+            return np.empty((0, len(EMT_PARAMETER_NAMES)), dtype=float)
         return np.array(rows, dtype=float)
 
     def _derived(
@@ -237,6 +241,8 @@ class EMT(Potential[dict[str, Any]]):
         """
         mapped = self._map_elements(np.asarray(elements, dtype=np.int64))
         rc, rc_list, acut = _cutoff(self.asap_cutoff, mapped, self.cutoff_s0)
+        if self.explicit_cutoff is not None:
+            rc_list = self.explicit_cutoff
         s0 = raw["s0"] * Bohr
         eta2 = raw["eta2"] / Bohr
         kappa = raw["kappa"] / Bohr

@@ -167,6 +167,17 @@ def _torch_clip_factory() -> Any:
     return fn
 
 
+def _torch_searchsorted_factory() -> Any:
+    import torch
+
+    search = torch.searchsorted
+
+    def fn(a: Any, v: Any, side: str = "left") -> Any:
+        return search(a.contiguous(), v.contiguous(), right=(side == "right"))
+
+    return fn
+
+
 #: NumPy-signature torch functions for the :func:`do` fast path.  autoray
 #: adapts these names with an ``OrderedDict`` argument translator that
 #: ``torch.compile`` mis-traces on torch 2.13 (the tensor is bound to the
@@ -180,6 +191,7 @@ _TORCH_NATIVE: dict[str, Any] = {
     "concatenate": _torch_concatenate_factory,
     "stack": _torch_stack_factory,
     "clip": _torch_clip_factory,
+    "searchsorted": _torch_searchsorted_factory,
 }
 
 
@@ -234,9 +246,7 @@ _PLAIN_TYPES = (
     str,
     type(None),
 )
-_LIKE_CREATION = frozenset(
-    {"zeros", "ones", "empty", "full", "eye", "arange"}
-)
+_LIKE_CREATION = frozenset({"zeros", "ones", "empty", "full", "eye"})
 
 
 def _is_plain(value: Any) -> bool:
@@ -322,6 +332,27 @@ def do(fn: str, *args: Any, like: Any = None, **kwargs: Any) -> Any:
                 impl = _torch_impl(fn)
                 _TORCH_FUNCS[fn] = impl
             return impl(*args, **kwargs)
+    elif like is not None and fn == "arange":
+        if (
+            type(like) is np.ndarray
+            and all(_is_plain(a) for a in args)
+            and ((not kwargs) or all(_is_plain(v) for v in kwargs.values()))
+        ):
+            impl = _DO_CACHE.get(("numpy", fn))
+            if impl is None:
+                register_autograd_alias()
+                impl = get_function("numpy", fn)
+                _DO_CACHE["numpy", fn] = impl
+            return impl(*args, **kwargs)
+        tensor = _torch_tensor()
+        if tensor is not None and isinstance(like, tensor):
+            impl = _TORCH_FUNCS.get(fn)
+            if impl is None:
+                impl = _torch_impl(fn)
+                _TORCH_FUNCS[fn] = impl
+            kw = dict(kwargs)
+            kw.setdefault("device", like.device)
+            return impl(*args, **kw)
     elif like is not None and fn in _LIKE_CREATION:
         if (
             type(like) is np.ndarray

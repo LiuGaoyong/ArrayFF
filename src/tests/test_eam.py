@@ -191,3 +191,31 @@ def test_eam_alloy_matches_lammps(
     )
     assert np.isclose(float(e), e_lmp, atol=e_atol, rtol=1e-2)
     np.testing.assert_allclose(f, f_lmp, atol=f_atol)
+
+
+def test_eam_torch_large_grid_and_nonzero_endpoint():
+    """EAMTorch matches EAM to machine precision for T > 256 grids and
+    preserves nonzero table endpoints near the cutoff (AlCu, NiAlH_jea).
+    """
+    pytest.importorskip("torch")
+    from ase import Atoms
+    from ase.build import bulk
+
+    from arrayff.models.eam._torch import EAMTorch
+
+    for pot_file, atoms in (
+        (
+            "AlCu.eam.alloy",
+            Atoms("AlCu", positions=[[0.0, 0.0, 0.0], [6.49, 0.0, 0.0]]),
+        ),
+        (
+            "NiAlH_jea.eam.fs",
+            bulk("Ni", "fcc", a=3.52, cubic=True),
+        ),
+    ):
+        ref = EAM(pot_file, backend="numpy")
+        mod = EAMTorch(pot_file)
+        e_ref, f_ref = ref.energy_and_forces(atoms)
+        e_mod, f_mod = mod.energy_and_forces(atoms)
+        assert float(e_mod) == pytest.approx(float(e_ref), abs=1e-11)
+        np.testing.assert_allclose(f_mod, f_ref, atol=1e-11)

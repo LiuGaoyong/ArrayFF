@@ -121,3 +121,17 @@ def test_adp_torch_and_export(tmp_path: pathlib.Path) -> None:
         float(mod.energy_tensor(atoms).detach().item()),
         atol=1e-9,
     )
+
+
+def test_adp_torch_large_grid_matches_numpy() -> None:
+    """ADPTorch matches ADP to machine precision on T > 256 grids."""
+    pytest.importorskip("torch")
+    from arrayff.models.adp._torch import ADPTorch
+
+    atoms = _rattled_alcu()
+    ref = ADP("AlCu.adp", backend="numpy")
+    mod = ADPTorch("AlCu.adp")
+    e_ref, f_ref = ref.energy_and_forces(atoms)
+    e_mod, f_mod = mod.energy_and_forces(atoms)
+    assert float(e_mod) == pytest.approx(float(e_ref), abs=1e-11)
+    np.testing.assert_allclose(f_mod, f_ref, atol=1e-11)

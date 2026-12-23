@@ -56,7 +56,7 @@ def _cg(
             break
         curvature = matrix @ direction
         denom = float(direction @ curvature)
-        if abs(denom) < 1e-30:
+        if denom <= 1e-30:
             break
         alpha = rho / denom
         solution = solution + alpha * direction
@@ -66,6 +66,81 @@ def _cg(
         direction = step + (rho_next / rho) * direction
         rho = rho_next
     return solution
+
+
+def _solve_dense_constrained(
+    matrix: np.ndarray,
+    shifted: np.ndarray,
+    chi: np.ndarray,
+    q_total: float,
+) -> np.ndarray:
+    """Dense Cholesky / bordered LU fallback for constrained PQEq charges."""
+    from scipy.linalg import (
+        LinAlgError,
+        cho_factor,
+        cho_solve,
+        lu_factor,
+        lu_solve,
+    )
+
+    n = len(chi)
+    if n == 0:
+        return np.zeros(0, dtype=float)
+    ones = np.ones(n, dtype=float)
+    try:
+        c_fac = cho_factor(shifted, check_finite=False)
+        h_inv_1 = cho_solve(c_fac, ones, check_finite=False)
+        denom = float(h_inv_1.sum())
+        if abs(denom) > 1e-30:
+            y = cho_solve(c_fac, -chi, check_finite=False)
+            scale = (float(y.sum()) - q_total) / denom
+            return y - scale * h_inv_1
+    except LinAlgError:
+        pass
+    bordered = np.zeros((n + 1, n + 1), dtype=float)
+    bordered[:n, :n] = matrix
+    bordered[:n, n] = 1.0
+    bordered[n, :n] = 1.0
+    factor = lu_factor(bordered)
+    return lu_solve(factor, np.concatenate([-chi, [q_total]]))[:n]
+
+
+def _solve_constrained_iterative(
+    matrix: np.ndarray,
+    shifted: np.ndarray,
+    diag: np.ndarray,
+    chi: np.ndarray,
+    q_total: float,
+    guess: np.ndarray | None,
+) -> np.ndarray:
+    """Projected PCG -> PMINRES -> dense fallback for ``H q + mu 1 = -chi``."""
+    from arrayff.models.electrostatics.model import (
+        _numpy_projected_pcg,
+        _numpy_projected_pminres,
+    )
+
+    n = len(chi)
+    if n == 0:
+        return np.zeros(0, dtype=float)
+
+    def matvec(v: np.ndarray) -> np.ndarray:
+        return shifted @ v
+
+    q, _ = _numpy_projected_pcg(
+        matvec, diag, chi, q_total, q0=guess, rtol=1e-12
+    )
+    res = -chi - shifted @ q
+    res -= float(res.mean())
+    scale = max(1.0, float(np.linalg.norm(chi - float(chi.mean()))))
+    if not np.all(np.isfinite(q)) or float(np.linalg.norm(res)) > 1e-9 * scale:
+        q, _ = _numpy_projected_pminres(
+            matvec, diag, chi, q_total, q0=guess, rtol=1e-12
+        )
+        res = -chi - shifted @ q
+        res -= float(res.mean())
+    if not np.all(np.isfinite(q)) or float(np.linalg.norm(res)) > 1e-8 * scale:
+        q = _solve_dense_constrained(matrix, shifted, chi, q_total)
+    return q
 
 
 def _lbfgs_direction(
@@ -317,9 +392,7 @@ def build_relax_frame(model: Any, atoms: Atoms) -> dict[str, Any]:
                 factor, np.concatenate([-chi, [model.q_total]])
             )[:n]
     else:
-        diag = np.maximum(np.diag(shifted), 1e-12)
-        frame["diag"] = diag
-        frame["constraint"] = _cg(shifted, -ones, diag, None)
+        frame["diag"] = np.maximum(np.abs(np.diag(shifted)), 1e-12)
     return frame
 
 
@@ -470,11 +543,15 @@ def relax_trial(
         if model._warm is not None and len(model._warm) == n:
             guess = model._warm
         shifted = frame.get("shifted_matrix", frame["matrix"])
-        response = _cg(shifted, -chi, frame["diag"], guess)
-        constraint = frame["constraint"]
-        scale = (response.sum() - model.q_total) / constraint.sum()
-        charges = response - scale * constraint
-        model._warm = response.copy()
+        charges = _solve_constrained_iterative(
+            frame["matrix"],
+            shifted,
+            frame["diag"],
+            chi,
+            model.q_total,
+            guess,
+        )
+        model._warm = charges.copy()
     core_q = charges + zeta
     energy = float(
         frame["chi"] @ charges + 0.5 * frame["hardness"] @ charges**2

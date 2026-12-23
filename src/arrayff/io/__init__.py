@@ -13,11 +13,13 @@ from arrayff.io.meam_library import (
 from arrayff.io.reaxff_ffield import read_ffield, write_ffield
 from arrayff.io.snap import read_snap, write_snap
 from arrayff.io.sw import read_sw, write_sw
+from arrayff.io.table import TableSection, read_table, write_table
 from arrayff.io.tersoff import read_tersoff, write_tersoff
 from arrayff.io.uf3 import read_uf3, write_uf3_json, write_uf3_lammps
 from arrayff.io.vashishta import read_vashishta, write_vashishta
 
 __all__ = [
+    "TableSection",
     "export",
     "export_targets",
     "read_adp",
@@ -29,6 +31,7 @@ __all__ = [
     "read_setfl",
     "read_snap",
     "read_sw",
+    "read_table",
     "read_tersoff",
     "read_uf3",
     "read_vashishta",
@@ -41,6 +44,7 @@ __all__ = [
     "write_setfl",
     "write_snap",
     "write_sw",
+    "write_table",
     "write_tersoff",
     "write_uf3_json",
     "write_uf3_lammps",

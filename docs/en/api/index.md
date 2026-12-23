@@ -4,9 +4,10 @@ ArrayFF exposes a clean, lazy-loaded Python API organized into five functional
 areas:
 
 - **[Potentials & ASE](models.md)** — `build_potential`, `CompositePotential`,
-  all 24 registered potential models (short-range, many-body, 2D interlayer,
-  basis/MLIP, reactive, dispersion, electrostatics), `ExternalASEPotential`,
-  closed-form `ridge_fit`, and `ArrayFFCalculator`.
+  `load_lammps_hybrid`, all 26 registered potential specs (short-range &
+  tabulated, many-body, 2D interlayer, basis/MLIP, reactive, dispersion,
+  electrostatics), `ExternalASEPotential`, closed-form `ridge_fit`, and
+  `ArrayFFCalculator`.
 - **[Monte Carlo (`arrayff.mc`)](mc.md)** — `NVT`, `NPT`, `NVE`,
   `GrandCanonical`, trial moves (including force-bias `ForceBiasMove` and
   time-stamped `TimeStampedMove`), `LocalEnergy`, and `MCRunResult`.

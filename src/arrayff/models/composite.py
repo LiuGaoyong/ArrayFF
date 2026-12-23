@@ -122,7 +122,7 @@ class CompositePotential(PotentialBase):
             static_shapes=all(
                 c.capabilities.static_shapes for c in self.components
             ),
-            batched=all(c.capabilities.batched for c in self.components),
+            batched=False,
         )
         self.name = "+".join(
             getattr(component, "name", type(component).__name__)

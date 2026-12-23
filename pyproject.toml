@@ -10,7 +10,7 @@ Issues = "https://github.com/LiuGaoyong/ArrayFF/issues/"
 Changelog = "https://github.com/LiuGaoyong/ArrayFF/blob/main/CHANGELOG.md"
 [project]
 name = "arrayff"
-version = "0.4.0"
+version = "0.4.1"
 readme = "README.md"
 description = "The Force Field Library Based on Multiple Array Backends like NumPy, PyTorch and JAX."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]

@@ -1,19 +1,20 @@
 # Potentials & Composites
 
-ArrayFF implements **24 registered interatomic potentials** (all with trainable
-`*Torch` modules), `ExternalASEPotential` for arbitrary ASE calculators,
-`CompositePotential` for additive composition, and **141 bundled parameter
-files across 11 families** under `arrayff.data`.
+ArrayFF implements **26 registered potential specs** (24 with trainable
+`*Torch` modules, plus `table`/`tabulated` and `hybrid`), `ExternalASEPotential`
+for arbitrary ASE calculators, `CompositePotential` for additive composition,
+and **143 bundled parameter files across 11 families** under `arrayff.data`.
 
 ## Built-In Potential Families
 
 | Category | Spec (`aliases`) | Class / Torch Module | NumPy / Torch / JAX | Analytic F/σ | Per-Atom E | Batched | Key Features |
 | --- | --- | --- | :---: | :---: | :---: | :---: | --- |
-| Pairwise | `lj` (`lennard-jones`), `lj93`, `morse`, `buck` (`buckingham`), `zbl` | `LennardJones`, `LJ93`, `Morse`, `Buckingham`, `ZBL` (`*Torch`) | yes / yes / yes | yes | yes | yes | OpenKIM 118-element shifted LJ, pair tables, smooth switching, ZBL polynomial switching |
+| Pairwise | `lj` (`lennard-jones`), `lj93`, `morse`, `buck` (`buckingham`), `zbl`, `table` (`tabulated`) | `LennardJones`, `LJ93`, `Morse`, `Buckingham`, `ZBL` (`*Torch`), `TabulatedPair` | yes / yes / yes | yes | yes | yes | OpenKIM 118-element shifted LJ, pair tables, smooth switching, pair-scoped `ZBL(pairs=...)`, LAMMPS `pair_style table` (`LINEAR`/`SPLINE`, `R`/`RSQ`) |
 | Embedded Atom | `emt`, `eam` (`eam_fs`, `eam/fs`), `adp` | `EMT`, `EAM`, `ADP` (`*Torch`) | yes / yes / yes | yes | yes | yes | ASE-exact EMT, `eam/alloy` (`setfl`), Finnis-Sinclair `eam/fs`, dipole/quadrupole `.adp` |
-| Bond-Order & Angular | `sw` (`stillinger-weber`), `tersoff` (`tersoff_mod`, `tersoff_zbl`), `vashishta`, `meam` | `StillingerWeber`, `Tersoff`, `Vashishta`, `MEAM` (`*Torch`) | yes / yes / yes | yes | yes | yes | Multi-element `.sw`; `.tersoff`, `.tersoff.mod`, `.tersoff.modc`, `.tersoff.zbl`; `.vashishta`; 1NN & 2NN MEAM (`fcc`/`bcc`/`hcp`/`dia`/`sc`/`dim`/`b1`/`b2`/`l12`, `nn2=1`, `ialloy`, `delta(i,j)`, `erose_form`) |
-| 2D Interlayer | `kc` (`kolmogorov-crespi`), `ilp` | `KolmogorovCrespi`, `ILP` (`*Torch`) | yes / yes / yes | yes | yes | no | LAMMPS `.KC`/`.KC-full` & `.ILP` (`ilp/graphene/hbn`, e.g. `BNCH.ILP`), automatic layer detection & analytic normal backprop |
-| Basis & MLIP | `snap`, `uf2`, `uf3` | `SNAP`, `UF2`, `UF3` (`*Torch`) | yes / yes / yes | yes | yes | yes | Linear/quadratic/multi-chem (`chemflag=1`) SNAP & clamped B-spline UF2/UF3, both with closed-form `ridge_fit` |
+| Bond-Order & Angular | `sw` (`stillinger-weber`), `tersoff` (`tersoff_mod`, `tersoff_zbl`), `vashishta`, `meam` | `StillingerWeber`, `Tersoff`, `Vashishta`, `MEAM` (`*Torch`) | yes / yes / yes | yes | yes | yes | Multi-element `.sw`; `.tersoff`, `.tersoff.mod`, `.tersoff.modc`, `.tersoff.zbl` (Devanathan-1998 ZBL); `.vashishta`; 1NN & 2NN MEAM (`fcc`/`bcc`/`hcp`/`dia`/`sc`/`dim`/`b1`/`b2`/`l12`, `nn2=1`, `ialloy`, `delta(i,j)`, `zbl`, `erose_form=0\|1\|2`) |
+| 2D Interlayer | `kc` (`kolmogorov-crespi`), `ilp` | `KolmogorovCrespi`, `ILP` (`*Torch`) | yes / yes / yes | yes | yes | no | LAMMPS `.KC`/`.KC-full` & `.ILP` (`ilp/graphene/hbn` & tri-layer `ilp/tmd` `MoS2.ILP`/`TMD.ILP`), automatic layer/sublayer detection & analytic normal backprop |
+| Basis & MLIP | `snap`, `uf2`, `uf3` | `SNAP`, `UF2`, `UF3` (`*Torch`) | yes / yes / yes | yes | yes | yes | Linear/quadratic/multi-chem (`chemflag=1`) SNAP (`ignore_missing=True` for partial hybrid scripts) & clamped B-spline UF2/UF3, both with closed-form `ridge_fit` |
+| Hybrid Loader | `hybrid` | `load_lammps_hybrid` (`CompositePotential`) | yes / yes / yes | per-part | per-part | no | Parses LAMMPS `pair_style hybrid/overlay` scripts combining `zbl`, `snap`, `table`, etc. (including `W_2940_2017_2_He_JW2013.snap`) |
 | External MLIP / ASE | `nequip`, `ExternalASEPotential` | `NequIP` (`NequIPTorch`), `ExternalASEPotential` | `torch` / `numpy` | yes | yes | `NequIP`: yes | Compiled `.nequip.pth` / `NequIPGNNModel` (`arrayff[nequip]`); any external ASE `Calculator` via detached `Atoms` buffers |
 | Reactive | `reaxff` | `ReaxFF` (`ReaxFFTorch`) | yes / yes / yes | yes | no | no | Full 14-term LAMMPS `ffield` parity, `solver_method="auto"` (CSR-CG at $N \ge 1536$), `charge_response="frozen" \| "relaxed"` |
 | Dispersion | `dftd3` (`d3`) | `DFTD3` (`DFTD3Torch`) | yes / yes / yes | yes | yes | yes | Grimme **two-body** DFT-D3 with `bj`/`bjm`/`zero`/`zerom` damping, 9 built-in presets, 94-element table (`Z=1–94`), CN chain-rule forces/stress |
@@ -89,9 +90,12 @@ Combine any potentials via `+` or `build_potential("spec1+spec2")`:
   compose seamlessly with classical, reactive (`"reaxff+d3"`), or external
   ASE/`NequIP` potentials (`"nequip+d3"`). `ExternalASEPotential` is marked
   backend-agnostic so it composes cleanly inside any composite.
-- When passing per-component keyword dictionaries to `build_potential`,
-  `ArrayFFCalculator`, or `TorchModel`, use canonical registered spec names
-  (e.g., `dftd3={...}`, `buck={...}`, `coul={...}` rather than aliases).
+- Per-component keyword dictionaries passed to `build_potential`,
+  `ArrayFFCalculator`, `TorchModel`, or `export_targets` accept both canonical
+  registered names and registered aliases (e.g., `dftd3={...}` or `d3={...}`,
+  `buck={...}` or `buckingham={...}`, `coul={...}` or `coulomb={...}`); passing
+  both a canonical name and its alias for the same component raises
+  `ValueError`.
 - Every built-in potential and `*Torch` module supports `element_map` to map
   non-chemical LAMMPS labels (e.g. `"Si1"`, `"Si(D)"`, `"C_g"`) onto atomic
   numbers.

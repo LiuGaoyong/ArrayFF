@@ -1,6 +1,6 @@
 # 势函数调用示例
 
-ArrayFF 为 24 种注册经典力场、反应力场、层间范德华势、色散校正、电荷平衡与机器学习势提供高度统一的调用接口。
+ArrayFF 为 26 种注册经典力场、反应力场、层间范德华势、色散校正、电荷平衡、查表/混合势与机器学习势提供高度统一的调用接口。
 
 ## 1. 内置势文件库与文件型势函数
 
@@ -73,7 +73,7 @@ composite = lj + qeq + d3
 res = composite.evaluate(water, properties=("energy", "forces", "charges"))
 print("组合势总能量:", res["energy"], "电荷分布:", res["charges"])
 
-# 方式 B：表达式字符串挂载为 ASE Calculator（组件参数字典使用规范注册名）
+# 方式 B：表达式字符串挂载为 ASE Calculator（支持规范注册名或别名）
 water.calc = ArrayFFCalculator(
     "lj+qeq+d3",
     lj={"sigma": 3.16, "epsilon": 0.0067, "cutoff": 8.0},

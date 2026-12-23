@@ -22,6 +22,44 @@ __all__ = [
 
 #: Cosines are kept inside (-1, 1) so that arccos has finite derivatives.
 _COS_LIMIT = 1.0 - 1e-12
+_COS_LIMIT_F32 = 1.0 - 1e-6
+
+
+def _cos_limit(arr: Any) -> float:
+    """Return dtype-safe cosine clamp limit so ``1 - cos^2`` stays positive."""
+    if "float32" in str(getattr(arr, "dtype", "")):
+        return _COS_LIMIT_F32
+    return _COS_LIMIT
+
+
+def _ratio_value_and_slope(
+    a: Any,
+    b: Any,
+    da: Any,
+    db: Any,
+    *,
+    need_slope: bool,
+) -> tuple[Any, Any]:
+    """Overflow-free ``(2 + exp(a)) / (1 + exp(a) + exp(b))`` and derivative.
+
+    Shifts exponents by ``m = max(0, a, b)`` so all exponentials lie in
+    ``(0, 1]`` and the denominator lies in ``[1, 3]``, avoiding ``inf/inf``
+    and ``inf^2`` overflow in both float64 and float32.
+    """
+    ab = do("where", a > b, a, b)
+    m = do("where", ab > 0.0, ab, ab * 0.0)
+    e0 = do("exp", -m)
+    ea = do("exp", a - m)
+    eb = do("exp", b - m)
+    den = e0 + ea + eb
+    val = (2.0 * e0 + ea) / den
+    if not need_slope:
+        return val, None
+    # d/dx [(2 + e^a) / (1 + e^a + e^b)]
+    # = (-da e^a + (da - db) e^{a+b} - 2 db e^b) / (1 + e^a + e^b)^2
+    num = -da * ea * e0 + (da - db) * ea * eb - 2.0 * db * eb * e0
+    return val, num / (den * den)
+
 
 #: LAMMPS converts the equilibrium angle with pi truncated to 3.14159265;
 #: the exact value shifts angle energies by ~1e-8 eV.
@@ -30,18 +68,19 @@ _PI = 3.14159265
 
 def bond_angle(first: Any, second: Any) -> tuple[Any, Any]:
     """``(cos, angle)`` between two ``(T, 3)`` bond vectors."""
+    limit = _cos_limit(first)
     dot = do("sum", first * second, axis=-1)
     norms = do("sqrt", do("sum", first * first, axis=-1)) * do(
         "sqrt", do("sum", second * second, axis=-1)
     )
-    cos = do("clip", dot / norms, -_COS_LIMIT, _COS_LIMIT)
+    cos = do("clip", dot / norms, -limit, limit)
     return cos, do("arccos", cos)
 
 
 def cos_gradient(
     first: Any,
     second: Any,
-    limit: float = _COS_LIMIT,
+    limit: float | None = None,
     *,
     dot: Any = None,
     n1: Any = None,
@@ -51,6 +90,7 @@ def cos_gradient(
 
     The derivative is zero where the cosine is clipped, as for autodiff.
     """
+    lim = _cos_limit(first) if limit is None else float(limit)
     if dot is None:
         dot = do("sum", first * second, axis=-1)
     if n1 is None:
@@ -59,7 +99,7 @@ def cos_gradient(
         n2 = do("sqrt", do("sum", second * second, axis=-1))
     inv_n1n2 = 1.0 / (n1 * n2)
     raw = dot * inv_n1n2
-    inside = do("logical_and", raw > -limit, raw < limit)
+    inside = do("logical_and", raw > -lim, raw < lim)
     weight = do("where", inside, inv_n1n2, 0.0)
     d_first = weight[:, None] * (
         second - (dot / (n1 * n1))[:, None] * first
@@ -67,7 +107,7 @@ def cos_gradient(
     d_second = weight[:, None] * (
         first - (dot / (n2 * n2))[:, None] * second
     )
-    return do("clip", raw, -limit, limit), d_first, d_second
+    return do("clip", raw, -lim, lim), d_first, d_second
 
 
 def ratio_slope(e_low: Any, e_high: Any, p_low: Any, p_high: Any) -> Any:
@@ -121,8 +161,6 @@ def valence_angles(
             do("where", sbo >= 2.0, 2.0, 0.0),
         ),
     )
-    expval6 = do("exp", gp[GP.p_val6] * state.delta_boc)
-
     j = angles.center
     first, second = angles.first, angles.second
     a, b = angles.edge_first, angles.edge_second
@@ -150,8 +188,9 @@ def valence_angles(
     v_b = state.vectors[b]
     r_a = state.r[a]
     r_b = state.r[b]
+    limit = _cos_limit(v_a)
     dot_ab = do("sum", v_a * v_b, axis=-1)
-    cos_ab = do("clip", dot_ab / (r_a * r_b), -_COS_LIMIT, _COS_LIMIT)
+    cos_ab = do("clip", dot_ab / (r_a * r_b), -limit, limit)
     theta = do("arccos", cos_ab)
     si = species[first]
     sj = species[j]
@@ -163,28 +202,36 @@ def valence_angles(
     p_val10 = gp[GP.p_val10]
     exp_val10 = do("exp", -p_val10 * (2.0 - sbo2[j]))
     delta = state.delta[j]
-    exp_pen3 = do("exp", -gp[GP.p_pen3] * delta)
-    exp_pen4 = do("exp", gp[GP.p_pen4] * delta)
-    f9 = (2.0 + exp_pen3) / (1.0 + exp_pen3 + exp_pen4)
+    want = adjoint is not None
+    f9, d_f9 = _ratio_value_and_slope(
+        -gp[GP.p_pen3] * delta,
+        gp[GP.p_pen4] * delta,
+        -gp[GP.p_pen3],
+        gp[GP.p_pen4],
+        need_slope=want,
+    )
     p_pen2 = gp[GP.p_pen2]
     pen_ij = do("exp", -p_pen2 * (boa_ij - 2.0) ** 2)
     pen_jk = do("exp", -p_pen2 * (boa_jk - 2.0) ** 2)
     p_coa3, p_coa4 = gp[GP.p_coa3], gp[GP.p_coa4]
-    exp_coa2 = do("exp", gp[GP.p_coa2] * state.delta_val[j])
+    coa_arg = gp[GP.p_coa2] * state.delta_val[j]
+    coa_m = do("where", coa_arg > 0.0, coa_arg, coa_arg * 0.0)
+    coa_e0 = do("exp", -coa_m)
+    coa_e1 = do("exp", coa_arg - coa_m)
+    coa_den = coa_e0 + coa_e1
+    coa_inv_1p = coa_e0 / coa_den
+    coa_sig = coa_e1 / coa_den
     tot_i = state.total[first] - boa_ij
     tot_k = state.total[second] - boa_jk
-    coa_base = do(
-        "exp",
-        -p_coa3 * (tot_i * tot_i + tot_k * tot_k)
-        - p_coa4 * ((boa_ij - 1.5) ** 2 + (boa_jk - 1.5) ** 2),
-    ) / (1.0 + exp_coa2)
-
-    want = adjoint is not None
-    d_f9 = (
-        ratio_slope(exp_pen3, exp_pen4, gp[GP.p_pen3], gp[GP.p_pen4])
-        if want
-        else None
+    coa_base = (
+        do(
+            "exp",
+            -p_coa3 * (tot_i * tot_i + tot_k * tot_k)
+            - p_coa4 * ((boa_ij - 1.5) ** 2 + (boa_jk - 1.5) ** 2),
+        )
+        * coa_inv_1p
     )
+
     zero = 0.0 * boa_ij
     g_boa_ij, g_boa_jk, g_theta = zero, zero, zero
     g_dboc, g_sbo2, g_delta, g_dval = zero, zero, zero, zero
@@ -192,6 +239,7 @@ def valence_angles(
 
     total = {"angle": 0.0, "penalty": 0.0, "coalition": 0.0}
     width = table["active"].shape[-1]
+    arg_val6 = p_val6 * delta_boc
     for c in range(width):
         entry = {name: value[si, sj, sk, c] for name, value in table.items()}
         on = do("logical_and", active, entry["active"])
@@ -201,10 +249,14 @@ def valence_angles(
         f7_ij = 1.0 - do("exp", -p_val3 * pow_ij)
         f7_jk = 1.0 - do("exp", -p_val3 * pow_jk)
         p_val7 = entry["p_val7"]
-        expval7 = do("exp", -p_val7 * delta_boc)
-        f8_num = 2.0 + expval6[j]
-        f8_den = 1.0 + expval6[j] + expval7
-        f8 = p_val5 - (p_val5 - 1.0) * f8_num / f8_den
+        f8_ratio, df8_ratio = _ratio_value_and_slope(
+            arg_val6,
+            -p_val7 * delta_boc,
+            p_val6,
+            -p_val7,
+            need_slope=want,
+        )
+        f8 = p_val5 - (p_val5 - 1.0) * f8_ratio
         theta_00 = entry["theta_00"]
         theta_0 = (180.0 - theta_00 * (1.0 - exp_val10)) * (_PI / 180.0)
         p_val2 = entry["p_val2"]
@@ -238,10 +290,7 @@ def valence_angles(
         lower_jk = do("where", on, pow_jk / safe_boa_jk, 0.0)
         df7_ij = p_val3 * p_val4 * (1.0 - f7_ij) * lower_ij
         df7_jk = p_val3 * p_val4 * (1.0 - f7_jk) * lower_jk
-        df8 = -(p_val5 - 1.0) * (
-            p_val6 * expval6[j] * f8_den
-            - f8_num * (p_val6 * expval6[j] - p_val7 * expval7)
-        ) / (f8_den * f8_den)
+        df8 = -(p_val5 - 1.0) * df8_ratio
         de2 = -p_val1 * f7_ij * f7_jk * f8
         slope = de2 * 2.0 * p_val2 * (theta_0 - theta) * expval2theta
         g_boa_ij = g_boa_ij + masked(df7_ij * f7_jk * f8 * expval12theta)
@@ -271,9 +320,7 @@ def valence_angles(
             coalition
             * (2.0 * p_coa3 * tot_k - 2.0 * p_coa4 * (boa_jk - 1.5))
         )
-        g_dval = g_dval + masked(
-            -coalition * gp[GP.p_coa2] * exp_coa2 / (1.0 + exp_coa2)
-        )
+        g_dval = g_dval + masked(-coalition * gp[GP.p_coa2] * coa_sig)
 
     if adjoint is not None:
         _angle_backward(
@@ -343,7 +390,12 @@ def _angle_backward(
         cos, d_first, d_second = cos_gradient(
             state.vectors[a], state.vectors[b]
         )
-    g_cos = -g_theta / do("sqrt", 1.0 - cos * cos)
+    eps_s2 = 1e-12 if "float32" in str(getattr(cos, "dtype", "")) else 1e-24
+    sin_sq = 1.0 - cos * cos
+    sin_safe = do(
+        "sqrt", do("where", sin_sq > eps_s2, sin_sq, sin_sq * 0.0 + eps_s2)
+    )
+    g_cos = -g_theta / sin_safe
     adjoint.scatter("bond_vec", g_cos[:, None] * d_first, a)
     adjoint.scatter("bond_vec", g_cos[:, None] * d_second, b)
 

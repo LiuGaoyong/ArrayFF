@@ -24,6 +24,7 @@ __all__ = [
     "Entry",
     "available_potentials",
     "build_potential",
+    "canonical_name",
     "get_potential",
     "has_torch",
     "parse_spec",
@@ -53,7 +54,7 @@ class Entry:
     import path resolved on first use.
     """
 
-    target: str | type
+    target: str | Callable[..., Any]
     torch: str | type | None = None
     kind: str = "short"  # "short" | "charge"
     implemented: bool = True
@@ -81,6 +82,13 @@ _BUILTINS: dict[str, Entry] = {
     ),
     "zbl": Entry(
         f"{_M}.pairwise.zbl:ZBL", torch=f"{_M}.pairwise._torch:ZBLTorch"
+    ),
+    "table": Entry(
+        f"{_M}.pairwise.table:TabulatedPair",
+        aliases=("tabulated",),
+    ),
+    "hybrid": Entry(
+        f"{_M}.hybrid:load_lammps_hybrid",
     ),
     "emt": Entry(f"{_M}.emt.emt:EMT", torch=f"{_M}.emt._torch:EMTTorch"),
     "eam": Entry(
@@ -199,7 +207,8 @@ def available_potentials() -> dict[str, bool]:
 
 
 def _entry(name: str) -> tuple[str, Entry]:
-    key = _aliases().get(name, name)
+    low = name.strip().lower()
+    key = _aliases().get(low, low)
     try:
         return key, _REGISTRY[key]
     except KeyError:
@@ -208,14 +217,19 @@ def _entry(name: str) -> tuple[str, Entry]:
         ) from None
 
 
-def _load(target: str | type) -> type:
+def canonical_name(name: str) -> str:
+    """Return the canonical registered name for ``name`` (or any alias)."""
+    return _entry(name)[0]
+
+
+def _load(target: str | Callable[..., Any]) -> Any:
     if not isinstance(target, str):
         return target
     module, _, attr = target.partition(":")
     return getattr(importlib.import_module(module), attr)
 
 
-def resolve(name: str, flavour: str = "target") -> type:
+def resolve(name: str, flavour: str = "target") -> Any:
     """Return the class registered under ``name``.
 
     ``flavour="torch"`` returns the trainable torch counterpart.
@@ -251,9 +265,10 @@ def parse_spec(spec: str) -> tuple[str, ...]:
     return names
 
 
-def _accepted(cls: type) -> tuple[set[str], bool]:
-    """Keyword names accepted by ``cls.__init__`` and whether it has **kw."""
-    parameters = inspect.signature(cls.__init__).parameters
+def _accepted(cls: Any) -> tuple[set[str], bool]:
+    """Keyword names accepted by ``cls`` (class or callable) and **kw flag."""
+    target = cls.__init__ if inspect.isclass(cls) else cls
+    parameters = inspect.signature(target).parameters
     names = {
         p.name
         for p in parameters.values()
@@ -269,7 +284,7 @@ def route_kwargs(
     kwargs: dict[str, Any],
     flavour: str = "target",
     *,
-    classes: dict[str, type] | None = None,
+    classes: dict[str, Any] | None = None,
     shared: tuple[str, ...] = SHARED_OPTIONS,
 ) -> dict[str, dict[str, Any]]:
     """Split ``kwargs`` into one keyword dictionary per component.
@@ -277,7 +292,8 @@ def route_kwargs(
     * ``shared`` options (:data:`SHARED_OPTIONS` by default) go to every
       component whose constructor accepts them (QEq has no ``skin``, the
       KIM Lennard-Jones model no ``cutoff`` broadcast, ...).
-    * ``name={...}`` holds the options of component ``name``.
+    * ``name={...}`` (or any registered alias of ``name``) holds the options
+      of component ``name``.
     * A single component may also take its options directly.
 
     ``classes`` overrides the class looked up for a component (by default
@@ -285,10 +301,23 @@ def route_kwargs(
     """
     kwargs = dict(kwargs)
     common = {k: kwargs.pop(k) for k in shared if k in kwargs}
+    alias_map = _aliases()
+    name_set = set(names)
     nested: dict[str, dict[str, Any]] = {}
-    for name in names:
-        if name in kwargs and isinstance(kwargs[name], dict):
-            nested[name] = dict(kwargs.pop(name))
+    nested_key: dict[str, str] = {}
+    for key in list(kwargs):
+        if not isinstance(kwargs[key], dict):
+            continue
+        low = key.lower()
+        canon = alias_map.get(low, low)
+        if canon in name_set:
+            if canon in nested:
+                raise TypeError(
+                    f"duplicate options for component {canon!r}: "
+                    f"both {nested_key[canon]!r} and {key!r} were given"
+                )
+            nested[canon] = dict(kwargs.pop(key))
+            nested_key[canon] = key
     if kwargs and len(names) > 1:
         raise TypeError(
             f"options {sorted(kwargs)} are ambiguous for {'+'.join(names)}; "

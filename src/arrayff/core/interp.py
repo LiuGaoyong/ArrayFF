@@ -51,6 +51,8 @@ def spline_coefficients(table: np.ndarray, dx: float) -> np.ndarray:
     table = np.asarray(table, dtype=float)
     if table.ndim != 2 or table.shape[1] < 4:
         raise ValueError("spline_coefficients expects a (R, T>=4) table")
+    if table.shape[0] == 0:
+        return np.empty((0, table.shape[1] - 1, 4), dtype=float)
     grid = np.arange(table.shape[1]) * float(dx)
     spline = CubicSpline(grid, table, axis=1)
     # scipy stores (4, T - 1, R); reorder to (R, T - 1, 4).

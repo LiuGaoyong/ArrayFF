@@ -396,7 +396,7 @@ class Evaluator:
                 out["stress"] = self.stress(system, nbrs, params)
         if "energies" in want:
             out["energies"] = self.model.per_atom_energy(system, nbrs, params)
-        return out
+        return {k: v for k, v in out.items() if k in want}
 
     def _energy_forces(
         self, system: System, nbrs: Any, params: Any, want: tuple[str, ...]

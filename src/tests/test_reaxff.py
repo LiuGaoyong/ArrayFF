@@ -739,7 +739,11 @@ def test_bundled_catalysis_reaxff_files_parse(ffield_name: str) -> None:
     from arrayff.io.reaxff_ffield import read_ffield
 
     path = resolve_potential(ffield_name, "reaxff")
-    params = read_ffield(path)
+    if ffield_name == "ffield.reax.NiYSZCHO":
+        with pytest.warns(UserWarning, match="duplicate"):
+            params = read_ffield(path)
+    else:
+        params = read_ffield(path)
     assert len(params.elements) >= 2
 
 
@@ -780,3 +784,75 @@ def test_reaxff_skin_only_qeq_and_torch_element_map() -> None:
         "CuCHO.ff", species=[29], charges="none", element_map={29: 79}
     )
     assert mod.energy(au2) == pytest.approx(mod.energy(cu2), rel=1e-12)
+
+
+def test_reaxff_collinear_f32_overflow_and_large_dboc() -> None:
+    """Linear molecules stay finite in float32 (analytic & autodiff), and
+    large delta_boc in ffield.reax.NiYSZCHO never overflows f8/df8 to NaN.
+    """
+    from ase import Atoms
+    from ase.build import molecule
+
+    pytest.importorskip("autograd")
+    for name in ("C2H2", "CO2"):
+        mol = molecule(name)
+        pot32 = ReaxFF(
+            FFIELD, charges="none", backend="numpy", dtype=np.float32
+        )
+        res_a = pot32.evaluate(
+            mol, properties=("energy", "forces"), method="analytic"
+        )
+        res_ad = pot32.evaluate(
+            mol, properties=("energy", "forces"), method="autodiff"
+        )
+        assert np.isfinite(res_a["energy"])
+        assert np.all(np.isfinite(res_a["forces"]))
+        assert np.all(np.isfinite(res_ad["forces"]))
+        np.testing.assert_allclose(res_a["forces"], res_ad["forces"], atol=1e-3)
+
+    # Compressed YSZ/Ni-O cluster triggers huge p_val6 * delta_boc (>355).
+    cluster = Atoms(
+        "Ni2O2H4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [1.6, 0.0, 0.0],
+            [0.8, 1.1, 0.1],
+            [0.8, -1.1, -0.1],
+            [0.2, 1.7, 0.2],
+            [1.4, 1.7, -0.2],
+            [0.2, -1.7, -0.2],
+            [1.4, -1.7, 0.2],
+        ],
+        cell=[10.0, 10.0, 10.0],
+        pbc=True,
+    )
+    with pytest.warns(UserWarning, match="duplicate"):
+        pot_ni = ReaxFF(
+            "ffield.reax.NiYSZCHO", charges="none", backend="numpy"
+        )
+    res_ni = pot_ni.evaluate(
+        cluster,
+        properties=("energy", "forces", "stress"),
+        method="analytic",
+    )
+    assert np.isfinite(res_ni["energy"])
+    assert np.all(np.isfinite(res_ni["forces"]))
+    assert np.all(np.isfinite(res_ni["stress"]))
+    res_fd = pot_ni.evaluate(
+        cluster, properties=("forces",), method="finite-difference"
+    )
+    np.testing.assert_allclose(res_ni["forces"], res_fd["forces"], atol=1e-5)
+
+
+@pytest.mark.slow
+def test_reaxff_explicit_jax_enables_x64() -> None:
+    """Explicit backend='jax' enables float64 so ReaxFF never overflows f32."""
+    jax = pytest.importorskip("jax")
+    pytest.importorskip("autoray")
+    from ase.cluster import Octahedron
+
+    atoms = Octahedron("Cu", 3, 1)
+    pot = ReaxFF("CuCHO.ff", backend="jax")
+    assert bool(jax.config.read("jax_enable_x64"))
+    e, f = pot.energy_and_forces(atoms)
+    assert np.isfinite(e) and np.all(np.isfinite(f))

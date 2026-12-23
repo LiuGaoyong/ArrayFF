@@ -14,15 +14,15 @@ multi-node Slurm HPC parallel execution engine (`arrayff.parallel`).
 
 <div class="grid cards" markdown>
 
--   :material-atom-variant:{ .lg .middle } **24 Validated Potentials & 141 Data Files**
+-   :material-atom-variant:{ .lg .middle } **26 Registered Potential Specs & 143 Data Files**
 
     ---
 
-    Pairwise (`LJ`, `LJ93`, `Morse`, `Buckingham`, `ZBL`), many-body (`EMT`,
+    Pairwise (`LJ`, `LJ93`, `Morse`, `Buckingham`, `ZBL`, `TabulatedPair`), many-body (`EMT`,
     `EAM/FS`, `ADP`, `SW`, `Tersoff`/`mod`/`modc`/`zbl`, `Vashishta`, `1NN/2NN MEAM`,
-    `SNAP`, `UF2/UF3`), 2D interlayer (`KC`, `ILP`), reactive (`ReaxFF`),
+    `SNAP`, `UF2/UF3`), 2D interlayer (`KC`, `ILP` graphene/hBN & TMD), reactive (`ReaxFF`),
     two-body dispersion (`DFT-D3`), charge equilibration (`Coulomb`, `QEq`,
-    `EEM`, `PQEq`), and external ASE / `NequIP` adapters.
+    `EEM`, `PQEq`), LAMMPS `hybrid/overlay` loader, and external ASE / `NequIP` adapters.
 
     [:octicons-arrow-right-24: Potentials & Composites](user-guide/potentials.md) · [:octicons-arrow-right-24: LAMMPS Validation](user-guide/validation-and-data.md)
 

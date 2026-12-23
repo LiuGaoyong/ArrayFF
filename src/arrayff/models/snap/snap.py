@@ -238,27 +238,93 @@ def _snap_half_pipeline_numpy(
     return energies, b_mat, (g_ar, g_ai, g_br, g_bi, dE_dfc)
 
 
+def _parse_snap_script_files(
+    script_path: pathlib.Path, subdir: str
+) -> tuple[pathlib.Path, pathlib.Path, bool]:
+    """Extract ``(snapcoeff, snapparam, has_null)`` from a ``.snap`` script."""
+    raw_lines = script_path.read_text(
+        encoding="utf-8", errors="replace"
+    ).splitlines()
+    logical: list[str] = []
+    buf = ""
+    for line in raw_lines:
+        clean = line.split("#", 1)[0].strip()
+        if not clean:
+            continue
+        if clean.endswith("&"):
+            buf = (buf + " " + clean[:-1]).strip()
+            continue
+        if buf:
+            clean = (buf + " " + clean).strip()
+            buf = ""
+        logical.append(clean)
+    if buf:
+        logical.append(buf)
+    for line in logical:
+        tokens = line.split()
+        if len(tokens) >= 6 and tokens[0] == "pair_coeff":
+            if "snap" in tokens[3:]:
+                idx = tokens.index("snap", 3)
+                if idx + 2 < len(tokens):
+                    c_tok, p_tok = tokens[idx + 1], tokens[idx + 2]
+                    elem_toks = tokens[idx + 3 :]
+                    has_null = any(t.upper() == "NULL" for t in elem_toks)
+                    c_local = script_path.parent / c_tok
+                    p_local = script_path.parent / p_tok
+                    c_path = (
+                        c_local
+                        if c_local.is_file()
+                        else resolve_potential(c_tok, subdir)
+                    )
+                    p_path = (
+                        p_local
+                        if p_local.is_file()
+                        else resolve_potential(p_tok, subdir)
+                    )
+                    return c_path, p_path, has_null
+    raise FileNotFoundError(
+        f"No 'pair_coeff ... snap <coeff> <param>' entry found in {script_path}"
+    )
+
+
 def _resolve_snap_paths(
     coeff: str | pathlib.Path,
     param: str | pathlib.Path | None,
     subdir: str,
 ) -> tuple[pathlib.Path, pathlib.Path]:
+    c_path, p_path, _ = _resolve_snap_spec(coeff, param, subdir)
+    return c_path, p_path
+
+
+def _resolve_snap_spec(
+    coeff: str | pathlib.Path,
+    param: str | pathlib.Path | None,
+    subdir: str,
+) -> tuple[pathlib.Path, pathlib.Path, bool]:
     c_str = str(coeff)
     if param is None:
         if c_str.endswith(".snapcoeff"):
             p_guess = c_str[: -len(".snapcoeff")] + ".snapparam"
             c_path = resolve_potential(c_str, subdir)
             p_path = resolve_potential(p_guess, subdir)
-            return c_path, p_path
+            return c_path, p_path, False
         if c_str.endswith(".snap"):
             stem = c_str[: -len(".snap")]
-            c_path = resolve_potential(stem + ".snapcoeff", subdir)
-            p_path = resolve_potential(stem + ".snapparam", subdir)
-            return c_path, p_path
+            try:
+                c_path = resolve_potential(stem + ".snapcoeff", subdir)
+                p_path = resolve_potential(stem + ".snapparam", subdir)
+                return c_path, p_path, False
+            except FileNotFoundError:
+                script_path = resolve_potential(c_str, subdir)
+                return _parse_snap_script_files(script_path, subdir)
         c_path = resolve_potential(c_str + ".snapcoeff", subdir)
         p_path = resolve_potential(c_str + ".snapparam", subdir)
-        return c_path, p_path
-    return resolve_potential(coeff, subdir), resolve_potential(param, subdir)
+        return c_path, p_path, False
+    return (
+        resolve_potential(coeff, subdir),
+        resolve_potential(param, subdir),
+        False,
+    )
 
 
 class SNAP(Potential[dict[str, Any]]):
@@ -289,6 +355,7 @@ class SNAP(Potential[dict[str, Any]]):
         coeff: str | pathlib.Path | SNAPParameters = "Cu_Zuo_JPCA2020",
         param: str | pathlib.Path | None = None,
         *,
+        ignore_missing: bool | None = None,
         backend: str = "auto",
         dtype: Any = None,
         device: Any = None,
@@ -299,11 +366,17 @@ class SNAP(Potential[dict[str, Any]]):
         method: str = "auto",
         element_map: Mapping[int | str, int | str] | None = None,
     ) -> None:
+        has_null = False
         if isinstance(coeff, SNAPParameters):
             self._potential_params = coeff
         else:
-            c_path, p_path = _resolve_snap_paths(coeff, param, self.data_subdir)
+            c_path, p_path, has_null = _resolve_snap_spec(
+                coeff, param, self.data_subdir
+            )
             self._potential_params = read_snap(c_path, p_path)
+        self.ignore_missing = bool(
+            has_null if ignore_missing is None else ignore_missing
+        )
         p = self._potential_params
         n_ch = len(p.elements) if p.chemflag else 1
         self._tables_np = build_snap_tables(
@@ -346,11 +419,13 @@ class SNAP(Potential[dict[str, Any]]):
     def parameters(self) -> SNAPParameters:
         return self._potential_params
 
-    def _slot_of(self, z: int) -> int:
+    def _slot_of(self, z: int) -> int | None:
         sym = self._map_symbols(np.array([z], dtype=np.int64))[0]
         for i, el in enumerate(self._potential_params.elements):
             if el.symbol == sym:
                 return i
+        if self.ignore_missing:
+            return None
         raise KeyError(
             f"Element {sym!r} (Z={z}) is not in SNAP elements "
             f"{self._potential_params.symbols}"
@@ -361,15 +436,54 @@ class SNAP(Potential[dict[str, Any]]):
         cached = self._param_cache.get(key)
         if cached is not None:
             return cached
-        slots = [self._slot_of(z) for z in key]
+        raw_slots = [self._slot_of(z) for z in key]
         p = self._potential_params
-        elems = [p.elements[s] for s in slots]
-        radelem = np.array([e.radelem for e in elems], dtype=float)
-        weight = np.array([e.weight for e in elems], dtype=float)
-        beta0 = np.array([e.beta0 for e in elems], dtype=float)
-        beta = np.stack([e.beta for e in elems], axis=0)
+        n_el = len(key)
+        n_feat = p.elements[0].beta.shape[0]
+        active_species = np.array(
+            [s is not None for s in raw_slots], dtype=bool
+        )
+        has_ignored = bool(not np.all(active_species))
+        slots = [0 if s is None else s for s in raw_slots]
+        radelem = np.array(
+            [0.0 if s is None else p.elements[s].radelem for s in raw_slots],
+            dtype=float,
+        )
+        weight = np.array(
+            [0.0 if s is None else p.elements[s].weight for s in raw_slots],
+            dtype=float,
+        )
+        beta0 = np.array(
+            [0.0 if s is None else p.elements[s].beta0 for s in raw_slots],
+            dtype=float,
+        )
+        beta = (
+            np.stack(
+                [
+                    np.zeros(n_feat, dtype=float)
+                    if s is None
+                    else p.elements[s].beta
+                    for s in raw_slots
+                ],
+                axis=0,
+            )
+            if n_el > 0
+            else np.zeros((0, n_feat), dtype=float)
+        )
         alpha = (
-            np.stack([e.alpha for e in elems], axis=0)  # type: ignore[arg-type]
+            (
+                np.stack(
+                    [
+                        np.zeros((n_feat, n_feat), dtype=float)
+                        if s is None
+                        else p.elements[s].alpha  # type: ignore[misc]
+                        for s in raw_slots
+                    ],
+                    axis=0,
+                )
+                if n_el > 0
+                else np.zeros((0, n_feat, n_feat), dtype=float)
+            )
             if p.quadraticflag
             else None
         )
@@ -429,6 +543,8 @@ class SNAP(Potential[dict[str, Any]]):
             "beta": self._to_backend(beta),
             "alpha": None if alpha is None else self._to_backend(alpha),
             "chan_map": self._to_backend(chan_map),
+            "active_species": _int_to_backend(active_species),
+            "has_ignored": has_ignored,
             "n_channels": len(p.elements) if p.chemflag else 1,
             "groups_fwd": _convert_groups(t["groups_fwd"]),
             "groups_all": _convert_groups(t["groups_all"]),
@@ -468,6 +584,13 @@ class SNAP(Potential[dict[str, Any]]):
 
         rcut_ij = p.rcutfac * (params["radelem"][si] + params["radelem"][sj])
         inside = view.valid(do("logical_and", view.r < rcut_ij, view.r > 0.0))
+        if params.get("has_ignored", False):
+            act_sp = params["active_species"]
+            inside = do(
+                "logical_and",
+                inside,
+                do("logical_and", act_sp[si], act_sp[sj]),
+            )
         active = active_indices(inside)
         if active is not None:
             src = src[active]
@@ -479,19 +602,28 @@ class SNAP(Potential[dict[str, Any]]):
             vec = view.vectors[active]
             inside = inside[active]
         else:
-            r_safe = do("where", inside, view.r, rcut_ij)
+            rcut_safe = do("where", inside, rcut_ij, p.rmin0 + 1.0)
+            r_safe = do("where", inside, view.r, rcut_safe)
+            rcut_ij = rcut_safe
             vec = view.vectors
         inv_r = 1.0 / r_safe
 
-        # Radial switch function
+        # Radial switch function (LAMMPS sna.cpp: fc=1, dfc=0 for r <= rmin0)
         denom_r = rcut_ij - p.rmin0
         if p.switchflag:
-            arg_s = math.pi * (r_safe - p.rmin0) / denom_r
-            fc = do("where", inside, 0.5 * (do("cos", arg_s) + 1.0), 0.0)
+            in_switch = do("logical_and", inside, r_safe > p.rmin0)
+            r_sw = do("where", in_switch, r_safe, p.rmin0)
+            arg_s = math.pi * (r_sw - p.rmin0) / denom_r
+            fc = do(
+                "where",
+                inside,
+                do("where", in_switch, 0.5 * (do("cos", arg_s) + 1.0), 1.0),
+                0.0,
+            )
             dfc = (
                 do(
                     "where",
-                    inside,
+                    in_switch,
                     -0.5 * (math.pi / denom_r) * do("sin", arg_s),
                     0.0,
                 )
@@ -512,15 +644,19 @@ class SNAP(Potential[dict[str, Any]]):
             wi = wj
             w_ji = w_edge
 
-        # 4D hyperspherical coordinates (a_r, a_i, b_r, b_i)
+        # 4D hyperspherical coordinates (a_r, a_i, b_r, b_i).
+        # Match LAMMPS sna.cpp sign convention for r < rmin0 (theta0 < 0).
         theta0_fac = (p.rfac0 * math.pi) / denom_r
         theta0 = (r_safe - p.rmin0) * theta0_fac
         cos_t0 = do("cos", theta0)
         sin_t0 = do("sin", theta0)
-        sin_over_r = sin_t0 * inv_r
+        sgn = do("where", sin_t0 < 0.0, -1.0, 1.0)
+        cos_s = sgn * cos_t0
+        sin_s = sgn * sin_t0
+        sin_over_r = sin_s * inv_r
 
         x, y, z = vec[:, 0], vec[:, 1], vec[:, 2]
-        a_r = cos_t0
+        a_r = cos_s
         a_i = -z * sin_over_r
         b_r = y * sin_over_r
         b_i = -x * sin_over_r
@@ -724,11 +860,11 @@ class SNAP(Potential[dict[str, Any]]):
         #   a_r = cos(t0)
         #   a_i = -z * sin(t0)/r, b_r = y * sin(t0)/r, b_i = -x * sin(t0)/r
         # Let s = sin(t0)/r, ds/dr = (cos(t0)*theta0_fac - s)/r
-        ds_dr = (cos_t0 * theta0_fac - sin_over_r) * inv_r
+        ds_dr = (cos_s * theta0_fac - sin_over_r) * inv_r
         assert dfc is not None
         dE_dr = (
             dE_dfc * dfc
-            + g_ar * (-sin_t0 * theta0_fac)
+            + g_ar * (-sin_s * theta0_fac)
             + (-g_ai * z + g_br * y - g_bi * x) * ds_dr
         )
         gx = -g_bi * sin_over_r + dE_dr * x * inv_r

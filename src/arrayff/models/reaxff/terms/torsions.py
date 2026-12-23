@@ -14,8 +14,8 @@ from arrayff.core.system import System
 from arrayff.models.reaxff.bond_order import Adjoint, BondState
 from arrayff.models.reaxff.params import GP
 from arrayff.models.reaxff.terms.angles import (
+    _ratio_value_and_slope,
     cos_gradient,
-    ratio_slope,
 )
 
 __all__ = ["torsions"]
@@ -82,8 +82,19 @@ def torsions(
 
     cos_ijk = do("clip", ac / (r_ij * r_jk), -1.0, 1.0)
     cos_jkl = do("clip", -cb / (r_jk * r_kl), -1.0, 1.0)
-    sin_ijk = do("sqrt", 1.0 - cos_ijk * cos_ijk)
-    sin_jkl = do("sqrt", 1.0 - cos_jkl * cos_jkl)
+    s2_ijk = 1.0 - cos_ijk * cos_ijk
+    s2_jkl = 1.0 - cos_jkl * cos_jkl
+    eps_s2 = (
+        1e-12 if "float32" in str(getattr(cos_ijk, "dtype", "")) else 1e-30
+    )
+    pos_ijk = s2_ijk > eps_s2
+    pos_jkl = s2_jkl > eps_s2
+    sin_ijk = do(
+        "where", pos_ijk, do("sqrt", do("where", pos_ijk, s2_ijk, 1.0)), 0.0
+    )
+    sin_jkl = do(
+        "where", pos_jkl, do("sqrt", do("where", pos_jkl, s2_jkl, 1.0)), 0.0
+    )
 
     cross_jk_kl = _cross(d_jk, d_kl)
     triple = _dot(d_ji, cross_jk_kl)
@@ -104,9 +115,14 @@ def torsions(
     delta_k = state.delta_boc[quad_k]
     p_tor2, p_tor3, p_tor4 = gp[GP.p_tor2], gp[GP.p_tor3], gp[GP.p_tor4]
     p_cot2 = gp[GP.p_cot2]
-    exp_tor3 = do("exp", -p_tor3 * (delta_j + delta_k))
-    exp_tor4 = do("exp", p_tor4 * (delta_j + delta_k))
-    f11 = (2.0 + exp_tor3) / (1.0 + exp_tor3 + exp_tor4)
+    delta_jk = delta_j + delta_k
+    f11, d_f11 = _ratio_value_and_slope(
+        -p_tor3 * delta_jk,
+        p_tor4 * delta_jk,
+        -p_tor3,
+        p_tor4,
+        need_slope=adjoint is not None,
+    )
 
     si, sj = species[quad_i], species[quad_j]
     sk, sl = species[quad_k], species[quad_l]
@@ -197,7 +213,7 @@ def torsions(
     )
     g_bo_pi = -g_inner
     g_f11 = -g_inner
-    g_dboc = g_f11 * ratio_slope(exp_tor3, exp_tor4, p_tor3, p_tor4)
+    g_dboc = g_f11 * d_f11
 
     adjoint.scatter("bo", g_boa[0], a)
     adjoint.scatter("bo", g_boa[1], c)

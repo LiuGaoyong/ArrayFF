@@ -104,6 +104,21 @@ class ArrayFFCalculator(Calculator):
         if callable(clear):
             clear()
 
+    def check_state(self, atoms: Any, tol: float = 1e-15) -> list[str]:
+        changes = super().check_state(atoms, tol=tol)
+        if self.atoms is not None and atoms is not None:
+            for key in ("mol-id", "mol_id", "layer", "sublayer"):
+                in_cur = key in atoms.arrays
+                in_old = key in self.atoms.arrays
+                if in_cur != in_old or (
+                    in_cur
+                    and not np.array_equal(
+                        atoms.arrays[key], self.atoms.arrays[key]
+                    )
+                ):
+                    changes.append(key)
+        return changes
+
     def get_stress(self, atoms: Any = None) -> Any:
         """Return a zero Voigt stress vector for non-periodic systems.
 

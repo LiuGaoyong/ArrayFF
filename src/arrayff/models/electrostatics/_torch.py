@@ -111,10 +111,14 @@ class QEqTorch(_ChargeTorch, QEq):
         q_total: float = 0.0,
         *,
         kernel: Any = "shielded",
+        solver: Any = "auto",
         ewald_accuracy: float = 1e-6,
         ewald_cutoff: float = 10.0,
+        pme_threshold: int = 256,
+        pme_grid_spacing: float | None = None,
         shielded_cutoff: float = 20.0,
         charge_response: str = "frozen",
+        ke: float | None = None,
         solver_method: str = "auto",
         skin: float = 0.0,
         builder: str = "auto",
@@ -130,10 +134,14 @@ class QEqTorch(_ChargeTorch, QEq):
             shielding,
             q_total,
             kernel=kernel,
+            solver=solver,
             ewald_accuracy=ewald_accuracy,
             ewald_cutoff=ewald_cutoff,
+            pme_threshold=pme_threshold,
+            pme_grid_spacing=pme_grid_spacing,
             shielded_cutoff=shielded_cutoff,
             charge_response=charge_response,
+            ke=ke,
             solver_method=solver_method,
             skin=skin,
             builder=builder,
@@ -195,6 +203,8 @@ class EEMTorch(_ChargeTorch, EEM):
         solver: Any = "auto",
         ewald_accuracy: float = 1e-6,
         ewald_cutoff: float = 10.0,
+        pme_threshold: int = 256,
+        pme_grid_spacing: float | None = None,
         shielded_cutoff: float = 20.0,
         charge_response: str = "frozen",
         ke: float | None = None,
@@ -216,6 +226,8 @@ class EEMTorch(_ChargeTorch, EEM):
             solver=solver,
             ewald_accuracy=ewald_accuracy,
             ewald_cutoff=ewald_cutoff,
+            pme_threshold=pme_threshold,
+            pme_grid_spacing=pme_grid_spacing,
             shielded_cutoff=shielded_cutoff,
             charge_response=charge_response,
             ke=ke,
@@ -361,29 +373,41 @@ class PQEqTorch(PQEq, TorchPotential):
             backend="torch",
             dtype=dtype,
         )
-        self.elements = sorted({int(z) for z in species})
-        elements = np.asarray(self.elements)
-        mapped = self._map_elements(elements)
-        resolved = self._element_tables(elements)
+        raw_species = np.asarray(sorted({int(z) for z in species}), dtype=int)
+        mapped_species = self._map_elements(raw_species)
+        self.elements = sorted({int(z) for z in mapped_species})
+        elements = np.asarray(self.elements, dtype=int)
+
+        def _preset_col(col: int) -> np.ndarray:
+            missing = [
+                int(z)
+                for z in self.elements
+                if int(z) not in self._preset_table
+            ]
+            if missing:
+                raise KeyError(
+                    f"PQEq (preset={self.preset!r}) has no published "
+                    f"parameters for Z={missing}; pass them explicitly or "
+                    "use preset='universal'."
+                )
+            return np.array(
+                [self._preset_table[int(z)][col] for z in self.elements],
+                dtype=float,
+            )
+
         chi_vals = (
-            resolved["chi"]
-            if chi is None
-            else per_element(chi, elements, "chi")
+            _preset_col(0) if chi is None else per_element(chi, elements, "chi")
         )
         hardness = (
-            resolved["hardness"]
-            if J is None
-            else per_element(J, elements, "J")
+            _preset_col(1) if J is None else per_element(J, elements, "J")
         )
         stiffness = (
-            resolved["spring"]
+            _preset_col(3)
             if spring is None
             else per_element(spring, elements, "K_s")
         )
         radii = (
-            np.array(
-                [self._preset_table[int(z)][2] for z in mapped], dtype=float
-            )
+            _preset_col(2)
             if radius is None
             else per_element(radius, elements, "radius")
         )
@@ -538,7 +562,12 @@ class PQEqTorch(PQEq, TorchPotential):
         # relax() reads the numpy tables; sync them with the parameters.
         self._install()
         system, nbrs, params = PQEq._context(self, atoms)
-        if self.implicit and torch.is_grad_enabled():
+        if (
+            self.implicit
+            and self.training
+            and torch.is_grad_enabled()
+            and getattr(self, "_allow_implicit", True)
+        ):
             params = self._implicit_state(system, nbrs, params)
         return system, nbrs, params
 

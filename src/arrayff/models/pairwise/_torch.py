@@ -78,6 +78,17 @@ class PairwiseTorch(TorchPotential):
         ]
         if missing:
             raise KeyError(f"Missing initial parameters: {missing}")
+        nonpos = [
+            (z, name, initial[z][name])
+            for z in self.elements
+            for name in names
+            if float(initial[z][name]) <= 0.0
+        ]
+        if nonpos:
+            raise ValueError(
+                f"{type(self).__name__} initial parameters must be positive, "
+                f"got {nonpos}"
+            )
         self.raw = nn.ParameterDict(
             {
                 name: nn.Parameter(

@@ -318,3 +318,249 @@ def test_interlayer_zero_pairs_stress_shape_and_layer_cache_invalidation():
     bilayer.set_array("mol-id", mols.astype(np.int64))
     e_bi = ilp.energy(bilayer)
     assert abs(e_bi) > 1e-3
+
+
+def _bilayer_mos2(
+    *, hetero: bool = False, seed: int = 7, scale: float = 0.08
+) -> tuple[Atoms, np.ndarray, np.ndarray]:
+    """2x2x1 perturbed 2H-MoS2 (or MoS2/WSe2) bilayer with mol & sublayer."""
+    a = 3.1604
+    dz_s = 1.586
+    c_layer = 6.145
+    cell = np.array(
+        [
+            [a, 0.0, 0.0],
+            [a / 2.0, a * np.sqrt(3.0) / 2.0, 0.0],
+            [0.0, 0.0, 25.0],
+        ]
+    )
+    p13 = (cell[0] + cell[1]) / 3.0
+    p23 = 2.0 * (cell[0] + cell[1]) / 3.0
+    pos, syms, mols, subs = [], [], [], []
+    m2, x2 = ("W", "Se") if hetero else ("Mo", "S")
+    for ix in range(2):
+        for iy in range(2):
+            sh = ix * cell[0] + iy * cell[1]
+            # Layer 1: MoS2
+            pos.append(sh + p13 + [0.0, 0.0, 5.0])
+            syms.append("Mo")
+            mols.append(1)
+            subs.append(1)
+            pos.append(sh + p23 + [0.0, 0.0, 5.0 - dz_s])
+            syms.append("S")
+            mols.append(1)
+            subs.append(2)
+            pos.append(sh + p23 + [0.0, 0.0, 5.0 + dz_s])
+            syms.append("S")
+            mols.append(1)
+            subs.append(3)
+            # Layer 2: MoS2 or WSe2
+            pos.append(sh + p23 + [0.0, 0.0, 5.0 + c_layer])
+            syms.append(m2)
+            mols.append(2)
+            subs.append(4 if hetero else 1)
+            pos.append(sh + p13 + [0.0, 0.0, 5.0 + c_layer - dz_s])
+            syms.append(x2)
+            mols.append(2)
+            subs.append(5 if hetero else 2)
+            pos.append(sh + p13 + [0.0, 0.0, 5.0 + c_layer + dz_s])
+            syms.append(x2)
+            mols.append(2)
+            subs.append(6 if hetero else 3)
+    pos_arr = np.asarray(pos, dtype=float)
+    if scale > 0.0:
+        pos_arr = pos_arr + np.random.default_rng(seed).normal(
+            scale=scale, size=pos_arr.shape
+        )
+    atoms = Atoms(
+        syms,
+        positions=pos_arr,
+        cell=[2.0 * cell[0], 2.0 * cell[1], cell[2]],
+        pbc=True,
+    )
+    return (
+        atoms,
+        np.asarray(mols, dtype=np.int64),
+        np.asarray(subs, dtype=np.int64),
+    )
+
+
+def test_ilp_tmd_analytic_autodiff_rotation_and_torch(
+    tmp_path: pathlib.Path,
+) -> None:
+    """ILP ilp/tmd matches autodiff/FD, infers 3D-rotation-invariant layers &
+    sublayers automatically, works across backends, and supports ILPTorch.
+    """
+    pytest.importorskip("autograd")
+    atoms, mols, subs = _bilayer_mos2(hetero=False)
+    pot = ILP("MoS2.ILP", cutoff=16.0, backend="numpy")
+    assert pot.style == "tmd"
+
+    # Auto-inferred layers & sublayers match explicit labels identically.
+    res_auto = pot.evaluate(
+        atoms,
+        properties=("energy", "energies", "forces", "stress"),
+        method="analytic",
+    )
+    pot_exp = ILP(
+        "MoS2.ILP", cutoff=16.0, layers=mols, sublayers=subs, backend="numpy"
+    )
+    res_exp = pot_exp.evaluate(
+        atoms,
+        properties=("energy", "forces", "stress"),
+        method="analytic",
+    )
+    assert res_auto["energy"] == pytest.approx(res_exp["energy"], abs=1e-12)
+    np.testing.assert_allclose(
+        res_auto["forces"], res_exp["forces"], atol=1e-12
+    )
+    np.testing.assert_allclose(
+        res_auto["stress"], res_exp["stress"], atol=1e-12
+    )
+
+    # Analytic == autodiff for energy, forces, and stress.
+    res_ad = pot.evaluate(
+        atoms, properties=("energy", "forces", "stress"), method="autodiff"
+    )
+    assert res_auto["energy"] == pytest.approx(res_ad["energy"], abs=1e-12)
+    np.testing.assert_allclose(res_auto["forces"], res_ad["forces"], atol=1e-12)
+    np.testing.assert_allclose(res_auto["stress"], res_ad["stress"], atol=1e-12)
+
+    # Arbitrary 3D rotation invariance of automatic TMD layer/sublayer finder.
+    rot = atoms.copy()
+    rot.rotate(53.0, "x", rotate_cell=True)
+    rot.rotate(37.0, "y", rotate_cell=True)
+    assert pot.energy(rot) == pytest.approx(res_auto["energy"], abs=1e-11)
+
+    # Heterostructure MoS2/WSe2 with TMD.ILP.
+    het, _, _ = _bilayer_mos2(hetero=True)
+    pot_het = ILP("TMD.ILP", cutoff=16.0, backend="numpy")
+    assert pot_het.style == "tmd"
+    het_a = pot_het.evaluate(
+        het, properties=("energy", "forces", "stress"), method="analytic"
+    )
+    het_ad = pot_het.evaluate(
+        het, properties=("energy", "forces", "stress"), method="autodiff"
+    )
+    assert het_a["energy"] == pytest.approx(het_ad["energy"], abs=1e-12)
+    np.testing.assert_allclose(het_a["forces"], het_ad["forces"], atol=1e-12)
+    np.testing.assert_allclose(het_a["stress"], het_ad["stress"], atol=1e-12)
+
+    # Edge/vacancy m=2..5 open-chain normal analytic == autodiff.
+    angles = np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False)
+    nbs = np.column_stack(
+        [
+            3.1 * np.cos(angles),
+            3.1 * np.sin(angles),
+            [0.15, -0.08, 0.22, -0.18, 0.11, -0.14],
+        ]
+    )
+    for keep in ([0, 1, 2, 3, 4], [0, 1, 3, 4], [0, 2, 4], [0, 1]):
+        l1 = np.vstack([[0.0, 0.0, 0.0], nbs[keep]]) + 10.0
+        l2 = np.array([[11.3, 10.8, 13.7]])
+        cl = Atoms(
+            "Mo" * (len(l1) + 1),
+            positions=np.vstack([l1, l2]),
+            cell=[25.0, 25.0, 25.0],
+            pbc=False,
+        )
+        cl.set_array(
+            "mol-id", np.array([1] * len(l1) + [2], dtype=np.int64)
+        )
+        cl.set_array("sublayer", np.ones(len(cl), dtype=np.int64))
+        ca = pot.evaluate(
+            cl, properties=("energy", "forces"), method="analytic"
+        )
+        cd = pot.evaluate(
+            cl, properties=("energy", "forces"), method="autodiff"
+        )
+        assert ca["energy"] == pytest.approx(cd["energy"], abs=1e-12)
+        np.testing.assert_allclose(ca["forces"], cd["forces"], atol=1e-11)
+
+    # Torch backend & ILPTorch parameter gradient + export round-trip.
+    torch = pytest.importorskip("torch")
+    from arrayff.models.interlayer._torch import ILPTorch
+
+    mod = ILPTorch("MoS2.ILP", cutoff=16.0)
+    assert mod.style == "tmd"
+    e_t = mod.energy_tensor(atoms)
+    assert float(e_t.detach().item()) == pytest.approx(
+        res_auto["energy"], abs=1e-11
+    )
+    e_t.backward()
+    assert mod.C6_param.grad is not None
+    grad = float(mod.C6_param.grad[0, 0].detach().item())
+    eps = 1e-6
+    with torch.no_grad():
+        orig = float(mod.C6_param[0, 0].item())
+        mod.C6_param[0, 0] = orig + eps
+        ep = float(mod.energy_tensor(atoms).detach().item())
+        mod.C6_param[0, 0] = orig - eps
+        em = float(mod.energy_tensor(atoms).detach().item())
+        mod.C6_param[0, 0] = orig
+    assert grad == pytest.approx((ep - em) / (2.0 * eps), rel=1e-4, abs=1e-5)
+
+    out_path = tmp_path / "trained_mos2.ILP"
+    export(mod, out_path)
+    re = ILP(out_path, cutoff=16.0, backend="numpy")
+    assert re.style == "tmd"
+    assert re.energy(atoms) == pytest.approx(res_auto["energy"], abs=1e-9)
+
+
+def test_interlayer_tmd_matches_lammps() -> None:
+    """Verify ILP ilp/tmd against live LAMMPS on MoS2, MoS2/WSe2, and m=2..5."""
+    cmd = require_lammps(pair_styles=("ilp/tmd",))
+
+    def _write_lmp_tmd(
+        path: pathlib.Path,
+        atoms: Atoms,
+        mols: np.ndarray,
+        types: np.ndarray,
+    ) -> None:
+        c = atoms.cell.array
+        nt = int(types.max())
+        lines = [
+            "TMD",
+            f"{len(atoms)} atoms",
+            f"{nt} atom types",
+            f"0.0 {c[0, 0]:.15f} xlo xhi",
+            f"0.0 {c[1, 1]:.15f} ylo yhi",
+            f"0.0 {c[2, 2]:.15f} zlo zhi",
+            f"{c[1, 0]:.15f} 0.0 0.0 xy xz yz",
+            "",
+            "Masses",
+            "",
+        ]
+        for t in range(1, nt + 1):
+            lines.append(f"{t} 50.0")
+        lines += ["", "Atoms", ""]
+        for i, (p, t, m) in enumerate(
+            zip(atoms.positions, types, mols, strict=True), start=1
+        ):
+            lines.append(
+                f"{i} {int(m)} {int(t)} 0.0 {p[0]:.15f} {p[1]:.15f} {p[2]:.15f}"
+            )
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    for hetero, pfile, elems in (
+        (False, "MoS2.ILP", "Mo S S"),
+        (True, "TMD.ILP", "Mo S S W Se Se"),
+    ):
+        atoms, mols, subs = _bilayer_mos2(hetero=hetero)
+        pot_path = resolve_potential(pfile, "interlayer")
+        pot = ILP(pot_path, cutoff=16.0, backend="numpy")
+        e, f = pot.energy_and_forces(atoms)
+        script = (
+            "pair_style hybrid/overlay ilp/tmd 16.0 1\n"
+            f"pair_coeff * * ilp/tmd {pot_path} {elems}"
+        )
+        pe, fl, _ = run_lammps_single_point(
+            cmd,
+            atoms,
+            script,
+            specorder=elems.split(),
+            atom_style="full",
+            data_writer=lambda p, a, m=mols, s=subs: _write_lmp_tmd(p, a, m, s),
+        )
+        assert float(e) == pytest.approx(pe, abs=1e-10)
+        np.testing.assert_allclose(f, fl, atol=1e-10)

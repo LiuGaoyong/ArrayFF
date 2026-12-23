@@ -72,8 +72,13 @@ def _get_ray_actor_error_cls() -> type[BaseException]:
 
 
 def _unwrap_ray_arg(val: Any) -> Any:
-    if isinstance(val, BroadcastHandle) and val.kind == "ray":
-        return val.raw_ref
+    if isinstance(val, BroadcastHandle):
+        if val.kind == "ray":
+            if val.released or val.raw_ref is None:
+                raise RuntimeError("BroadcastHandle has been released.")
+            return val.raw_ref
+        if val.kind == "inline":
+            return val.resolve()
     return val
 
 
@@ -597,9 +602,24 @@ class RayWorkerPool:
         self._specs_ref = (
             ray.put(self._cache_specs) if worker_factory is not None else None
         )
-        self._actors: list[Any] = [
-            self._spawn_actor(i) for i in range(self._size)
-        ]
+        self._actors: list[Any] = []
+        try:
+            for i in range(self._size):
+                self._actors.append(self._spawn_actor(i))
+        except BaseException:
+            for actor in self._actors:
+                try:
+                    ray.kill(actor, no_restart=True)
+                except Exception:
+                    pass
+            self._actors.clear()
+            self._factory_ref = None
+            self._specs_ref = None
+            if self._owns_ray:
+                if ray.is_initialized():
+                    ray.shutdown()
+                self._owns_ray = False
+            raise
         self._generations: list[int] = [0] * self._size
         self._sched = _SlotScheduler(self._size, self._max_per_worker)
         self._mirrors = self._sched.mirrors
@@ -666,7 +686,7 @@ class RayWorkerPool:
         actor_cls = _get_hosted_actor_cls(ray)
         opts: dict[str, Any] = {
             "num_cpus": self._cpus_per_worker,
-            "max_concurrency": self._max_per_worker,
+            "max_concurrency": 1,
         }
         if self._gpus_per_worker > 0.0:
             opts["num_gpus"] = self._gpus_per_worker
@@ -854,7 +874,7 @@ class RayWorkerPool:
         except actor_err_cls:
             self._respawn(slot, expected_gen=gen)
             raise
-        except Exception:
+        except BaseException:
             if updates and gen == self._generations[slot]:
                 self._sched.discard_updates(slot, updates)
             raise
@@ -868,6 +888,22 @@ class RayWorkerPool:
         self._closed = True
         ray = require_ray()
         self._pending.clear()
+        if getattr(self, "_hosted_mode", False) and self._actors:
+            close_refs = []
+            for actor in self._actors:
+                try:
+                    close_refs.append(actor._close_worker.remote())
+                except Exception:
+                    pass
+            if close_refs:
+                try:
+                    ray.wait(
+                        close_refs,
+                        num_returns=len(close_refs),
+                        timeout=2.0,
+                    )
+                except Exception:
+                    pass
         for actor in self._actors:
             try:
                 ray.kill(actor, no_restart=True)
@@ -1056,7 +1092,7 @@ class RayActorPool:
         except actor_err_cls:
             self._respawn(slot, expected_gen=gen)
             raise
-        except Exception:
+        except BaseException:
             if updates and gen == self._generations[slot]:
                 self._sched.discard_updates(slot, updates)
             raise
@@ -1070,6 +1106,22 @@ class RayActorPool:
         self._closed = True
         ray = require_ray()
         self._pending.clear()
+        if getattr(self, "_hosted_mode", False) and self._actors:
+            close_refs = []
+            for actor in self._actors:
+                try:
+                    close_refs.append(actor._close_worker.remote())
+                except Exception:
+                    pass
+            if close_refs:
+                try:
+                    ray.wait(
+                        close_refs,
+                        num_returns=len(close_refs),
+                        timeout=2.0,
+                    )
+                except Exception:
+                    pass
         for actor in self._actors:
             try:
                 ray.kill(actor, no_restart=True)

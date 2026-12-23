@@ -120,12 +120,25 @@ def write_vashishta(
         "# el1 el2 el3 H eta Zi Zj lambda1 D lambda4 W rc B gamma r0 C cos0",
     ]
     for item in params.entries.values():
+        vals = (
+            item.H,
+            item.eta,
+            item.Zi,
+            item.Zj,
+            item.lambda1,
+            item.D,
+            item.lambda4,
+            item.W,
+            item.rc,
+            item.B,
+            item.gamma,
+            item.r0,
+            item.C,
+            item.cos0,
+        )
         lines.append(
             f"{item.el1} {item.el2} {item.el3} "
-            f"{item.H:.12g} {item.eta:.12g} {item.Zi:.12g} {item.Zj:.12g} "
-            f"{item.lambda1:.12g} {item.D:.12g} {item.lambda4:.12g} "
-            f"{item.W:.12g} {item.rc:.12g} {item.B:.12g} {item.gamma:.12g} "
-            f"{item.r0:.12g} {item.C:.12g} {item.cos0:.12g}"
+            + " ".join(repr(float(v)) for v in vals)
         )
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target

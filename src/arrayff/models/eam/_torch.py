@@ -76,18 +76,18 @@ def _solve_tridiag4(rhs: torch.Tensor) -> torch.Tensor:
     n = rhs.shape[-1]
     if n == 0:
         return rhs
-    if n <= 256:
+    if n <= max(256, _KERNEL_HALF):
         inv = _tridiag4_inverse(n, rhs.dtype, rhs.device)
         return rhs @ inv.transpose(-1, -2)
 
     # Odd reflection across -1 and n enforces Dirichlet zero boundary
     # conditions at indices -1 and n, matching the finite tridiagonal matrix.
-    # For n > 256 we always have n > _KERNEL_HALF, so k == _KERNEL_HALF - 1
-    # gives [left (k), 0, rhs, 0, right (k)] with _KERNEL_HALF entries on each
-    # side.
+    # For n > max(256, _KERNEL_HALF) we have k = _KERNEL_HALF - 1 < n, so
+    # [-rhs[k-1], ..., -rhs[0], 0, rhs[0], ..., rhs[n-1], 0, -rhs[n-1], ...,
+    # -rhs[n-k]] provides _KERNEL_HALF odd-reflected entries on each side.
     k = _KERNEL_HALF - 1
-    left = -torch.flip(rhs[..., 1 : k + 1], dims=(-1,))
-    right = -torch.flip(rhs[..., n - k - 1 : n - 1], dims=(-1,))
+    left = -torch.flip(rhs[..., :k], dims=(-1,))
+    right = -torch.flip(rhs[..., n - k : n], dims=(-1,))
     zeros = torch.zeros(
         (*rhs.shape[:-1], 1), dtype=rhs.dtype, device=rhs.device
     )
@@ -155,6 +155,8 @@ class EAMTorch(EAM, TorchPotential):
     """
 
     _cutoff_mask: torch.Tensor
+    _density_end: torch.Tensor
+    _rphi_end: torch.Tensor
 
     def __init__(
         self,
@@ -216,11 +218,23 @@ class EAMTorch(EAM, TorchPotential):
         self.rphi_param = nn.Parameter(
             torch.as_tensor(np.array(self.table.rphi, dtype=float), dtype=dtype)
         )
-        # Keep the last grid point of density and rphi at zero at the cutoff.
+        # Pin the last grid point of density and rphi to its initial endpoint
+        # value (0.0 when training from scratch; preserves nonzero endpoints in
+        # tabulated files such as AlCu/AlO/CoAl).
         end_mask = np.ones(self.table.nr, dtype=float)
         end_mask[-1] = 0.0
         self.register_buffer(
             "_cutoff_mask", torch.as_tensor(end_mask, dtype=dtype)
+        )
+        den_end = np.array(self.table.density[..., -1:], dtype=float)
+        rphi_init = np.array(self.table.rphi, dtype=float)
+        rphi_sym_init = 0.5 * (rphi_init + np.swapaxes(rphi_init, 0, 1))
+        rphi_end = np.array(rphi_sym_init[..., -1:], dtype=float)
+        self.register_buffer(
+            "_density_end", torch.as_tensor(den_end, dtype=dtype)
+        )
+        self.register_buffer(
+            "_rphi_end", torch.as_tensor(rphi_end, dtype=dtype)
         )
         self._init_placement(dtype, device)
 
@@ -229,11 +243,15 @@ class EAMTorch(EAM, TorchPotential):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         embedded = self.embedded_param
         if self.table.is_fs:
-            density = self.density_param * self._cutoff_mask[None, None, :]
+            mask_d = self._cutoff_mask[None, None, :]
         else:
-            density = self.density_param * self._cutoff_mask[None, :]
+            mask_d = self._cutoff_mask[None, :]
+        density = self.density_param * mask_d + self._density_end * (
+            1.0 - mask_d
+        )
+        mask_r = self._cutoff_mask[None, None, :]
         rphi_sym = 0.5 * (self.rphi_param + self.rphi_param.transpose(0, 1))
-        rphi = rphi_sym * self._cutoff_mask[None, None, :]
+        rphi = rphi_sym * mask_r + self._rphi_end * (1.0 - mask_r)
         return embedded, density, rphi
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:

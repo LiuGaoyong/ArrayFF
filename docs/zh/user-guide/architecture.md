@@ -30,7 +30,7 @@ flowchart TB
 | `torch` + `autoray`（或指定 `device="cuda"`/`"mps"`） | `torch` | `True`（对 `_auto_jit=True` 模型） |
 | 仅核心强制依赖（`numpy`） | `numpy` | `False`（即时执行） |
 
-24 个内置注册势中有 22 个默认 `_auto_jit=True`（`PQEq`、`NequIP` 与 `ExternalASEPotential` 为 `_auto_jit=False`）。对于一次性短脚本或常驻多进程 Worker 池中结构尺寸频繁变化的筛选任务，建议显式传入 `backend="numpy"` 以消除首次 JIT 编译延迟。
+26 个内置注册势规格中有 23 个默认 `_auto_jit=True`（`PQEq`、`NequIP`、`hybrid` 与 `ExternalASEPotential` 为 `_auto_jit=False`）。对于一次性短脚本或常驻多进程 Worker 池中结构尺寸频繁变化的筛选任务，建议显式传入 `backend="numpy"` 以消除首次 JIT 编译延迟。
 
 ## 求导模式与 `jit=True` 编译支持
 
@@ -49,7 +49,7 @@ flowchart TB
 
 ### 分桶边表填充（`pads_pairs=True`）
 
-编译后内核按数组形状缓存。对势与短程多体势（`pads_pairs=True`：`LennardJones`、`LJ93`、`Morse`、`Buckingham`、`ZBL`、`EMT`、`EAM`、`ADP`、`SNAP`、无三体项的 `UF2`/`UF3` 以及 `DFTD3`）将边表填充至分桶长度并附加掩码，使 MD 中 Verlet 重建通常可复用同一份编译内核；`MEAM`、`ReaxFF`、三体 `UF3`、`SW`、`Tersoff`、`Vashishta` 在原子对/三体数量变化时仍会重编译。
+编译后内核按数组形状缓存。对势与短程多体势（`pads_pairs=True`：`LennardJones`、`LJ93`、`Morse`、`Buckingham`、`ZBL`、`TabulatedPair`、`EMT`、`EAM`、`ADP`、`SNAP`、无三体项的 `UF2`/`UF3` 以及 `DFTD3`）将边表填充至分桶长度并附加掩码，使 MD 中 Verlet 重建通常可复用同一份编译内核；`MEAM`、`ReaxFF`、三体 `UF3`、`SW`、`Tersoff`、`Vashishta` 在原子对/三体数量变化时仍会重编译。
 
 ## Verlet 近邻缓存（`NeighborCache`）核心不变量
 

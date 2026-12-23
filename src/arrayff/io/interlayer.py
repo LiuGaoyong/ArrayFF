@@ -147,6 +147,10 @@ def read_kc(path: str | pathlib.Path) -> KCParameters:
     )
 
 
+def _fmt(v: float) -> str:
+    return repr(float(v))
+
+
 def write_kc(
     params: KCParameters,
     path: str | pathlib.Path,
@@ -157,14 +161,22 @@ def write_kc(
     target = pathlib.Path(path)
     lines = [f"# {comment}"]
     for item in params.entries.values():
-        row = (
-            f"{item.el1} {item.el2} {item.z0:.12g} {item.C0:.12g} "
-            f"{item.C2:.12g} {item.C4:.12g} {item.C:.12g} {item.delta:.12g} "
-            f"{item.lam:.12g} {item.A:.12g} {item.S:.12g}"
-        )
+        vals = [
+            item.z0,
+            item.C0,
+            item.C2,
+            item.C4,
+            item.C,
+            item.delta,
+            item.lam,
+            item.A,
+            item.S,
+        ]
         if params.has_rcut:
-            row += f" {item.rcut:.12g}"
-        lines.append(row)
+            vals.append(item.rcut)
+        lines.append(
+            f"{item.el1} {item.el2} " + " ".join(_fmt(v) for v in vals)
+        )
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target
 
@@ -215,11 +227,21 @@ def write_ilp(
     target = pathlib.Path(path)
     lines = [f"# {comment}"]
     for item in params.entries.values():
+        vals = (
+            item.beta,
+            item.alpha,
+            item.delta,
+            item.epsilon,
+            item.C,
+            item.d,
+            item.sR,
+            item.reff,
+            item.C6,
+            item.S,
+            item.rcut,
+        )
         lines.append(
-            f"{item.el1} {item.el2} {item.beta:.12g} {item.alpha:.12g} "
-            f"{item.delta:.12g} {item.epsilon:.12g} {item.C:.12g} "
-            f"{item.d:.12g} {item.sR:.12g} {item.reff:.12g} {item.C6:.12g} "
-            f"{item.S:.12g} {item.rcut:.12g}"
+            f"{item.el1} {item.el2} " + " ".join(_fmt(v) for v in vals)
         )
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target

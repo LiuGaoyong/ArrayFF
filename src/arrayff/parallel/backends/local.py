@@ -8,9 +8,12 @@ import multiprocessing.connection as mp_conn
 import os
 import pickle
 import selectors
+import socket
+import struct
 import sys
 import tempfile
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import TracebackType
 from typing import Any, Self
@@ -121,7 +124,7 @@ def _is_non_object_ndarray(value: Any) -> bool:
     ndarray = getattr(np_mod, "ndarray", None)
     if ndarray is None or not isinstance(value, ndarray):
         return False
-    return not bool(value.dtype.hasobject)
+    return not bool(value.dtype.hasobject) and value.dtype.names is None
 
 
 def _is_non_object_ndarray_dict(value: Any) -> bool:
@@ -850,6 +853,143 @@ class SerialWorkerPool:
                 pass
 
 
+_HEADER_STRUCT = struct.Struct("!Q")
+_SOCK_BUF_BYTES = 262_144
+_USE_POSIX_FRAMING = sys.platform != "win32"
+
+
+def _tune_socket_buffers(fd: int) -> None:
+    """Enlarge AF_UNIX socketpair buffers to reduce backpressure syscalls."""
+    if not _USE_POSIX_FRAMING:
+        return
+    try:
+        sock = socket.fromfd(fd, socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError:
+        return
+    try:
+        for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, opt, _SOCK_BUF_BYTES)
+            except OSError:
+                pass
+    finally:
+        sock.close()
+
+
+def _read_exact_fd(fd: int, n: int) -> bytes | None:
+    """Read exactly ``n`` bytes from blocking ``fd``; ``None`` on clean EOF."""
+    buf = bytearray(n)
+    mv = memoryview(buf)
+    pos = 0
+    while pos < n:
+        try:
+            chunk = os.read(fd, n - pos)
+        except InterruptedError:
+            continue
+        if not chunk:
+            if pos == 0:
+                return None
+            raise EOFError("Truncated frame on LocalWorkerPool pipe.")
+        end = pos + len(chunk)
+        mv[pos:end] = chunk
+        pos = end
+    return bytes(buf)
+
+
+def _read_frame_fd(fd: int) -> bytes | None:
+    """Read one 8-byte length-prefixed frame from blocking ``fd``."""
+    hdr = _read_exact_fd(fd, 8)
+    if hdr is None:
+        return None
+    length = _HEADER_STRUCT.unpack(hdr)[0]
+    if length == 0:
+        return b""
+    body = _read_exact_fd(fd, length)
+    if body is None:
+        raise EOFError("Truncated frame body on LocalWorkerPool pipe.")
+    return body
+
+
+def _write_frame_fd(fd: int, payload: bytes) -> None:
+    """Write one 8-byte length-prefixed frame to blocking ``fd``."""
+    packet = _HEADER_STRUCT.pack(len(payload)) + payload
+    mv = memoryview(packet)
+    pos = 0
+    total = len(packet)
+    while pos < total:
+        try:
+            written = os.write(fd, mv[pos:])
+        except InterruptedError:
+            continue
+        if written <= 0:
+            raise BrokenPipeError("LocalWorkerPool pipe closed during write.")
+        pos += written
+
+
+class _InboundFrameDecoder:
+    """Incremental non-blocking 8-byte length-prefixed frame decoder."""
+
+    __slots__ = ("_body", "_body_len", "_body_pos", "_hdr", "_hdr_pos")
+
+    def __init__(self) -> None:
+        self._hdr = bytearray(8)
+        self._hdr_pos = 0
+        self._body: bytearray | None = None
+        self._body_pos = 0
+        self._body_len = 0
+
+    def reset(self) -> None:
+        self._hdr_pos = 0
+        self._body = None
+        self._body_pos = 0
+        self._body_len = 0
+
+    def feed_fd(self, fd: int) -> tuple[list[bytes], bool]:
+        """Drain all currently available bytes from non-blocking ``fd``."""
+        frames: list[bytes] = []
+        while True:
+            if self._body is None:
+                need = 8 - self._hdr_pos
+                try:
+                    chunk = os.read(fd, need)
+                except BlockingIOError:
+                    return frames, False
+                except InterruptedError:
+                    continue
+                if not chunk:
+                    return frames, True
+                end = self._hdr_pos + len(chunk)
+                self._hdr[self._hdr_pos : end] = chunk
+                self._hdr_pos = end
+                if self._hdr_pos < 8:
+                    continue
+                self._body_len = _HEADER_STRUCT.unpack(self._hdr)[0]
+                self._hdr_pos = 0
+                if self._body_len == 0:
+                    frames.append(b"")
+                    continue
+                self._body = bytearray(self._body_len)
+                self._body_pos = 0
+            else:
+                need = self._body_len - self._body_pos
+                try:
+                    chunk = os.read(fd, need)
+                except BlockingIOError:
+                    return frames, False
+                except InterruptedError:
+                    continue
+                if not chunk:
+                    return frames, True
+                end = self._body_pos + len(chunk)
+                self._body[self._body_pos : end] = chunk
+                self._body_pos = end
+                if self._body_pos == self._body_len:
+                    frames.append(bytes(self._body))
+                    self._body = None
+                    self._body_pos = 0
+                    self._body_len = 0
+
+
 def _local_pool_worker_main(
     slot: int,
     conn: Any,
@@ -896,11 +1036,19 @@ def _local_pool_worker_main(
         conn.close()
         return
 
+    fd = conn.fileno() if _USE_POSIX_FRAMING else -1
+    if _USE_POSIX_FRAMING:
+        _tune_socket_buffers(fd)
+
     method_cache: dict[str, Callable[..., Any]] = {}
     try:
         while True:
             try:
-                raw_msg = conn.recv_bytes()
+                raw_msg = (
+                    _read_frame_fd(fd)
+                    if _USE_POSIX_FRAMING
+                    else conn.recv_bytes()
+                )
             except (EOFError, OSError):
                 break
             if not raw_msg:
@@ -920,19 +1068,22 @@ def _local_pool_worker_main(
                     bound = getattr(worker, method)
                     method_cache[method] = bound
                 result = bound(*r_args, **r_kwargs)
-                conn.send_bytes(
-                    pickle.dumps(
-                        (call_id, True, result),
-                        protocol=pickle.HIGHEST_PROTOCOL,
-                    )
+                resp = pickle.dumps(
+                    (call_id, True, result),
+                    protocol=pickle.HIGHEST_PROTOCOL,
                 )
             except Exception as exc:
-                conn.send_bytes(
-                    pickle.dumps(
-                        (call_id, False, exc),
-                        protocol=pickle.HIGHEST_PROTOCOL,
-                    )
+                resp = pickle.dumps(
+                    (call_id, False, exc),
+                    protocol=pickle.HIGHEST_PROTOCOL,
                 )
+            try:
+                if _USE_POSIX_FRAMING:
+                    _write_frame_fd(fd, resp)
+                else:
+                    conn.send_bytes(resp)
+            except (BrokenPipeError, EOFError, OSError):
+                break
     finally:
         close_fn = getattr(worker, "close", None)
         if callable(close_fn):
@@ -985,7 +1136,15 @@ class LocalWorkerPool:
         # Keep compatibility aliases pointing to scheduler structures.
         self._mirrors = self._sched.mirrors
         self._selector: selectors.BaseSelector | None = None
-        if sys.platform != "win32":
+        self._use_posix_framing = _USE_POSIX_FRAMING
+        self._out_queues: list[deque[memoryview]] = [
+            deque() for _ in range(self._size)
+        ]
+        self._inbound: list[_InboundFrameDecoder] = [
+            _InboundFrameDecoder() for _ in range(self._size)
+        ]
+        self._slot_events: list[int] = [0] * self._size
+        if self._use_posix_framing:
             self._selector = selectors.DefaultSelector()
         # call_id -> (slot, gen, meta, cache_updates)
         self._pending: dict[int, tuple[int, int, Any, list[_CacheUpdate]]] = {}
@@ -1045,14 +1204,26 @@ class LocalWorkerPool:
             return
         try:
             sel.register(conn, selectors.EVENT_READ, ("conn", slot))
+            self._slot_events[slot] = selectors.EVENT_READ
         except (KeyError, ValueError, OSError):
-            pass
+            self._slot_events[slot] = 0
         sentinel = getattr(proc, "sentinel", None)
         if sentinel is not None:
             try:
                 sel.register(sentinel, selectors.EVENT_READ, ("proc", slot))
             except (KeyError, ValueError, OSError):
                 pass
+
+    def _set_conn_events(self, slot: int, events: int) -> None:
+        sel = self._selector
+        conn = self._conns[slot]
+        if sel is None or conn is None or self._slot_events[slot] == events:
+            return
+        try:
+            sel.modify(conn, events, ("conn", slot))
+            self._slot_events[slot] = events
+        except (KeyError, ValueError, OSError):
+            pass
 
     def _unregister_slot_selector(self, proc: Any, conn: Any) -> None:
         sel = self._selector
@@ -1157,6 +1328,13 @@ class LocalWorkerPool:
                             )
                         self._procs[slot] = proc
                         self._conns[slot] = parent_conn
+                        self._out_queues[slot].clear()
+                        self._inbound[slot].reset()
+                        self._slot_events[slot] = 0
+                        if self._use_posix_framing:
+                            fd = parent_conn.fileno()
+                            _tune_socket_buffers(fd)
+                            os.set_blocking(fd, False)
                         self._sched.reset_slot(slot)
                         self._register_slot_selector(slot, proc, parent_conn)
                     else:
@@ -1189,9 +1367,12 @@ class LocalWorkerPool:
         proc = self._procs[slot]
         self._conns[slot] = None
         self._procs[slot] = None
+        self._out_queues[slot].clear()
+        self._inbound[slot].reset()
+        self._slot_events[slot] = 0
         self._unregister_slot_selector(proc, conn)
         if conn is not None:
-            if graceful:
+            if graceful and not self._use_posix_framing:
                 try:
                     conn.send_bytes(b"")
                 except Exception:
@@ -1230,6 +1411,131 @@ class LocalWorkerPool:
             self._spawn_slot(slot)
         return failed
 
+    def _flush_slot_writes(self, slot: int) -> bool:
+        """Non-blocking flush of queued outbound frames for ``slot``."""
+        conn = self._conns[slot]
+        if conn is None:
+            return False
+        queue = self._out_queues[slot]
+        if not queue:
+            self._set_conn_events(slot, selectors.EVENT_READ)
+            return True
+        fd = conn.fileno()
+        while queue:
+            view = queue[0]
+            try:
+                written = os.write(fd, view)
+            except BlockingIOError:
+                self._set_conn_events(
+                    slot, selectors.EVENT_READ | selectors.EVENT_WRITE
+                )
+                return True
+            except InterruptedError:
+                continue
+            except TimeoutError:
+                raise
+            except (BrokenPipeError, OSError):
+                return False
+            if written <= 0:
+                return False
+            if written < len(view):
+                queue[0] = view[written:]
+            else:
+                queue.popleft()
+        self._set_conn_events(slot, selectors.EVENT_READ)
+        return True
+
+    def _enqueue_slot_frame(self, slot: int, frame: bytes) -> bool:
+        packet = _HEADER_STRUCT.pack(len(frame)) + frame
+        self._out_queues[slot].append(memoryview(packet))
+        return self._flush_slot_writes(slot)
+
+    def _process_decoded_frame(
+        self,
+        raw: bytes,
+        out: list[tuple[Any, Any, BaseException | None]],
+        limit: int,
+    ) -> None:
+        call_id, ok, payload = pickle.loads(raw)
+        entry = self._pending.pop(call_id, None)
+        if entry is None:
+            return
+        e_slot, e_gen, meta, updates = entry
+        if e_gen == self._generations[e_slot]:
+            self._sched.release(e_slot)
+        if ok:
+            if updates and e_gen == self._generations[e_slot]:
+                self._sched.commit_updates(e_slot, updates)
+            item: tuple[Any, Any, BaseException | None] = (payload, meta, None)
+        else:
+            if updates and e_gen == self._generations[e_slot]:
+                self._sched.discard_updates(e_slot, updates)
+            item = (None, meta, payload)
+        if len(out) < limit:
+            out.append(item)
+        else:
+            self._buffered.append(item)
+
+    def _drain_slot_read_posix(
+        self,
+        slot: int,
+        crashed: set[int],
+        out: list[tuple[Any, Any, BaseException | None]],
+        limit: int,
+    ) -> None:
+        if slot in crashed:
+            return
+        conn = self._conns[slot]
+        if conn is None:
+            return
+        try:
+            frames, eof = self._inbound[slot].feed_fd(conn.fileno())
+        except TimeoutError:
+            raise
+        except (EOFError, OSError):
+            frames, eof = [], True
+        for raw in frames:
+            if raw:
+                self._process_decoded_frame(raw, out, limit)
+        if eof:
+            proc = self._procs[slot]
+            code = None if proc is None else proc.exitcode
+            crashed.add(slot)
+            failed = self._handle_slot_crash(
+                slot,
+                f"LocalWorkerPool slot {slot} pipe closed (exitcode={code}).",
+            )
+            for item in failed:
+                if len(out) < limit:
+                    out.append(item)
+                else:
+                    self._buffered.append(item)
+
+    def _drain_ready_nonblocking(self) -> None:
+        """Pump ready reads/writes during backpressured POSIX submit bursts."""
+        sel = self._selector
+        if sel is None:
+            return
+        events = sel.select(timeout=0.0)
+        if not events:
+            return
+        crashed: set[int] = set()
+        for key, mask in events:
+            kind, slot = key.data
+            if kind == "conn" and (mask & selectors.EVENT_WRITE):
+                if slot not in crashed and not self._flush_slot_writes(slot):
+                    crashed.add(slot)
+                    self._buffered.extend(
+                        self._handle_slot_crash(
+                            slot,
+                            f"LocalWorkerPool slot {slot} write pipe closed.",
+                        )
+                    )
+        for key, mask in events:
+            kind, slot = key.data
+            if kind == "conn" and (mask & selectors.EVENT_READ):
+                self._drain_slot_read_posix(slot, crashed, self._buffered, 0)
+
     def submit(
         self,
         method: str,
@@ -1264,31 +1570,68 @@ class LocalWorkerPool:
             (cid, method, call_args, call_kwargs, eff_keys),
             protocol=pickle.HIGHEST_PROTOCOL,
         )
-        conn = self._conns[slot]
-        try:
-            conn.send_bytes(frame)
-        except (BrokenPipeError, EOFError, OSError):
-            # Slot died while idle or mid-flight; preserve failed in-flight
-            # tasks in _buffered before respawning and retrying the new send.
-            failed = self._handle_slot_crash(
-                slot, f"LocalWorkerPool slot {slot} crashed before send."
-            )
-            if failed:
-                self._buffered.extend(failed)
-            call_args, call_kwargs, eff_keys, updates = self._sched.mirrors[
-                slot
-            ].prepare_call(
-                args,
-                kwargs,
-                spec,
-                cache_keys,
-                precomputed_keys=eff_preview,
-            )
-            frame = pickle.dumps(
-                (cid, method, call_args, call_kwargs, eff_keys),
-                protocol=pickle.HIGHEST_PROTOCOL,
-            )
-            self._conns[slot].send_bytes(frame)
+        if self._use_posix_framing:
+            if not self._enqueue_slot_frame(slot, frame):
+                failed = self._handle_slot_crash(
+                    slot, f"LocalWorkerPool slot {slot} crashed before send."
+                )
+                if failed:
+                    self._buffered.extend(failed)
+                call_args, call_kwargs, eff_keys, updates = (
+                    self._sched.mirrors[slot].prepare_call(
+                        args,
+                        kwargs,
+                        spec,
+                        cache_keys,
+                        precomputed_keys=eff_preview,
+                    )
+                )
+                frame = pickle.dumps(
+                    (cid, method, call_args, call_kwargs, eff_keys),
+                    protocol=pickle.HIGHEST_PROTOCOL,
+                )
+                if not self._enqueue_slot_frame(slot, frame):
+                    raise BrokenPipeError(
+                        f"LocalWorkerPool slot {slot} failed after respawn."
+                    )
+            if self._out_queues[slot]:
+                self._drain_ready_nonblocking()
+        else:
+            conn = self._conns[slot]
+            # Drain any ready replies on Windows before blocking send_bytes.
+            if conn is not None:
+                crashed_w: set[int] = set()
+                while conn.poll(0):
+                    self._consume_event("conn", slot, crashed_w, self._buffered)
+                    if slot in crashed_w:
+                        break
+                    conn = self._conns[slot]
+                    if conn is None:
+                        break
+            try:
+                self._conns[slot].send_bytes(frame)
+            except TimeoutError:
+                raise
+            except (BrokenPipeError, EOFError, OSError):
+                failed = self._handle_slot_crash(
+                    slot, f"LocalWorkerPool slot {slot} crashed before send."
+                )
+                if failed:
+                    self._buffered.extend(failed)
+                call_args, call_kwargs, eff_keys, updates = (
+                    self._sched.mirrors[slot].prepare_call(
+                        args,
+                        kwargs,
+                        spec,
+                        cache_keys,
+                        precomputed_keys=eff_preview,
+                    )
+                )
+                frame = pickle.dumps(
+                    (cid, method, call_args, call_kwargs, eff_keys),
+                    protocol=pickle.HIGHEST_PROTOCOL,
+                )
+                self._conns[slot].send_bytes(frame)
         self._sched.acquire(slot, updates)
         self._pending[cid] = (slot, self._generations[slot], meta, updates)
         return cid
@@ -1359,7 +1702,9 @@ class LocalWorkerPool:
         if conn is None:
             return
         try:
-            call_id, ok, payload = pickle.loads(conn.recv_bytes())
+            raw = conn.recv_bytes()
+        except TimeoutError:
+            raise
         except (EOFError, OSError):
             proc = self._procs[slot]
             code = None if proc is None else proc.exitcode
@@ -1372,20 +1717,46 @@ class LocalWorkerPool:
                 )
             )
             return
-        entry = self._pending.pop(call_id, None)
-        if entry is None:
-            return
-        e_slot, e_gen, meta, updates = entry
-        if e_gen == self._generations[e_slot]:
-            self._sched.release(e_slot)
-        if ok:
-            if updates and e_gen == self._generations[e_slot]:
-                self._sched.commit_updates(e_slot, updates)
-            out.append((payload, meta, None))
-        else:
-            if updates and e_gen == self._generations[e_slot]:
-                self._sched.discard_updates(e_slot, updates)
-            out.append((None, meta, payload))
+        self._process_decoded_frame(raw, out, len(out) + 1)
+
+    def _dispatch_posix_events(
+        self,
+        events: list[tuple[selectors.SelectorKey, int]],
+        out: list[tuple[Any, Any, BaseException | None]],
+        limit: int,
+    ) -> None:
+        crashed: set[int] = set()
+        # 1. Always flush EVENT_WRITE first so backpressured duplex pipes drain.
+        for key, mask in events:
+            kind, slot = key.data
+            if kind == "conn" and (mask & selectors.EVENT_WRITE):
+                if slot not in crashed and not self._flush_slot_writes(slot):
+                    crashed.add(slot)
+                    failed = self._handle_slot_crash(
+                        slot,
+                        f"LocalWorkerPool slot {slot} write pipe closed.",
+                    )
+                    for item in failed:
+                        if len(out) < limit:
+                            out.append(item)
+                        else:
+                            self._buffered.append(item)
+        # 2. Drain all readable replies before processing exit sentinels.
+        for key, mask in events:
+            kind, slot = key.data
+            if kind == "conn" and (mask & selectors.EVENT_READ):
+                self._drain_slot_read_posix(slot, crashed, out, limit)
+        # 3. Handle process exits for slots not already torn down.
+        for key, _ in events:
+            kind, slot = key.data
+            if kind == "proc" and slot not in crashed:
+                failed = []
+                self._consume_event(kind, slot, crashed, failed)
+                for item in failed:
+                    if len(out) < limit:
+                        out.append(item)
+                    else:
+                        self._buffered.append(item)
 
     def wait_batch(
         self, *, max_returns: int = 16, timeout: float | None = None
@@ -1419,23 +1790,13 @@ class LocalWorkerPool:
                 events = sel.select(timeout=eff_timeout)
                 if not events:
                     return out
-                crashed: set[int] = set()
-                for key, _ in events:
-                    if len(out) >= limit:
-                        break
-                    kind, slot = key.data
-                    self._consume_event(kind, slot, crashed, out)
+                self._dispatch_posix_events(events, out, limit)
             while len(out) < limit and self._pending:
                 extra = sel.select(timeout=0.0)
                 if not extra:
                     break
                 before = len(out)
-                crashed2: set[int] = set()
-                for key, _ in extra:
-                    if len(out) >= limit:
-                        break
-                    kind, slot = key.data
-                    self._consume_event(kind, slot, crashed2, out)
+                self._dispatch_posix_events(extra, out, limit)
                 if len(out) == before:
                     break
             return out
@@ -1493,6 +1854,11 @@ class LocalWorkerPool:
         try:
             while True:
                 batch = self.wait_batch(max_returns=16, timeout=None)
+                if not batch:
+                    raise RuntimeError(
+                        "LocalWorkerPool returned no results while awaiting "
+                        "an in-flight task."
+                    )
                 for idx, (val, meta, exc) in enumerate(batch):
                     if meta is target:
                         other.extend(batch[idx + 1 :])
@@ -1519,12 +1885,16 @@ class LocalWorkerPool:
             proc = self._procs[slot]
             self._conns[slot] = None
             self._procs[slot] = None
+            self._out_queues[slot].clear()
+            self._inbound[slot].reset()
+            self._slot_events[slot] = 0
             self._unregister_slot_selector(proc, conn)
             if conn is not None:
-                try:
-                    conn.send_bytes(b"")
-                except Exception:
-                    pass
+                if not self._use_posix_framing:
+                    try:
+                        conn.send_bytes(b"")
+                    except Exception:
+                        pass
                 try:
                     conn.close()
                 except Exception:

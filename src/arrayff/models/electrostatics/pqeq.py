@@ -216,7 +216,13 @@ class PQEq(Potential[dict[str, Any]]):
         cached = getattr(self, "_setup_cache", None)
         if cached is not None and cached[0] == key:
             return cached[1]
-        periodic = bool(np.asarray(atoms.pbc).all())
+        pbc = np.asarray(atoms.pbc, dtype=bool)
+        if pbc.any() and not pbc.all():
+            raise NotImplementedError(
+                "PQEq supports fully periodic or non-periodic systems only; "
+                f"got pbc={pbc.tolist()}"
+            )
+        periodic = bool(pbc.all())
         kernel = self._kernel(numbers)
         solver = self._ewald if periodic else self._direct
         params = {

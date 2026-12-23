@@ -275,35 +275,39 @@ class Vashishta(Potential[dict[str, Any]]):
         act2 = active_indices(inside2) if not view.padded else None
         if act2 is not None:
             if int(act2.shape[0]) == 0:
-                zeros_n = do("zeros", (n_atoms,), like=view.r)
+                energies = do("zeros", (n_atoms,), like=view.r)
                 pair_coeff = (
                     do("zeros", (n_edges,), like=view.r)
                     if with_derivatives
                     else None
                 )
-                return zeros_n, view, pair_coeff, None, None
-            r_2 = view.r[act2]
-            si_2 = si[act2]
-            sj_2 = sj[act2]
-            rc_2 = rc[act2]
-            u_r, du_r = _raw_pair(
-                r_2,
-                params["H"][si_2, sj_2],
-                params["eta"][si_2, sj_2],
-                params["qq"][si_2, sj_2],
-                params["inv_l1"][si_2, sj_2],
-                params["D"][si_2, sj_2],
-                params["inv_l4"][si_2, sj_2],
-                params["W"][si_2, sj_2],
-                with_derivative=with_derivatives,
-            )
-            u_rc = u_rc_grid[si_2, sj_2]
-            du_rc = du_rc_grid[si_2, sj_2]
-            phi2_a = u_r - u_rc - (r_2 - rc_2) * du_rc
-            energies = 0.5 * segment_sum(phi2_a, view.centre[act2], n_atoms)
-            pair_coeff = None
-            if with_derivatives:
-                pair_coeff = segment_sum((du_r - du_rc) / r_2, act2, n_edges)
+            else:
+                r_2 = view.r[act2]
+                si_2 = si[act2]
+                sj_2 = sj[act2]
+                rc_2 = rc[act2]
+                u_r, du_r = _raw_pair(
+                    r_2,
+                    params["H"][si_2, sj_2],
+                    params["eta"][si_2, sj_2],
+                    params["qq"][si_2, sj_2],
+                    params["inv_l1"][si_2, sj_2],
+                    params["D"][si_2, sj_2],
+                    params["inv_l4"][si_2, sj_2],
+                    params["W"][si_2, sj_2],
+                    with_derivative=with_derivatives,
+                )
+                u_rc = u_rc_grid[si_2, sj_2]
+                du_rc = du_rc_grid[si_2, sj_2]
+                phi2_a = u_r - u_rc - (r_2 - rc_2) * du_rc
+                energies = 0.5 * segment_sum(
+                    phi2_a, view.centre[act2], n_atoms
+                )
+                pair_coeff = None
+                if with_derivatives:
+                    pair_coeff = segment_sum(
+                        (du_r - du_rc) / r_2, act2, n_edges
+                    )
         else:
             r_safe = do("where", inside2, view.r, 1.0)
             rc_safe = do("where", rc > 0.0, rc, 1.0)

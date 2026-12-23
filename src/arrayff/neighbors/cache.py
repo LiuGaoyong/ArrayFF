@@ -147,7 +147,7 @@ class NeighborCache[T]:
         digest.update(self.geometry_key(atoms).encode())
         digest.update(np.asarray(atoms.positions, np.float64).tobytes())
         digest.update(np.asarray(atoms.numbers, np.int64).tobytes())
-        for extra_key in ("mol-id", "layer"):
+        for extra_key in ("mol-id", "mol_id", "layer", "sublayer"):
             if extra_key in atoms.arrays:
                 digest.update(extra_key.encode())
                 digest.update(np.asarray(atoms.arrays[extra_key]).tobytes())
@@ -289,12 +289,21 @@ def _absorb_wrap(value: Any, wrap: np.ndarray) -> bool:
         return True
     from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
 
-    tables: list[Any] = [getattr(value, "pairs", value)]
+    tables: list[Any] = []
+    seen_ids: set[int] = set()
+
+    def _add(tbl: Any) -> None:
+        tid = id(tbl)
+        if tid not in seen_ids:
+            seen_ids.add(tid)
+            tables.append(tbl)
+
+    _add(getattr(value, "pairs", value))
     extras = getattr(value, "extras", None)
     if isinstance(extras, dict):
         for item in extras.values():
             if isinstance(item, (NeighborEdgeList, NeighborPaddedTable)):
-                tables.append(item)
+                _add(item)
     if not all(_can_absorb_wrap_table(t) for t in tables):
         return False
     for table in tables:

@@ -769,36 +769,6 @@ class Electrostatics(Potential[dict[str, Any]]):
     def _solve_dense(self, matrix: Any, chi: Any) -> Any:
         return self._solve_dense_with_mu(matrix, chi)[0]
 
-    def _cg(self, matvec: Any, rhs: Any, guess: Any, diag: Any) -> Any:
-        """Jacobi-preconditioned conjugate gradient, ``H x = rhs``."""
-        residual = rhs - matvec(guess)
-        step = residual / diag
-        direction = step
-        rho = do("sum", residual * step)
-        solution = guess
-        rhs_norm2 = float(np.asarray(to_numpy(do("sum", rhs * rhs))))
-        tol2 = 1e-24 * max(1.0, rhs_norm2)
-        limit = max(2 * int(rhs.shape[0]), 1)
-        for _ in range(limit):
-            squared = do("sum", residual * residual)
-            if float(np.asarray(to_numpy(squared))) <= tol2:
-                break
-            rho_val = float(np.asarray(to_numpy(rho)))
-            if abs(rho_val) < 1e-30:
-                break
-            curvature = matvec(direction)
-            denom = do("sum", direction * curvature)
-            if abs(float(np.asarray(to_numpy(denom)))) < 1e-30:
-                break
-            alpha = rho / denom
-            solution = solution + alpha * direction
-            residual = residual - alpha * curvature
-            step = residual / diag
-            rho_next = do("sum", residual * step)
-            direction = step + (rho_next / rho) * direction
-            rho = rho_next
-        return solution
-
     def _solve_cg_operator_with_mu(
         self,
         matvec: Any,
@@ -819,18 +789,20 @@ class Electrostatics(Potential[dict[str, Any]]):
             and not _is_autograd_tracing()
         ):
             n = int(chi.shape[0])
+            out_dtype = chi.dtype
             warm = self._cg_warm
             q0 = (
                 warm[1]
                 if use_warm and warm is not None and warm[0] == n
                 else None
             )
+            rtol = _krylov_rtol(chi)
             q, mu = _numpy_projected_pcg(
-                matvec, diag, chi, self.charge_model.q_total, q0=q0
+                matvec, diag, chi, self.charge_model.q_total, q0=q0, rtol=rtol
             )
             if use_warm:
                 self._cg_warm = (n, q.copy())
-            return q, mu
+            return q.astype(out_dtype, copy=False), out_dtype.type(mu)
 
         n = int(chi.shape[0])
         if n == 0:
@@ -927,6 +899,7 @@ class Electrostatics(Potential[dict[str, Any]]):
             and not _is_autograd_tracing()
         ):
             n = int(chi.shape[0])
+            out_dtype = chi.dtype
             warm = self._minres_warm
             q0 = warm[1] if warm is not None and warm[0] == n else None
             diag_np = (
@@ -934,11 +907,17 @@ class Electrostatics(Potential[dict[str, Any]]):
                 if diag is not None
                 else None
             )
+            rtol = _krylov_rtol(chi)
             q, mu = _numpy_projected_pminres(
-                matvec, diag_np, chi, self.charge_model.q_total, q0=q0
+                matvec,
+                diag_np,
+                chi,
+                self.charge_model.q_total,
+                q0=q0,
+                rtol=rtol,
             )
             self._minres_warm = (n, q.copy())
-            return q, mu
+            return q.astype(out_dtype, copy=False), out_dtype.type(mu)
 
         n = int(chi.shape[0])
         if n == 0:
@@ -1187,9 +1166,28 @@ class Electrostatics(Potential[dict[str, Any]]):
                 solver, view, phi, system, nbrs, params, is_half=is_half
             )
             if self.charge_model.response == "frozen":
-                charges = self._solve_operator_frozen(
-                    h_mv, diag, chi, params["hardness"]
-                )
+                if getattr(chi, "requires_grad", False) or getattr(
+                    params["hardness"], "requires_grad", False
+                ):
+                    phi_q = ad.stop_gradient(phi)
+                    sys_q = system.replace(
+                        positions=ad.stop_gradient(system.positions),
+                        cell=ad.stop_gradient(system.cell),
+                    )
+                    h_mv_q, diag_q, _ = self._hardness_operator(
+                        solver,
+                        view,
+                        phi_q,
+                        sys_q,
+                        nbrs,
+                        params,
+                        is_half=is_half,
+                    )
+                    charges = self._solve_operator(h_mv_q, diag_q, chi)
+                else:
+                    charges = self._solve_operator_frozen(
+                        h_mv, diag, chi, params["hardness"]
+                    )
             else:
                 charges = self._solve_operator(h_mv, diag, chi)
             energy = self._energy_from_hq(charges, chi, h_mv(charges))
@@ -1202,12 +1200,21 @@ class Electrostatics(Potential[dict[str, Any]]):
         coulomb, _ = solver.assemble_with_structure(
             view, phi, system, nbrs, is_half=is_half
         )
-        matrix = _hardness_inplace_or_new(
-            coulomb, self.ke, params["hardness"][system.species]
-        )
-        charges = self._solve(matrix, chi)
+        hardness = params["hardness"][system.species]
         if self.charge_model.response == "frozen":
-            charges = ad.stop_gradient(charges)
+            coulomb_q = ad.stop_gradient(coulomb)
+            if coulomb_q is coulomb:
+                matrix = _hardness_inplace_or_new(coulomb, self.ke, hardness)
+                charges = self._solve(matrix, chi)
+            else:
+                matrix = _hardness_inplace_or_new(coulomb, self.ke, hardness)
+                matrix_q = _hardness_inplace_or_new(
+                    coulomb_q, self.ke, hardness
+                )
+                charges = self._solve(matrix_q, chi)
+        else:
+            matrix = _hardness_inplace_or_new(coulomb, self.ke, hardness)
+            charges = self._solve(matrix, chi)
         return do("reshape", self._energy(charges, chi, matrix), (1,))
 
     def analytic(
@@ -1267,12 +1274,16 @@ class Electrostatics(Potential[dict[str, Any]]):
             out["charges"] = charges
         if not (want_forces or want_stress):
             return out
-        coefficient = (
+        safe_r = do("where", view.r > 0.0, view.r, 1.0)
+        coefficient = do(
+            "where",
+            view.r > 0.0,
             self.ke
             * view.gather_i(charges)
             * view.gather_j(charges)
             * dphi
-            / view.r
+            / safe_r,
+            0.0,
         )
         lattice_forces, lattice_virial = solver.lattice_derivatives(
             charges,

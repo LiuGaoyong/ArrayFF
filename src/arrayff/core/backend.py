@@ -108,6 +108,10 @@ def resolve_backend(
             raise ValueError(
                 f"Unknown backend: {backend!r}; choose from {AUTO_BACKENDS}"
             )
+        if backend == "jax" and is_available("jax"):
+            from arrayff.core.jit import enable_x64
+
+            enable_x64()
         return backend, (False if jit is None else bool(jit))
 
     if ar is None:

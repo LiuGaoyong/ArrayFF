@@ -35,6 +35,7 @@ from arrayff.models._torch import sync_placement
 from arrayff.models.base import Capabilities, PotentialBase
 from arrayff.models.registry import (
     SHARED_OPTIONS,
+    canonical_name,
     has_torch,
     parse_spec,
     resolve,
@@ -224,10 +225,18 @@ class TorchModel(nn.Module):
 
     # -- components ------------------------------------------------------------
     def component(self, name: str) -> Any:
-        """The component registered under ``name``."""
-        if name in self.trainable:
-            return self.trainable[name]
-        return self._frozen[name]
+        """The component registered under ``name`` (or any of its aliases)."""
+        key = name
+        if key not in self.trainable and key not in self._frozen:
+            try:
+                key = canonical_name(name)
+            except KeyError:
+                raise KeyError(name) from None
+        if key in self.trainable:
+            return self.trainable[key]
+        if key in self._frozen:
+            return self._frozen[key]
+        raise KeyError(name)
 
     @property
     def components(self) -> list[Any]:
@@ -374,6 +383,9 @@ class TorchModel(nn.Module):
         *,
         _allow_create_graph: bool = True,
     ) -> dict[str, torch.Tensor]:
+        forces = bool(forces)
+        stress = bool(stress)
+        charges = bool(charges)
         if stress and any(a.cell.rank != 3 for a in structures):
             raise ValueError("stress requires a fully periodic cell")
         outer_grad = torch.is_grad_enabled()
@@ -394,6 +406,41 @@ class TorchModel(nn.Module):
                     _allow_create_graph=False,
                 )
             return {k: v.detach() for k, v in out.items()}
+        saved_implicit: list[tuple[Any, Any]] = []
+        if not _allow_create_graph:
+            for c in components:
+                if hasattr(c, "implicit"):
+                    saved_implicit.append(
+                        (c, getattr(c, "_allow_implicit", True))
+                    )
+                    c._allow_implicit = False
+        try:
+            return self._forward_impl(
+                structures,
+                forces,
+                stress,
+                charges,
+                offsets=offsets,
+                components=components,
+                needs_leaf=needs_leaf,
+                _allow_create_graph=_allow_create_graph,
+            )
+        finally:
+            for c, prev in saved_implicit:
+                c._allow_implicit = prev
+
+    def _forward_impl(
+        self,
+        structures: list[Atoms],
+        forces: bool,
+        stress: bool,
+        charges: bool,
+        *,
+        offsets: np.ndarray,
+        components: list[Any],
+        needs_leaf: bool,
+        _allow_create_graph: bool,
+    ) -> dict[str, torch.Tensor]:
         leaf: torch.Tensor | None = None
         if needs_leaf:
             pos = torch.as_tensor(

@@ -84,12 +84,15 @@ class ADP(Potential[dict[str, Any]]):
         if cached is not None:
             return cached
         mapped = self._map_elements(elements)
-        index = np.array([self.table.index_of(int(z)) for z in mapped])
+        index = np.array(
+            [self.table.index_of(int(z)) for z in mapped], dtype=np.int64
+        )
         size = len(elements)
         dr, drho = self.table.dr, self.table.drho
-        rphi = self.table.rphi[np.ix_(index, index)].reshape(size * size, -1)
-        u_arr = self.table.u[np.ix_(index, index)].reshape(size * size, -1)
-        w_arr = self.table.w[np.ix_(index, index)].reshape(size * size, -1)
+        nr = self.table.rphi.shape[-1]
+        rphi = self.table.rphi[np.ix_(index, index)].reshape(size * size, nr)
+        u_arr = self.table.u[np.ix_(index, index)].reshape(size * size, nr)
+        w_arr = self.table.w[np.ix_(index, index)].reshape(size * size, nr)
         out = {
             "size": size,
             "embedded": self._to_backend(

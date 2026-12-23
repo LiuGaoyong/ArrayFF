@@ -305,8 +305,13 @@ def lattice_shifts(
     Returns:
         ``(n_shifts, 3)`` float array of integer lattice shifts.
     """
+    reach_f = float(reach)
+    if not np.isfinite(reach_f) or reach_f < 0.0:
+        raise ValueError(
+            f"reach must be a finite non-negative number; got {reach}."
+        )
     reciprocal = np.linalg.inv(cell).T
-    nmax = 1 + np.floor(float(reach) * np.linalg.norm(reciprocal, axis=1))
+    nmax = 1 + np.floor(reach_f * np.linalg.norm(reciprocal, axis=1))
     nmax = np.where(periodic, nmax, 0).astype(int)
     grid = np.meshgrid(*[np.arange(-k, k + 1) for k in nmax], indexing="ij")
     return np.column_stack([g.reshape(-1) for g in grid]).astype(float)
@@ -331,19 +336,22 @@ def cartesian_lattice_shifts(
         ``(n_shifts, 3)`` Cartesian translation vectors (a single zero row when
         no axis is periodic).
     """
+    reach_f = float(reach)
+    if not np.isfinite(reach_f) or reach_f < 0.0:
+        raise ValueError(
+            f"reach must be a finite non-negative number; got {reach}."
+        )
     matrix, mask = _normalize_cell_pbc(cell, pbc)
     if not mask.any():
         return np.zeros((1, 3), dtype=float)
     if inverse is None:
-        full = complete_cell(matrix, mask)
+        full = _orthogonal_periodic_cell(matrix, mask)
         inv = np.linalg.inv(full)
     else:
         full = matrix
         inv = inverse
     spacing = 1.0 / np.linalg.norm(inv.T, axis=1)
-    counts = np.where(
-        mask, 1 + np.floor(float(reach) / spacing).astype(int), 0
-    )
+    counts = np.where(mask, 1 + np.floor(reach_f / spacing).astype(int), 0)
     ranges = [
         np.arange(-int(count), int(count) + 1, dtype=int) for count in counts
     ]
@@ -567,7 +575,11 @@ class MICKDTree:
             raise ValueError("cutoff must be finite for periodic queries.")
         self._periodic = periodic
         if self.natoms == 0:
-            self._full: np.ndarray | None = None
+            self._full: np.ndarray | None = (
+                complete_cell(cell_array, periodic)
+                if np.any(periodic)
+                else None
+            )
             self._work_cell: np.ndarray | None = None
             self._inv_work: np.ndarray | None = None
             self._cell_matches_work = True
@@ -779,11 +791,15 @@ def aabb_mic_candidates(
     or triclinic cells.
     """
     n = len(positions)
-    if n == 0 or len(seeds) == 0:
+    cutoff_f = float(cutoff)
+    if n == 0 or len(seeds) == 0 or cutoff_f < 0.0:
         return np.empty(0, dtype=np.intp)
     periodic = np.asarray(pbc, dtype=bool).reshape(3) & np.any(
         cell != 0.0, axis=1
     )
+    if not np.isfinite(cutoff_f) and np.any(periodic):
+        raise ValueError("cutoff must be finite for periodic queries.")
+    cutoff = cutoff_f
     if not np.any(periodic):
         lo = seeds.min(axis=0) - cutoff - 1e-6
         hi = seeds.max(axis=0) + cutoff + 1e-6

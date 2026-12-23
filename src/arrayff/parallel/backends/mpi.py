@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 import pickle
+import struct
 import sys
 import time
 import uuid
@@ -61,6 +62,62 @@ _TAG_STOP = 104
 _LARGE_SEND_THRESHOLD = 65536
 _MAX_INFLIGHT_LARGE_SENDS = 4
 _MAX_INFLIGHT_SEND_BYTES = 16 * 1024 * 1024
+
+# Transparent >2 GiB chunking: MPI-3 counts are 32-bit signed ints (~2.14 GiB).
+# Chunking at 1 GiB (zero overhead for normal messages <= 1 GiB) avoids int32
+# overflow on giant broadcasts, task payloads, or return buffers.
+_MPI_MAX_CHUNK_BYTES = 1 << 30
+_CHUNK_MAGIC = b"\x00AFFCHK\x00"
+_CHUNK_HDR_STRUCT = struct.Struct("!8sQQ")
+
+
+class _ChunkedRequest:
+    """Composite non-blocking MPI request keeping chunk buffers alive."""
+
+    __slots__ = ("_hdr", "_reqs")
+
+    def __init__(self, reqs: list[Any], hdr: bytes) -> None:
+        self._reqs = reqs
+        self._hdr = hdr
+
+    def Test(self) -> bool:
+        for req in self._reqs:
+            test_fn = getattr(req, "Test", None)
+            if callable(test_fn):
+                if not test_fn():
+                    return False
+            else:
+                test_py = getattr(req, "test", None)
+                if callable(test_py):
+                    res = test_py()
+                    done = res[0] if isinstance(res, tuple) else bool(res)
+                    if not done:
+                        return False
+        return True
+
+    def test(self) -> tuple[bool, None]:
+        return (self.Test(), None)
+
+    def Wait(self) -> None:
+        for req in self._reqs:
+            wait_fn = getattr(req, "Wait", None)
+            if callable(wait_fn):
+                wait_fn()
+            else:
+                wait_py = getattr(req, "wait", None)
+                if callable(wait_py):
+                    wait_py()
+
+    def wait(self) -> None:
+        self.Wait()
+
+
+def _needs_chunk_envelope(payload: bytes | bytearray | memoryview) -> bool:
+    if len(payload) > _MPI_MAX_CHUNK_BYTES:
+        return True
+    if len(payload) >= len(_CHUNK_MAGIC):
+        return bytes(payload[: len(_CHUNK_MAGIC)]) == _CHUNK_MAGIC
+    return False
 
 _MPI_COMM_CAPS = ExecutorCapabilities(
     is_distributed=True,
@@ -113,25 +170,53 @@ def _mpi_bcast_bytes(
     *,
     root: int = 0,
 ) -> bytes | bytearray:
-    """Broadcast raw bytes using zero-copy hardware ``MPI_Bcast``."""
+    """Broadcast raw bytes using zero-copy hardware ``MPI_Bcast`` (chunked)."""
     rank = int(comm.Get_rank())
     nbytes = len(data) if (rank == root and data is not None) else 0
     nbytes = int(comm.bcast(nbytes, root=root))
     if nbytes == 0:
         return b""
+    chunk_lim = max(1, int(_MPI_MAX_CHUNK_BYTES))
     byte_dt = getattr(mpi, "BYTE", None)
     if byte_dt is not None and hasattr(comm, "Bcast"):
         if rank == root and data is not None:
             # Avoid copying large buffers on root; Bcast only reads root buffer.
-            buf = data if isinstance(data, bytearray) else memoryview(data)
-            comm.Bcast([buf, byte_dt], root=root)
-            return data if isinstance(data, (bytes, bytearray)) else bytes(buf)
+            mv = memoryview(data)
+            if nbytes <= chunk_lim:
+                buf = data if isinstance(data, bytearray) else mv
+                comm.Bcast([buf, byte_dt], root=root)
+            else:
+                for off in range(0, nbytes, chunk_lim):
+                    end = min(off + chunk_lim, nbytes)
+                    comm.Bcast([mv[off:end], byte_dt], root=root)
+            return data if isinstance(data, (bytes, bytearray)) else bytes(mv)
         recv_buf = bytearray(nbytes)
-        comm.Bcast([recv_buf, byte_dt], root=root)
+        if nbytes <= chunk_lim:
+            comm.Bcast([recv_buf, byte_dt], root=root)
+        else:
+            mv = memoryview(recv_buf)
+            for off in range(0, nbytes, chunk_lim):
+                end = min(off + chunk_lim, nbytes)
+                comm.Bcast([mv[off:end], byte_dt], root=root)
         return recv_buf
-    raw = bytes(data) if (rank == root and data is not None) else None
-    res = comm.bcast(raw, root=root)
-    return bytes(res)
+    if nbytes <= chunk_lim:
+        raw = bytes(data) if (rank == root and data is not None) else None
+        res = comm.bcast(raw, root=root)
+        return bytes(res)
+    # Chunked fallback for mock / non-buffer communicators.
+    if rank == root and data is not None:
+        mv = memoryview(data)
+        for off in range(0, nbytes, chunk_lim):
+            end = min(off + chunk_lim, nbytes)
+            comm.bcast(bytes(mv[off:end]), root=root)
+        return data if isinstance(data, (bytes, bytearray)) else bytes(mv)
+    recv_buf = bytearray(nbytes)
+    off = 0
+    while off < nbytes:
+        piece = bytes(comm.bcast(None, root=root))
+        recv_buf[off : off + len(piece)] = piece
+        off += len(piece)
+    return recv_buf
 
 
 def _mpi_isend_bytes(
@@ -144,11 +229,32 @@ def _mpi_isend_bytes(
 ) -> tuple[Any, bytes]:
     """Post a non-blocking raw-byte ``Isend`` keeping ``payload`` alive."""
     byte_dt = getattr(mpi, "BYTE", None)
+    chunk_lim = max(1, int(_MPI_MAX_CHUNK_BYTES))
+    chunked = _needs_chunk_envelope(payload)
     if byte_dt is not None and hasattr(comm, "Isend"):
-        req = comm.Isend([memoryview(payload), byte_dt], dest=dest, tag=tag)
+        if not chunked:
+            req = comm.Isend([memoryview(payload), byte_dt], dest=dest, tag=tag)
+            return req, payload
+        total = len(payload)
+        n_chunks = max(1, (total + chunk_lim - 1) // chunk_lim)
+        hdr = _CHUNK_HDR_STRUCT.pack(_CHUNK_MAGIC, total, n_chunks)
+        mv = memoryview(payload)
+        reqs = [comm.Isend([memoryview(hdr), byte_dt], dest=dest, tag=tag)]
+        for off in range(0, total, chunk_lim):
+            end = min(off + chunk_lim, total)
+            reqs.append(comm.Isend([mv[off:end], byte_dt], dest=dest, tag=tag))
+        return _ChunkedRequest(reqs, hdr), payload
+    if not chunked:
+        req = comm.isend(payload, dest=dest, tag=tag)
         return req, payload
-    req = comm.isend(payload, dest=dest, tag=tag)
-    return req, payload
+    total = len(payload)
+    n_chunks = max(1, (total + chunk_lim - 1) // chunk_lim)
+    hdr = _CHUNK_HDR_STRUCT.pack(_CHUNK_MAGIC, total, n_chunks)
+    reqs = [comm.isend(hdr, dest=dest, tag=tag)]
+    for off in range(0, total, chunk_lim):
+        end = min(off + chunk_lim, total)
+        reqs.append(comm.isend(payload[off:end], dest=dest, tag=tag))
+    return _ChunkedRequest(reqs, hdr), payload
 
 
 def _mpi_send_bytes(
@@ -161,13 +267,80 @@ def _mpi_send_bytes(
 ) -> None:
     """Send raw bytes via blocking ``Send`` (workers returning results)."""
     byte_dt = getattr(mpi, "BYTE", None)
+    chunk_lim = max(1, int(_MPI_MAX_CHUNK_BYTES))
+    chunked = _needs_chunk_envelope(payload)
     if byte_dt is not None and hasattr(comm, "Send"):
-        comm.Send([memoryview(payload), byte_dt], dest=dest, tag=tag)
+        if not chunked:
+            comm.Send([memoryview(payload), byte_dt], dest=dest, tag=tag)
+            return
+        total = len(payload)
+        n_chunks = max(1, (total + chunk_lim - 1) // chunk_lim)
+        hdr = _CHUNK_HDR_STRUCT.pack(_CHUNK_MAGIC, total, n_chunks)
+        mv = memoryview(payload)
+        comm.Send([memoryview(hdr), byte_dt], dest=dest, tag=tag)
+        for off in range(0, total, chunk_lim):
+            end = min(off + chunk_lim, total)
+            comm.Send([mv[off:end], byte_dt], dest=dest, tag=tag)
         return
-    comm.send(payload, dest=dest, tag=tag)
+    if not chunked:
+        comm.send(payload, dest=dest, tag=tag)
+        return
+    total = len(payload)
+    n_chunks = max(1, (total + chunk_lim - 1) // chunk_lim)
+    hdr = _CHUNK_HDR_STRUCT.pack(_CHUNK_MAGIC, total, n_chunks)
+    comm.send(hdr, dest=dest, tag=tag)
+    for off in range(0, total, chunk_lim):
+        end = min(off + chunk_lim, total)
+        comm.send(payload[off:end], dest=dest, tag=tag)
+
+
+def _mpi_recv_chunked_tail(
+    comm: Any,
+    mpi: Any,
+    first: bytes | bytearray,
+    *,
+    src: int,
+    tag: int,
+) -> bytes | bytearray:
+    """Reassemble follow-up chunks on ``(src, tag)`` if ``first`` is header."""
+    if (
+        len(first) != _CHUNK_HDR_STRUCT.size
+        or bytes(first[: len(_CHUNK_MAGIC)]) != _CHUNK_MAGIC
+    ):
+        return first
+    _, total, n_chunks = _CHUNK_HDR_STRUCT.unpack(first)
+    out = bytearray(total)
+    mv = memoryview(out)
+    byte_dt = getattr(mpi, "BYTE", None)
+    status_cls = getattr(mpi, "Status", None)
+    offset = 0
+    if byte_dt is not None and hasattr(comm, "Recv"):
+        for _ in range(n_chunks):
+            st = status_cls() if callable(status_cls) else None
+            if st is not None and hasattr(comm, "Probe"):
+                comm.Probe(source=src, tag=tag, status=st)
+                cnt = int(st.Get_count(byte_dt))
+                comm.Recv(
+                    [mv[offset : offset + cnt], byte_dt], source=src, tag=tag
+                )
+                offset += cnt
+            else:
+                rem = total - offset
+                sz = min(max(1, int(_MPI_MAX_CHUNK_BYTES)), rem)
+                comm.Recv(
+                    [mv[offset : offset + sz], byte_dt], source=src, tag=tag
+                )
+                offset += sz
+        return out
+    for _ in range(n_chunks):
+        piece = bytes(comm.recv(source=src, tag=tag))
+        out[offset : offset + len(piece)] = piece
+        offset += len(piece)
+    return out
 
 
 def _mpi_recv_bytes_matched(
+    comm: Any,
     msg: Any,
     mpi: Any,
     status: Any,
@@ -177,7 +350,13 @@ def _mpi_recv_bytes_matched(
     count = int(status.Get_count(byte_dt))
     buf = bytearray(count)
     msg.Recv([buf, byte_dt])
-    return buf
+    return _mpi_recv_chunked_tail(
+        comm,
+        mpi,
+        buf,
+        src=int(status.Get_source()),
+        tag=int(status.Get_tag()),
+    )
 
 
 def _build_node_hierarchy(
@@ -284,9 +463,9 @@ def _mpi_recv_bytes_from_status(
         count = int(status.Get_count(byte_dt))
         buf = bytearray(count)
         comm.Recv([buf, byte_dt], source=src, tag=tag)
-        return buf
-    data = comm.recv(source=src, tag=tag)
-    return bytes(data)
+        return _mpi_recv_chunked_tail(comm, mpi, buf, src=src, tag=tag)
+    data = bytes(comm.recv(source=src, tag=tag))
+    return _mpi_recv_chunked_tail(comm, mpi, data, src=src, tag=tag)
 
 
 def _mpi_comm_bcast_state(
@@ -666,13 +845,17 @@ def _mpi_worker_loop(
             if use_mprobe and status is not None:
                 msg = comm.Mprobe(source=root, tag=any_tag, status=status)
                 tag = int(status.Get_tag())
-                raw = _mpi_recv_bytes_matched(msg, mpi, status)
+                raw = _mpi_recv_bytes_matched(comm, msg, mpi, status)
             elif status is not None and hasattr(comm, "Probe"):
                 comm.Probe(source=root, tag=any_tag, status=status)
                 tag = int(status.Get_tag())
                 raw = _mpi_recv_bytes_from_status(comm, mpi, status)
             else:
                 tag, raw = comm.recv(source=root, tag=any_tag)
+                if isinstance(raw, (bytes, bytearray)):
+                    raw = _mpi_recv_chunked_tail(
+                        comm, mpi, raw, src=root, tag=tag
+                    )
             if tag == _TAG_STOP:
                 break
             if tag == _TAG_BCAST_CTRL:
@@ -1222,7 +1405,7 @@ class MPIWorkerPool:
         self, status: Any, *, msg: Any = None
     ) -> tuple[Any, Any, BaseException | None] | None:
         if msg is not None:
-            raw = _mpi_recv_bytes_matched(msg, self._mpi, status)
+            raw = _mpi_recv_bytes_matched(self._comm, msg, self._mpi, status)
         else:
             raw = _mpi_recv_bytes_from_status(self._comm, self._mpi, status)
         call_id, ok, payload = pickle.loads(raw)

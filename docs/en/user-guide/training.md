@@ -64,14 +64,15 @@ calc = model.to_calculator()
 - **`ReaxFFTorch`**: Trains entries across `ffield` sections (`general`,
   `atom`, `bond`, `offdiag`, `angle`, `torsion`, `hbond`), rebuilding expanded
   tables and automatically refreshing neighbor/bond topology when trained radii
-  exceed the cached skin. Set `charge_response="relaxed"` when training charge
-  parameters (`chi`, `eta`, `gamma`, `swa`, `swb`) with force or energy
-  matching (the default `"frozen"` detaches equilibrium charges as in LAMMPS
-  `fix qeq/reaxff`).
-- **`QEqTorch` / `EEMTorch`**: When computing forces through `TorchModel`
-  (analytic path), charge parameters receive gradients directly; when calling
-  `forces_tensor()` (`method="autodiff"`) or autodiff stress directly, pass
-  `charge_response="relaxed"` so gradients flow through equilibrium charges.
+  exceed the cached skin. Even under default `charge_response="frozen"`,
+  only geometry is detached during charge equilibration so gradients for charge
+  parameters (`chi`, `eta`, `gamma`, `swa`, `swb`) flow accurately while forces
+  remain Hellmann-Feynman / LAMMPS-matched; set `charge_response="relaxed"`
+  only when exact total-energy finite-difference spatial forces are desired.
+- **`QEqTorch` / `EEMTorch`**: Geometry-only detachment under default
+  `charge_response="frozen"` preserves parameter gradients through equilibrium
+  charges across both analytic and `forces_tensor()` (`method="autodiff"`)
+  paths.
 - **`EMTTorch`**: Trains all 7 per-element EMT parameters (`E0`, `s0`, `V0`,
   `eta2`, `kappa`, `lambda`, `n0`; log-parameterized with `E0 < 0`) while
   keeping the cutoff fixed at the initial table.
@@ -107,6 +108,9 @@ model = ridge_fit(start, structures, energies, forces, stresses, alpha=1e-8)
 ```
 
 Linear `SNAP` exposes the analogous helper `arrayff.models.snap.fit.ridge_fit`.
+`arrayff.models.uf.fit.ridge_fit` also accepts `UF2Torch`/`UF3Torch` modules
+and skips stress rows automatically when all training structures are
+non-periodic.
 
 ## 3. Parameter Export Formats {#parameter-export-formats}
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses as dc
 import pathlib
+import warnings
 
 import numpy as np
 
@@ -127,6 +128,13 @@ def read_ffield(path: str | pathlib.Path) -> ReaxFFParameters:
         }
         if record["mass"] < 21.0:
             record["valency_val"] = record["valency_boc"]
+        if elem_symbol in atoms:
+            warnings.warn(
+                f"{path}: duplicate ReaxFF atom symbol {elem_symbol!r}; "
+                "later entry overwrites earlier one",
+                UserWarning,
+                stacklevel=2,
+            )
         elements.append(elem_symbol)
         atoms[elem_symbol] = record
 
