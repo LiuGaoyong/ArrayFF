@@ -64,8 +64,14 @@ calc = model.to_calculator()
 - **`ReaxFFTorch`**: Trains entries across `ffield` sections (`general`,
   `atom`, `bond`, `offdiag`, `angle`, `torsion`, `hbond`), rebuilding expanded
   tables and automatically refreshing neighbor/bond topology when trained radii
-  exceed the cached skin. Gradients through `swa`/`swb` include charge response
-  when `charge_response="relaxed"`.
+  exceed the cached skin. Set `charge_response="relaxed"` when training charge
+  parameters (`chi`, `eta`, `gamma`, `swa`, `swb`) with force or energy
+  matching (the default `"frozen"` detaches equilibrium charges as in LAMMPS
+  `fix qeq/reaxff`).
+- **`QEqTorch` / `EEMTorch`**: When computing forces through `TorchModel`
+  (analytic path), charge parameters receive gradients directly; when calling
+  `forces_tensor()` (`method="autodiff"`) or autodiff stress directly, pass
+  `charge_response="relaxed"` so gradients flow through equilibrium charges.
 - **`EMTTorch`**: Trains all 7 per-element EMT parameters (`E0`, `s0`, `V0`,
   `eta2`, `kappa`, `lambda`, `n0`; log-parameterized with `E0 < 0`) while
   keeping the cutoff fixed at the initial table.

@@ -58,10 +58,10 @@ print("振动频率 (cm^-1):", freqs_cm)
 
 - **`complete_cell(cell, pbc)`**：为退化或零长度的非周期晶胞方向补全标准正交基，确保倾斜混合周期表面板下的分数坐标转换与最小镜像约化数值稳定。
 - **`displacements_mic(vectors, cell, pbc)`**：精确计算最小镜像位移向量（正交晶胞走快路径，三斜晶胞复用缓存 Minkowski 约化）。
-- **`MICKDTree`（`PeriodicImageTree`）**：仅沿周期方向展开镜像构建 `cKDTree`，支持任意混合周期下的截断球检索与近邻查询。
-- **`mic_pairs_within`** 与 **`mic_self_pairs_within`**：向量化截断半径原子对搜索（支持跨集合 `same_set=False` 及零距离重合点，大体系自动分块控内存）。
+- **`MICKDTree`（`PeriodicImageTree`）**：仅沿周期方向展开镜像构建 `cKDTree`，支持任意混合周期下的截断球半径检索（`query_points` 返回最近最小镜像对，`query_all_images` 返回截断半径内全部周期镜像对）。
+- **`mic_pairs_within`** 与 **`mic_self_pairs_within`**：向量化截断半径原子对搜索（`mic_pairs_within(p1, p2, ...)` 用于跨集合检索并支持零距离重合点，`mic_self_pairs_within(p, ...)` 用于同集合搜索并自动分块控内存）。
 - **`aabb_mic_candidates`**：跨周期边界的包围盒（AABB）快速候选碰撞粗筛。
-- **`distance_pairs(atoms, cutoff)`**：直接接收 ASE `Atoms` 的混合周期近邻对接口。
+- **`distance_pairs(quantities, p1, p2=None, cell=None, cutoff=...)`** 与 **`neighbor_list(quantities, a, cutoff)`**：分别面向坐标数组与 ASE `Atoms` 的混合周期近邻表构建接口。
 
 ```python
 import numpy as np

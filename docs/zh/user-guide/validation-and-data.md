@@ -71,7 +71,7 @@ path = resolve_potential("Cu_zhou.eam.alloy", "eam")
 | 势家族（`kind`） | 文件数 | 代表文件 |
 | --- | ---: | --- |
 | `adp` | 2 | `AlCu.adp`、`Ni.adp` |
-| `dispersion` | 1 | `param_dftd3.npz`（95 元素 Grimme DFT-D3 参考表） |
+| `dispersion` | 1 | `param_dftd3.npz`（94 元素 `Z=1–94` Grimme DFT-D3 参考表） |
 | `eam` | 21 | `Cu_zhou.eam.alloy`、`Cu_mishin1.eam.alloy`、`AlCu.eam.alloy`、`AlFe_mm.eam.fs`、`NiAlH_jea.eam.alloy`、`CuAgAuNiPdPt..._Zhou04.eam.alloy` |
 | `interlayer` | 11 | `CC.KC`、`CC.KC-full`、`BNCH.ILP`、`BNC_MBD_bulk.ILP`、`CHAu.ILP` |
 | `meam` | 9 | `library.meam`、`Cu.meam`、`Ni.meam`、`AlSiMgCuFe.meam`、`MoCoNiVFeAlCr_2nn.meam` |
@@ -84,8 +84,11 @@ path = resolve_potential("Cu_zhou.eam.alloy", "eam")
 
 ## 3. 已知局限（Limitations）
 
-- **ReaxFF**：训练过程中三键开关（整数）、原子质量、氢键类型及已存在的相互作用组合保持初始 `ffield` 设置不变；不提供逐原子能量；尚未支持 ReaxFF-LG 格式（`ffield.reax.lg`）。
-- **MEAM**：`ibar=3` 仅经 `method="autodiff"` 校验，尚未对照 LAMMPS 实测。
+- **ReaxFF**：训练过程中三键开关（整数）、原子质量、氢键类型及已存在的相互作用组合保持初始 `ffield` 设置不变；不提供逐原子能量；尚未支持 ReaxFF-LG 格式（`ffield.reax.lg`）。使用 `ReaxFFTorch` 对电荷参数（`chi`、`eta`、`gamma`）进行力匹配训练时，请开启 `charge_response="relaxed"`。
+- **MEAM**：`ibar=3` 仅经 `method="autodiff"` 校验，尚未对照 LAMMPS 实测；LAMMPS 短距 `zbl`、`erose_form=1`、`mixture_ref_t` 与 `gsmooth_factor` 尚未实现。
+- **ILP**：当前仅实现单原子层二维材料的 `ilp/graphene/hbn` 自动分层与 3 近邻法向构建，尚不支持需要 `ilp/tmd` 6 近邻亚层法向的三原子层 TMD 势文件（`MoS2.ILP`、`TMD.ILP`）。
+- **GCMC（带 `z_bounds` 的 `InsertDeleteMove`）**：要求侧向晶矢正交（`cell[0, 2] == cell[1, 2] == 0`）且 `z_bounds` 严格位于 `[0, L_z)` 内（或 `pbc[2] == False`）。
+- **组合势组件字典键名**：向 `build_potential` / `ArrayFFCalculator` / `TorchModel` 传入分组件字典时需使用规范注册名（如 `dftd3={...}`，而非别名 `d3={...}`）。
 - **DFT-D3**：仅实现两体 Grimme D3 色散项（`bj`、`bjm`、`zero`、`zerom`），未包含三体 Axilrod-Teller-Muto（ATM）项。
 - **PQEq**：`relax(tol=1e-12)` 受限于双精度浮点极限（壳层梯度可能在 `1e-12` 至 `5e-12` 附近收敛停滞）；强外场下的部分团簇在默认参数下可能不收敛；`PQEqTorch` 稠密与 MINRES 灵敏度阈值（`implicit_dense_max_size=128`）与硬件相关。生产计算请使用 `preset="universal"`（103 元素，Naserifar 2017）或显式参数，而非 5 元素原型表 `preset="default"`。
 - **电荷平衡边界条件**：`QEq`、`EEM` 与 `PQEq` 的 Ewald/PME 求解器支持 0D 团簇与 3D 周期晶胞，暂不支持 1D/2D 混合周期边界。

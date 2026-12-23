@@ -1,12 +1,12 @@
 # 科研完整教程
 
-仓库 [`tutorial/`](https://github.com/LiuGaoyong/ArrayFF/tree/main/tutorial) 目录内置三个端到端科研工作流，均提供完整 Python 脚本、交互式 Jupyter Notebook（含中英版本）以及预计算结果数据。
+仓库 [`tutorial/`](https://github.com/LiuGaoyong/ArrayFF/tree/main/tutorial) 目录内置三个端到端科研工作流，均提供完整 Python 脚本、交互式 Jupyter Notebook 以及预计算结果数据。
 
 ## 1. Cu(001) 表面扩散：tfMC 与 MD / TST 对比（`tutorial/0-Diffusion-tfMC`）
 
 - **物理体系**：采用内置 `Cu_mishin1.eam.alloy` 与 `Cu_zhou.eam.alloy` 研究 Cu(001) 表面单吸附原子的跃迁与交换扩散，定量对比时间戳力偏置蒙特卡洛（`TimeStampedMove`，Mees *et al.* 2012）、经典分子动力学（MD）与一维过渡态理论（TST）。
 - **核心文件**：
-  - Notebook：[`tfMC_zh.ipynb`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/0-Diffusion-tfMC/tfMC_zh.ipynb)（中文）· [`tfMC.ipynb`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/0-Diffusion-tfMC/tfMC.ipynb)（EN）
+  - Notebook：[`tfMC.ipynb`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/0-Diffusion-tfMC/tfMC.ipynb)
   - 数学推导梳理：[`tfMC.md`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/0-Diffusion-tfMC/tfMC.md)
   - 批处理脚本：[`run_diffusion.py`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/0-Diffusion-tfMC/run_diffusion.py)
 
@@ -34,7 +34,7 @@ python benchmark_speed.py
 
 - **物理体系**：交替执行 `GrandCanonical` 吸脱附试探与 MD 弛豫，研究：(a) 基于内置 `NiAlH_jea.eam.alloy` 的 Ni(111)（64 / 400 / 1,936 个 Ni 原子）表面及次表层氢吸附等温线与演化；(b) 基于 `NequIP-OAM-S-0.1` 的 Pd(111)（36 / 400 个 Pd 原子）C + H 多物种共吸附与表面重构。
 - **核心文件**：
-  - Notebook：[`GCMC_MD_zh.ipynb`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/2-Adsorption-GCMC-MD/GCMC_MD_zh.ipynb)（中文）· [`GCMC_MD.ipynb`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/2-Adsorption-GCMC-MD/GCMC_MD.ipynb)（EN）
+  - Notebook：[`GCMC_MD.ipynb`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/2-Adsorption-GCMC-MD/GCMC_MD.ipynb)
   - 批处理脚本：[`run_gcmc_md.py`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/2-Adsorption-GCMC-MD/run_gcmc_md.py)
 
 ```bash

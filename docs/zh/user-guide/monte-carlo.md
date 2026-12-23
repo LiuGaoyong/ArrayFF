@@ -29,6 +29,6 @@
 ## 力偏置（fbMC）与时间戳蒙特卡洛（tfMC）
 
 - **`ForceBiasMove(delta, lambda_=0.5)`**：实现 Neyts & Bogaerts (2013) 集体力偏置移动，支持 `"uniform"` 与严格细致平衡 `"metropolis"` 接受准则，并复用已接受步的受力用于下一步提议；
-- **`TimeStampedMove(delta, mass_exponent=0.5)`**：实现 Mees *et al.* (2012) tfMC 算法（Eqs. 11, 23–26），按质量标度最大位移 $\Delta_i = \Delta (m_{\min}/m_i)^{\alpha}$（默认 `mass_exponent=0.5`；设为 `0.25` 对应 Bal & Neyts 谐振曲率标度），并按平均物理步长 $\langle \Delta t \rangle = (\Delta / 3) \sqrt{\pi m_{\min} / (2 k_B T)}$ 在 `result.time` 中累积物理模拟时间（Metropolis 拒绝步自动回滚时间）。
+- **`TimeStampedMove(delta, mass_exponent=0.5)`**：实现 Mees *et al.* (2012) tfMC 算法（Eqs. 11, 23–26），按质量标度最大位移 $\Delta_i = \Delta (m_{\min}/m_i)^{\alpha}$（默认 `mass_exponent=0.5`；设为 `0.25` 对应 Bal & Neyts 谐振曲率标度），并按平均物理步长 $\langle \Delta t \rangle = (\Delta / 3) \sqrt{\pi m_{\min} / (2 k_B T)}$ 在 `result.time` 中以 **ASE 内部时间单位**（$\text{\AA}\sqrt{\text{u}/\text{eV}} \approx 10.1805\,\text{fs}$；除以 `1000.0 * ase.units.fs` 即换算为皮秒 `ps`）累积物理模拟时间（Metropolis 拒绝步自动回滚时间）。
 
 具体可运行示例与 Cu(001) tfMC / Ni(111) GCMC–MD 算例请参见 [蒙特卡洛示例](../examples/monte-carlo.md) 与 [科研完整教程](../examples/tutorials.md)。

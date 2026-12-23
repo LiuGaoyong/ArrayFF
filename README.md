@@ -146,7 +146,7 @@ labels such as `"Si1"` or `"C_g"`).
 | 2D Interlayer | `kc` (`kolmogorov-crespi`), `ilp` | `KolmogorovCrespi`, `ILP` (`*Torch`) | yes | yes | no | LAMMPS `.KC`/`.KC-full` & `.ILP`, automatic layer detection, closed-form local normal backpropagation |
 | Basis & MLIP | `snap`, `uf2`, `uf3`, `nequip` | `SNAP`, `UF2`, `UF3`, `NequIP` (`*Torch`) | yes | yes | yes | Linear/quadratic/multi-chem (`chemflag=1`) SNAP & cubic B-spline UF2/UF3 with closed-form `ridge_fit`; optional PyTorch `NequIP` (`.nequip.pth` / `NequIPGNNModel`) |
 | Reactive | `reaxff` | `ReaxFF` (`ReaxFFTorch`) | yes | no | no | Full 14-term LAMMPS `ffield` parity ($<10^{-14}$ eV/atom), `solver_method="auto"` (CSR-CG at $N \ge 1536$), `charge_response="frozen" \| "relaxed"`, 19 bundled `ffield`s |
-| Dispersion | `dftd3` (`d3`) | `DFTD3` (`DFTD3Torch`) | yes | yes | yes | Grimme two-body DFT-D3 with `bj`/`bjm`/`zero`/`zerom` damping, 9 built-in presets (`pbe`, `rpbe`, `b3lyp`, `pbe0`) or custom parameters, 95-element table, CN chain-rule analytic forces/stress |
+| Dispersion | `dftd3` (`d3`) | `DFTD3` (`DFTD3Torch`) | yes | yes | yes | Grimme two-body DFT-D3 with `bj`/`bjm`/`zero`/`zerom` damping, 9 built-in presets (`pbe`, `rpbe`, `b3lyp`, `pbe0`) or custom parameters, 94-element table (`Z=1–94`), CN chain-rule analytic forces/stress |
 | Electrostatics | `coul` (`coulomb`), `qeq`, `eem`, `pqeq` | `Coulomb`, `QEq`, `EEM`, `PQEq` (`*Torch`) | yes | `dsf`/`wolf` | `dsf`/`wolf` | Direct, Ewald, Smooth PME ($O(N \log N)$), Wolf/DSF; `QEq`/`EEM` default `solver_method="auto"` (dense Cholesky $<512$, PME + MINRES $\ge 512$); `PQEq` with 103-element `preset="universal"` (H–Lr, Naserifar 2017) & envelope-theorem analytic forces/stress |
 
 - **Multi-backend & `jit=True`**: All 23 native potentials run on NumPy, PyTorch,
@@ -182,7 +182,7 @@ NPT(atoms, "emt", 300.0, pressure=0.0)                                   # displ
 NVE(atoms, "emt", demon_energy=0.1)                                      # Creutz demon
 GrandCanonical(atoms, "emt", 300.0, chemical_potential=-3.0, elements=[29])
 NVT(atoms, "emt", 300.0, moves=[DisplacementMove(0.05, shape="sphere"), SwapMove(distinct_species=True)])
-tf = NVT(atoms, "emt", 300.0, moves=[TimeStampedMove(0.05)]).run(1000)   # tfMC; tf.time tracks ps
+tf = NVT(atoms, "emt", 300.0, moves=[TimeStampedMove(0.05)]).run(1000)   # tf.time in ASE time units (~10.18 fs)
 ```
 
 - **`LocalEnergy` acceleration**: Single-atom displacements and swaps on
@@ -193,7 +193,9 @@ tf = NVT(atoms, "emt", 300.0, moves=[TimeStampedMove(0.05)]).run(1000)   # tfMC;
   `"uniform"` and exact `"metropolis"` acceptance; `TimeStampedMove(delta)`
   (Mees *et al.* 2012) scales displacements by $(m_{\min}/m)^{\alpha}$
   (default `mass_exponent=0.5`, set `0.25` for Bal & Neyts curvature scaling)
-  with mean timestep $\langle \Delta t \rangle = (\Delta/3)\sqrt{\pi m_{\min}/(2 k_B T)}$.
+  with mean timestep $\langle \Delta t \rangle = (\Delta/3)\sqrt{\pi m_{\min}/(2 k_B T)}$
+  accumulated in `result.time` in ASE internal time units ($\approx 10.1805\,\text{fs}$;
+  divide by `1000.0 * ase.units.fs` for ps).
 - **Surface GCMC & alloy swaps**: `InsertDeleteMove` supports `FixAtoms`
   substrate protection, `z_bounds` exchange windows, and per-species
   `chemical_potential` / `thermal_de_broglie`; `SwapMove` supports
@@ -386,7 +388,21 @@ See [`tutorial/README.md`](tutorial/README.md) or the [Tutorials Guide](https://
 
 - **ReaxFF**: the triple-bond switch (integer), masses, hydrogen-bond types, and
   which interactions exist stay as in the initial force field during training.
-- **MEAM**: `ibar=3` is checked against autodiff only, not live LAMMPS.
+  For force-matching parameter training with `ReaxFFTorch`, pass
+  `charge_response="relaxed"` so charge gradients propagate accurately into
+  trainable parameters.
+- **MEAM**: `ibar=3` is checked against autodiff only, not live LAMMPS; LAMMPS
+  short-range `zbl`, `erose_form=1`, `mixture_ref_t`, and `gsmooth_factor` are
+  not yet implemented.
+- **ILP**: implements the single-atomic-layer `ilp/graphene/hbn` normal and
+  layer-detection model; tri-layer TMD potentials (`MoS2.ILP`, `TMD.ILP`) are
+  not yet supported by `ilp/tmd` sublayer normals.
+- **GCMC (`InsertDeleteMove` with `z_bounds`)**: requires laterally orthogonal
+  cells (`cell[0, 2] == cell[1, 2] == 0`) and `z_bounds` strictly inside
+  `[0, L_z)` (or `pbc[2] == False`).
+- **Composite spec kwargs**: per-component option dicts passed to
+  `build_potential` / `ArrayFFCalculator` / `TorchModel` must use canonical
+  registered names (e.g., `dftd3={...}` rather than alias `d3={...}`).
 - **PQEq**: `relax(tol=1e-12)` is bounded by `float64` (shell gradients can
   stall around `1e-12`–`5e-12`), some clusters in strong external fields may not
   converge with defaults, and the `PQEqTorch` dense-vs-MINRES sensitivity

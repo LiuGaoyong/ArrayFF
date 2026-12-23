@@ -88,6 +88,7 @@ print("最终原子数:", len(slab), "平均原子数:", res.n_atoms.mean())
 借助集体力偏置加速越垒扩散，并依据 Mees *et al.* (2012) 公式累积物理模拟时间：
 
 ```python
+from ase import units
 from ase.build import bulk
 from arrayff.mc import ForceBiasMove, NVT, TimeStampedMove
 
@@ -102,7 +103,7 @@ fb = NVT(
     rng=3,
 ).run(steps=500)
 
-# 时间戳力偏置 MC（tfMC）
+# 时间戳力偏置 MC（tfMC）；tf.time 为 ASE 内部时间单位（约 10.1805 fs）
 tf = NVT(
     cu.copy(),
     "emt",
@@ -110,7 +111,8 @@ tf = NVT(
     moves=[TimeStampedMove(delta=0.06)],
     rng=4,
 ).run(steps=500)
-print(f"tfMC 累积模拟时间 = {tf.time[-1]:.4f} ps")
+time_ps = tf.time[-1] / (1000.0 * units.fs)
+print(f"tfMC 累积模拟时间 = {time_ps:.4f} ps（{tf.time[-1]:.4f} ASE 时间单位）")
 ```
 
 ## 5. 无缝接入外部 ASE 计算器

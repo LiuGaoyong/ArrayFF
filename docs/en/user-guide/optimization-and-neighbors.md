@@ -85,14 +85,18 @@ clusters (0D PBC), and skewed triclinic crystals all work seamlessly through
   displacements using an orthorhombic fast path and cached Minkowski reduction
   for triclinic cells.
 - **`MICKDTree` (`PeriodicImageTree`)**: builds a periodic-image `cKDTree`
-  only along periodic axes, supporting exact cutoff radius queries and
-  k-nearest queries under arbitrary mixed PBC.
+  only along periodic axes, supporting exact cutoff radius queries
+  (`query_points` for closest MIC pairs and `query_all_images` for all periodic
+  image pairs within `cutoff`) under arbitrary mixed PBC.
 - **`mic_pairs_within`** & **`mic_self_pairs_within`**: vectorized pair
-  discovery within a cutoff (supports `same_set=False` cross-set queries
-  including zero-distance overlaps and chunked memory control).
+  discovery within a cutoff (`mic_pairs_within(p1, p2, ...)` for cross-set
+  queries including zero-distance overlaps, `mic_self_pairs_within(p, ...)` for
+  same-set pairs with chunked memory control).
 - **`aabb_mic_candidates`**: fast axis-aligned bounding-box pre-filter for
   candidate spatial overlaps across periodic boundaries.
-- **`distance_pairs(atoms, cutoff)`**: direct ASE `Atoms` wrapper with native
+- **`distance_pairs(quantities, p1, p2=None, cell=None, cutoff=...)`** &
+  **`neighbor_list(quantities, a, cutoff)`**: array-level (`distance_pairs`)
+  and `ase.Atoms`-level (`neighbor_list`) neighbor builders with native
   mixed-PBC support.
 
 ```python

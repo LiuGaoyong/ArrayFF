@@ -43,7 +43,8 @@ calc = model.to_calculator()
 
 - **`PQEqTorch`**：可训练 `chi`、`J`、`K_s` 与高斯半径 `radius`。能量梯度由包络定理保证精确；开启 `implicit=True`（默认）时，通过求解总电荷约束下的加边 Hessian 灵敏度方程使受力与应力也对参数可微（`implicit_solver="auto"` 在 $4N \le 128$ 时用稠密求解，超出后改用无矩阵 Hessian–向量积 MINRES；设为 `implicit=False` 时受力对这些参数的梯度为零）。
 - **`MEAMTorch`**：按元素训练 `alpha`、`beta`（4 项）、`t1..t3`、`esub`、`asub`、`re`、`rozero` 以及屏蔽上下界 `Cmin`/`Cmax`，保持 `ibar`、`Z` 与参考晶格固定并动态重算参考密度。
-- **`ReaxFFTorch`**：直接训练 `ffield` 文件中的 `general`、`atom`、`bond`、`offdiag`、`angle`、`torsion`、`hbond` 表项；每步在 PyTorch 内重建展开表，当成键半径超出缓存 `skin` 时自动刷新拓扑与近邻表。`charge_response="relaxed"` 下 `swa`/`swb` 的梯度包含电荷响应贡献。
+- **`ReaxFFTorch`**：直接训练 `ffield` 文件中的 `general`、`atom`、`bond`、`offdiag`、`angle`、`torsion`、`hbond` 表项；每步在 PyTorch 内重建展开表，当成键半径超出缓存 `skin` 时自动刷新拓扑与近邻表。对电荷相关参数（`chi`、`eta`、`gamma`、`swa`、`swb`）进行力/能量匹配训练时，请显式传入 `charge_response="relaxed"`（默认 `"frozen"` 与 LAMMPS `fix qeq/reaxff` 一致，会截断电荷梯度）。
+- **`QEqTorch` / `EEMTorch`**：经 `TorchModel`（解析路径）训练时电荷参数可直接获得梯度；若直接调用 `forces_tensor()`（默认 `method="autodiff"`）或自动微分应力，请显式设置 `charge_response="relaxed"` 以保留电荷参数梯度。
 - **`EMTTorch`**：对数参数化训练每元素的 7 个 EMT 参数（`E0`、`s0`、`V0`、`eta2`、`kappa`、`lambda`、`n0`，保证 `E0 < 0`），截断半径维持初始表设定。
 - **`DFTD3Torch`**：可训练阻尼参数（`s6`、`s8`、`a1`、`a2` 或 `rs6`、`rs8`、`alp`），具备解析能量/力/应力梯度。
 - **`NequIPTorch`**：在 `TorchModel` 与 `arrayff train` 内封装 `NequIPGNNModel`（需 `arrayff[nequip]`）。

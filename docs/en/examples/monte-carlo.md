@@ -93,6 +93,7 @@ Accelerate diffusive barriers with collective force-biased steps and track
 physical elapsed time with Mees *et al.* (2012) `TimeStampedMove`:
 
 ```python
+from ase import units
 from ase.build import bulk
 from arrayff.mc import ForceBiasMove, NVT, TimeStampedMove
 
@@ -107,7 +108,7 @@ fb = NVT(
     rng=3,
 ).run(steps=500)
 
-# Time-stamped force-bias MC (tfMC)
+# Time-stamped force-bias MC (tfMC); tf.time is in ASE time units (~10.1805 fs)
 tf = NVT(
     cu.copy(),
     "emt",
@@ -115,7 +116,8 @@ tf = NVT(
     moves=[TimeStampedMove(delta=0.06)],
     rng=4,
 ).run(steps=500)
-print(f"Simulated tfMC time = {tf.time[-1]:.4f} ps")
+time_ps = tf.time[-1] / (1000.0 * units.fs)
+print(f"Simulated tfMC time = {time_ps:.4f} ps ({tf.time[-1]:.4f} ASE time units)")
 ```
 
 ## 5. Using Arbitrary External ASE Calculators

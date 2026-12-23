@@ -2,7 +2,7 @@
 
 The [`tutorial/`](https://github.com/LiuGaoyong/ArrayFF/tree/main/tutorial)
 directory ships three end-to-end scientific workflows with runnable Python
-scripts, bilingual Jupyter notebooks, and precomputed summary results.
+scripts, interactive Jupyter notebooks, and precomputed summary results.
 
 ## 1. Cu(001) Surface Diffusion: tfMC vs. MD & TST (`tutorial/0-Diffusion-tfMC`)
 
@@ -11,7 +11,7 @@ scripts, bilingual Jupyter notebooks, and precomputed summary results.
   comparing time-stamped force-bias Monte Carlo (`TimeStampedMove`, Mees *et
   al.* 2012) against classical Langevin MD and 1D transition-state theory.
 - **Files**:
-  - Notebooks: [`tfMC.ipynb`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/0-Diffusion-tfMC/tfMC.ipynb) (EN) · [`tfMC_zh.ipynb`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/0-Diffusion-tfMC/tfMC_zh.ipynb) (中文)
+  - Notebook: [`tfMC.ipynb`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/0-Diffusion-tfMC/tfMC.ipynb)
   - Mathematical background: [`tfMC.md`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/0-Diffusion-tfMC/tfMC.md)
   - Batch runner: [`run_diffusion.py`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/0-Diffusion-tfMC/run_diffusion.py)
 
@@ -48,7 +48,7 @@ python benchmark_speed.py
   surface reconstruction on Pd(111) (36 and 400 Pd atoms) with
   `NequIP-OAM-S-0.1`.
 - **Files**:
-  - Notebooks: [`GCMC_MD.ipynb`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/2-Adsorption-GCMC-MD/GCMC_MD.ipynb) (EN) · [`GCMC_MD_zh.ipynb`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/2-Adsorption-GCMC-MD/GCMC_MD_zh.ipynb) (中文)
+  - Notebook: [`GCMC_MD.ipynb`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/2-Adsorption-GCMC-MD/GCMC_MD.ipynb)
   - Batch runner: [`run_gcmc_md.py`](https://github.com/LiuGaoyong/ArrayFF/blob/main/tutorial/2-Adsorption-GCMC-MD/run_gcmc_md.py)
 
 ```bash

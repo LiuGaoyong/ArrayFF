@@ -85,7 +85,7 @@ path = resolve_potential("Cu_zhou.eam.alloy", "eam")
 | Family (`kind`) | Files | Examples |
 | --- | ---: | --- |
 | `adp` | 2 | `AlCu.adp`, `Ni.adp` |
-| `dispersion` | 1 | `param_dftd3.npz` (95-element Grimme DFT-D3 table) |
+| `dispersion` | 1 | `param_dftd3.npz` (94-element `Z=1–94` Grimme DFT-D3 table) |
 | `eam` | 21 | `Cu_zhou.eam.alloy`, `Cu_mishin1.eam.alloy`, `AlCu.eam.alloy`, `AlFe_mm.eam.fs`, `NiAlH_jea.eam.alloy`, `CuAgAuNiPdPt..._Zhou04.eam.alloy` |
 | `interlayer` | 11 | `CC.KC`, `CC.KC-full`, `BNCH.ILP`, `BNC_MBD_bulk.ILP`, `CHAu.ILP` |
 | `meam` | 9 | `library.meam`, `Cu.meam`, `Ni.meam`, `AlSiMgCuFe.meam`, `MoCoNiVFeAlCr_2nn.meam` |
@@ -101,9 +101,22 @@ path = resolve_potential("Cu_zhou.eam.alloy", "eam")
 - **ReaxFF**: the triple-bond switch (integer), masses, hydrogen-bond types,
   and active interaction pairs stay fixed as in the initial `ffield` during
   training. ReaxFF does not expose per-atom energies, and the ReaxFF-LG format
-  (`ffield.reax.lg`) is not supported yet.
+  (`ffield.reax.lg`) is not supported yet. For force-matching training of
+  charge parameters (`chi`, `eta`, `gamma`) in `ReaxFFTorch`, enable
+  `charge_response="relaxed"`.
 - **MEAM**: `ibar=3` is checked against `method="autodiff"` only, not live
-  LAMMPS.
+  LAMMPS; LAMMPS short-range `zbl`, `erose_form=1`, `mixture_ref_t`, and
+  `gsmooth_factor` are not yet implemented.
+- **ILP**: currently implements the single-atomic-layer `ilp/graphene/hbn`
+  layer-detection and 3-neighbor normal construction; tri-layer TMD potentials
+  (`MoS2.ILP`, `TMD.ILP`, requiring `ilp/tmd` 6-neighbor sublayer normals) are
+  not yet supported.
+- **GCMC (`InsertDeleteMove` with `z_bounds`)**: requires laterally orthogonal
+  cells (`cell[0, 2] == cell[1, 2] == 0`) and `z_bounds` strictly inside
+  `[0, L_z)` (or `pbc[2] == False`).
+- **Composite spec kwargs**: per-component option dicts in `build_potential` /
+  `ArrayFFCalculator` / `TorchModel` require canonical registered names (e.g.,
+  `dftd3={...}`, not alias `d3={...}`).
 - **DFT-D3**: implements two-body Grimme D3 dispersion (`bj`, `bjm`, `zero`,
   `zerom`); the three-body Axilrod-Teller-Muto (ATM) term is not implemented.
 - **PQEq**: `relax(tol=1e-12)` is limited by `float64` precision (shell

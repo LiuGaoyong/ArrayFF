@@ -60,8 +60,10 @@ on the cached neighbor list:
   set `mass_exponent=0.25` for Bal & Neyts harmonic-curvature scaling) and
   mean physical timestep
   $\langle \Delta t \rangle = (\Delta / 3) \sqrt{\pi m_{\min} / (2 k_B T)}$
-  accumulated in `result.time` (rolled back cleanly on rejected Metropolis
-  trials).
+  accumulated in `result.time` in **ASE internal time units**
+  ($\text{\AA}\sqrt{\text{u}/\text{eV}} \approx 10.1805\,\text{fs}$; divide by
+  `1000.0 * ase.units.fs` to convert to picoseconds) and rolled back cleanly on
+  rejected Metropolis trials.
 
 See [Monte Carlo Workflows](../examples/monte-carlo.md) and
 [Research Tutorials](../examples/tutorials.md) for runnable examples and
