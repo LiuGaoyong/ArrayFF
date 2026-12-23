@@ -40,7 +40,7 @@ _LAMMPS = (
     "test_interlayer.py::test_interlayer_tmd_matches_lammps",
     "test_snap.py::test_snap_matches_lammps",
     "test_table_hybrid.py::test_hybrid_and_table_match_lammps",
-    "test_v041_batch3.py::test_tersoff_zbl_and_snap_rmin0_match_lammps",
+    "test_torch_gradients_and_lammps_parity.py::test_tersoff_zbl_and_snap_rmin0_match_lammps",
     "test_coulomb.py::test_coulomb_matches_lammps",
     "test_qeq.py::test_qeq_and_eem_match_lammps",
     "test_uf3.py::test_uf2_and_uf3_match_lammps_live",

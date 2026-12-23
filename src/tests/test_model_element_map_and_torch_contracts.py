@@ -1,4 +1,4 @@
-"""Comprehensive regression tests for Round 6 fixes, refactors, and speedups."""
+"""Tests for element_map, Torch potential contracts, MC, and I/O."""
 
 from __future__ import annotations
 
@@ -275,7 +275,7 @@ def test_emt_asap_cutoff_disables_batching():
         m.evaluate_batch([cu, cu])
 
 
-def test_mc_regressions():
+def test_mc_exchange_volume_and_fixatoms_invariants():
     from arrayff.mc.force_bias import sample_mees_xi
     from arrayff.mc.local import LocalEnergy
     from arrayff.mc.moves import DisplacementMove, InsertDeleteMove, VolumeMove
@@ -376,7 +376,7 @@ def test_mc_regressions():
         NVE(cu, lj, demon_energy=-1.0)
 
 
-def test_io_and_export_regressions(tmp_path):
+def test_potential_io_and_export_contracts(tmp_path):
     # io.__init__ exports all new readers/writers
     for fn in (
         read_adp,

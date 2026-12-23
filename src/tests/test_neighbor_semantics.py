@@ -1,4 +1,4 @@
-"""Regression tests for neighbour-list correctness fixes."""
+"""Tests for neighbour-list, MIC, cache, and dispatch semantics."""
 
 from __future__ import annotations
 
@@ -93,7 +93,7 @@ def test_builder_auto_prefers_vesin_and_falls_back(monkeypatch):
     assert pairs_auto == pairs_ref
 
 
-def test_second_pass_neighbor_mic_cache_and_dispatch_regressions():
+def test_neighbor_mic_cache_and_dispatch_edge_cases():
     """Regressions from second-pass audit:
     - pymatgen periodic cutoff=0.0 shift sign convention;
     - mixed/zero-cell pbc=True normalization in _mixed_pbc_aux_atoms & vesin;

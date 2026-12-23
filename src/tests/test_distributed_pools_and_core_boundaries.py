@@ -1,4 +1,4 @@
-"""Regression tests for v0.4.1 Batch 5 (MPI chunking, Ray/Dask/Joblib, core)."""
+"""Tests for MPI chunking, Ray/Dask/Joblib pools, and core boundaries."""
 
 from __future__ import annotations
 

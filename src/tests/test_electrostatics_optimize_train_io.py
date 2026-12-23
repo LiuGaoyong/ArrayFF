@@ -1,4 +1,4 @@
-"""Regression tests for v0.4.1 Batch 4 (electrostatics, optimize, train, IO)."""
+"""Tests for electrostatics solvers, optimization, training, and I/O."""
 
 from __future__ import annotations
 

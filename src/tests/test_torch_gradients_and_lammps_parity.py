@@ -1,4 +1,4 @@
-"""Regression tests for v0.4.1 Batch 3 (gradients, models, registry)."""
+"""Tests for Torch parameter gradients, model interfaces, and LAMMPS parity."""
 
 from __future__ import annotations
 
@@ -319,7 +319,7 @@ def test_uf3_fit_with_torch_module_and_nonperiodic_stresses():
     assert isinstance(fitted.as_potential(), UF3)
 
 
-def test_external_ase_reset_and_nequip_fixes():
+def test_external_ase_reset_and_nequip_inference():
     torch = pytest.importorskip("torch")
     from arrayff.models.external.nequip import NequIP, atoms_to_atomic_data
 
