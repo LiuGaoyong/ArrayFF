@@ -11,26 +11,48 @@
         - parse_spec
         - register_potential
 
-## Base & Composite Potentials
+## Base, Composite & External Adapters
 
 ::: arrayff.models.base.Potential
 ::: arrayff.models.composite.CompositePotential
+::: arrayff.models.external.base.ExternalASEPotential
+::: arrayff.models.external.nequip.NequIP
 
 ## ASE Calculator
 
 ::: arrayff.interfaces.ase.ArrayFFCalculator
 
-## Representative Short-Range, Many-Body & Dispersion Models
+## Pairwise Potentials
 
 ::: arrayff.models.pairwise.lj.LennardJones
+::: arrayff.models.pairwise.lj93.LennardJones93
 ::: arrayff.models.pairwise.morse.Morse
 ::: arrayff.models.pairwise.buck.Buckingham
 ::: arrayff.models.pairwise.zbl.ZBL
+
+## Embedded-Atom, Bond-Order & Angular Potentials
+
 ::: arrayff.models.emt.emt.EMT
 ::: arrayff.models.eam.eam.EAM
-::: arrayff.models.meam.meam.MEAM
+::: arrayff.models.adp.adp.ADP
 ::: arrayff.models.sw.StillingerWeber
 ::: arrayff.models.tersoff.Tersoff
+::: arrayff.models.vashishta.vashishta.Vashishta
+::: arrayff.models.meam.meam.MEAM
+
+## 2D Interlayer, Basis, Reactive & Dispersion Potentials
+
+::: arrayff.models.interlayer.kc.KolmogorovCrespi
+::: arrayff.models.interlayer.ilp.ILP
+::: arrayff.models.snap.snap.SNAP
+::: arrayff.models.snap.fit.ridge_fit
+::: arrayff.models.uf.uf3.UF2
+::: arrayff.models.uf.uf3.UF3
+::: arrayff.models.uf.fit
+    options:
+      members:
+        - ridge_fit
+        - template
 ::: arrayff.models.reaxff.ReaxFF
 ::: arrayff.models.dispersion.DFTD3
 

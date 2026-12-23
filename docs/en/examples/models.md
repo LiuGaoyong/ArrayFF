@@ -1,21 +1,21 @@
 # Potential Models Examples
 
-ArrayFF offers a single uniform interface across 20+ classical, reactive,
-interlayer, dispersion, electrostatic, and machine-learned potentials.
+ArrayFF offers a single uniform interface across 24 registered classical,
+reactive, interlayer, dispersion, electrostatic, and machine-learned
+potentials.
 
-## 1. Unified Spec Builder & Bundled Parameter Files
+## 1. Bundled Parameter Library & File-Based Potentials
 
 File-based potentials automatically resolve bundled parameter files shipped
-under `arrayff.data` (or any local file path):
+under `arrayff.data` (or accept any local file path):
 
 ```python
 from ase.build import bulk
-from arrayff import build_potential
 from arrayff.data import list_potentials, resolve_potential
-from arrayff.models import EAM, MEAM, StillingerWeber, Tersoff
+from arrayff.models import MEAM, StillingerWeber, Tersoff
 
 # List bundled parameter files for a family
-print(list_potentials("meam"))
+print("MEAM files:", list_potentials("meam"))
 
 cu = bulk("Cu", "fcc", a=3.62, cubic=True).repeat((2, 2, 2))
 si = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 2, 2))
@@ -48,20 +48,20 @@ atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
 emt_np = EMT(backend="numpy")
 e_np, f_np = emt_np.energy_and_forces(atoms)
 
-# Compiled JAX+JIT (ideal for long MD / relaxations)
+# Compiled JAX+JIT (ideal for long MD / relaxations; requires arrayff[jax])
 # emt_jax = EMT(backend="jax", jit=True)
 
-# Compare analytic forces vs automatic differentiation (requires arrayff[autograd] or torch/jax)
+# Analytic forces (or method="autodiff" with arrayff[autograd] / torch / jax)
 lj = LennardJones(cutoff=8.0, sigma=3.405, epsilon=0.01032, backend="numpy")
 e_ana, f_ana = lj.energy_and_forces(atoms, method="analytic")
-# e_ad, f_ad = lj.energy_and_forces(atoms, method="autodiff")
+print(f"EMT E = {e_np:.4f} eV, LJ E = {e_ana:.4f} eV")
 ```
 
 ## 3. Additive Composites: Dispersion (`DFT-D3`) & Charge Equilibration (`QEq` / `PQEq`)
 
 ```python
 from ase.build import molecule
-from arrayff import ArrayFFCalculator, build_potential
+from arrayff import ArrayFFCalculator
 from arrayff.models import DFTD3, LennardJones
 from arrayff.models.electrostatics import PQEq, QEq
 
@@ -76,17 +76,17 @@ composite = lj + qeq + d3
 res = composite.evaluate(water, properties=("energy", "forces", "charges"))
 print("Composite E:", res["energy"], "Charges:", res["charges"])
 
-# Option B: Spec string + ASE Calculator
+# Option B: Spec string + ASE Calculator (per-component dicts use canonical names)
 water.calc = ArrayFFCalculator(
     "lj+qeq+d3",
     lj={"sigma": 3.16, "epsilon": 0.0067, "cutoff": 8.0},
     qeq={"chi": {8: 8.5, 1: 4.5}, "J": {8: 10.0, 1: 12.0}},
-    d3={"functional": "pbe", "damping": "bj"},
+    dftd3={"functional": "pbe", "damping": "bj"},
     backend="numpy",
 )
 print("ASE E:", water.get_potential_energy())
 
-# Option C: Polarizable Charge Equilibration (PQEq) with universal preset
+# Option C: Polarizable Charge Equilibration (PQEq) with 103-element universal preset
 pqeq = PQEq(preset="universal", backend="numpy")
 pq_res = pqeq.evaluate(
     water, properties=("energy", "forces", "charges", "shell_displacements")
@@ -94,12 +94,12 @@ pq_res = pqeq.evaluate(
 print("PQEq E:", pq_res["energy"])
 ```
 
-## 4. ReaxFF & Element Mapping
+## 4. ReaxFF & `element_map`
 
 ```python
-from ase.build import molecule
+from ase.build import bulk, molecule
 from arrayff.data import resolve_potential
-from arrayff.models import ReaxFF
+from arrayff.models import EAM, ReaxFF
 
 ethanol = molecule("CH3CH2OH")
 ethanol.center(vacuum=6.0)
@@ -111,9 +111,18 @@ reax = ReaxFF(
 )
 e, f = reax.energy_and_forces(ethanol)
 print(f"ReaxFF ethanol: E = {e:.4f} eV, max|F| = {abs(f).max():.4f} eV/A")
+
+# Map a potential file's species ("Cu") onto another species in Atoms ("Ag")
+ag = bulk("Ag", "fcc", a=4.09, cubic=True)
+eam_mapped = EAM(
+    resolve_potential("Cu_zhou.eam.alloy", "eam"),
+    element_map={"Cu": "Ag"},
+    backend="numpy",
+)
+print("Remapped EAM energy (eV):", eam_mapped.energy(ag))
 ```
 
-## 5. Batched Evaluation & Differentiable PyTorch Training
+## 5. Batched Evaluation, Closed-Form `ridge_fit` & Differentiable Training
 
 ```python
 from ase.build import bulk
@@ -135,7 +144,17 @@ End-to-end parameter fitting with `TorchModel` (requires `arrayff[torch]`):
 
 ```python
 import torch
+from ase.build import molecule
 from arrayff import TorchModel
+
+frames_h2o = []
+for seed in range(4):
+    w = molecule("H2O")
+    w.center(vacuum=6.0)
+    w.rattle(stdev=0.03, seed=seed)
+    frames_h2o.append(w)
+
+target_energies = torch.zeros(len(frames_h2o), dtype=torch.float64)
 
 model = TorchModel(
     "lj+qeq",
@@ -151,3 +170,6 @@ optimizer.step()
 # Convert trained weights directly back to a standalone ASE calculator
 calc = model.to_calculator()
 ```
+
+See [Training & Parameter Export](../user-guide/training.md) for `UF3` / `SNAP`
+closed-form `ridge_fit`, `torch.compile`, and LAMMPS parameter export.

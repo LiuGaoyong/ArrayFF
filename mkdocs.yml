@@ -68,20 +68,25 @@ plugins:
             User Guide: 用户指南
             Architecture & Backends: 架构与多后端调度
             Potentials & Composites: 势函数与组合势
+            Training & Export: 力场训练与参数导出
             Monte Carlo Sampling: 蒙特卡洛采样（MC）
+            Optimization & MIC Geometry: 结构优化与混合周期几何
             Parallel & HPC Engine: 并行与超算引擎（Parallel）
+            Validation & Bundled Data: 验证精度与内置势库
             Performance & Scaling: 性能与并行效率分析
             Examples: 使用示例
             Overview: 示例总览
             Potential Models: 势函数调用示例
             Monte Carlo Workflows: 蒙特卡洛示例
             Parallel & Slurm HPC: 并行与 Slurm 超算示例
+            Research Tutorials: 科研完整教程
             API Reference: API 参考
             API Overview: API 总览
             Potentials & ASE: 势函数与 ASE 接口
             Monte Carlo (mc): 蒙特卡洛模块（mc）
             Parallel Engine (parallel): 并行引擎（parallel）
             Neighbors, Training & CLI: 近邻、训练与命令行
+            Optimization, Data & I/O: 优化、势文件库与读写
             Developer & Release: 开发者与发布
             Release & GitHub Pages: 发布与 GitHub Pages 指南
   - mkdocstrings:
@@ -146,19 +151,24 @@ nav:
   - User Guide:
       - Architecture & Backends: user-guide/architecture.md
       - Potentials & Composites: user-guide/potentials.md
+      - Training & Export: user-guide/training.md
       - Monte Carlo Sampling: user-guide/monte-carlo.md
+      - Optimization & MIC Geometry: user-guide/optimization-and-neighbors.md
       - Parallel & HPC Engine: user-guide/parallel.md
+      - Validation & Bundled Data: user-guide/validation-and-data.md
       - Performance & Scaling: user-guide/performance.md
   - Examples:
       - Overview: examples/index.md
       - Potential Models: examples/models.md
       - Monte Carlo Workflows: examples/monte-carlo.md
       - Parallel & Slurm HPC: examples/parallel-hpc.md
+      - Research Tutorials: examples/tutorials.md
   - API Reference:
       - API Overview: api/index.md
       - Potentials & ASE: api/models.md
       - Monte Carlo (mc): api/mc.md
       - Parallel Engine (parallel): api/parallel.md
       - Neighbors, Training & CLI: api/neighbors-and-train.md
+      - Optimization, Data & I/O: api/optimize-and-data.md
   - Developer & Release:
       - Release & GitHub Pages: developer/release-and-pages.md

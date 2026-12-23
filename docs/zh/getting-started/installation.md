@@ -37,11 +37,15 @@ ArrayFF 要求 **Python >= 3.12**，核心强制依赖极其精简，便于在�
 | 扩展名 | 安装命令 | 用途说明 |
 | --- | --- | --- |
 | `autograd` | `pip install "arrayff[autograd]"` | NumPy 自动微分（`method="autodiff"`） |
+| `autoray` | `pip install "arrayff[autoray]"` | 跨后端数组分发层（安装 `torch`/`jax` 时自动拉取） |
 | `torch` | `pip install "arrayff[torch]"` | PyTorch 后端、GPU/MPS、`TorchModel` 与 `arrayff train` |
 | `jax` | `pip install "arrayff[jax]"` | JAX + `jax.jit` 编译加速推理 |
+| `sklearn` | `pip install "arrayff[sklearn]"` | `scikit-learn` `NearestNeighbors` 近邻表构建器 |
 | `builders` | `pip install "arrayff[builders]"` | 高速近邻表构建器（`vesin`、`matscipy`、`pymatgen`、`scikit-learn`） |
+| `uf3`、`reaxff` | `pip install "arrayff[uf3]"` | UF3 / ReaxFF 的可选 NumPy `method="autodiff"` 栈（解析力仅需核心依赖即可运行） |
 | `yaml` | `pip install "arrayff[yaml]"` | `arrayff train` 的 YAML 配置文件支持 |
 | `nequip` | `pip install "arrayff[nequip]"` | 外部编译版 `.nequip.pth` 与 `NequIPTorch` 适配层 |
+| `parallel` | `pip install "arrayff[parallel]"` | 向后兼容别名（`joblib` 与 `threadpoolctl` 已升级为核心强制依赖） |
 | `mpi` | `pip install "arrayff[mpi]"` | 基于 `mpi4py` 的原生 RDMA `MPIWorkerPool` 与 `MPISession` |
 | `dask` | `pip install "arrayff[dask]"` | 分布式 `DaskExecutor` 与 `DaskWorkerPool` |
 | `dask-mpi` | `pip install "arrayff[dask-mpi]"` | Slurm 超算多节点 `DaskMPISession`（`mpirun` / `srun` 直接启动） |

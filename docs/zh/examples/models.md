@@ -1,8 +1,8 @@
 # 势函数调用示例
 
-ArrayFF 为 20 余种经典力场、反应力场、层间范德华势、色散校正、电荷平衡与机器学习势提供高度统一的调用接口。
+ArrayFF 为 24 种注册经典力场、反应力场、层间范德华势、色散校正、电荷平衡与机器学习势提供高度统一的调用接口。
 
-## 1. 内置势文件库与统一构建器
+## 1. 内置势文件库与文件型势函数
 
 基于参数文件的势函数会自动从 `arrayff.data` 内置势库解析文件（同样支持传入本地任意路径）：
 
@@ -12,7 +12,7 @@ from arrayff.data import list_potentials, resolve_potential
 from arrayff.models import MEAM, StillingerWeber, Tersoff
 
 # 查看内置 MEAM 势文件列表
-print(list_potentials("meam"))
+print("MEAM 文件:", list_potentials("meam"))
 
 cu = bulk("Cu", "fcc", a=3.62, cubic=True).repeat((2, 2, 2))
 si = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 2, 2))
@@ -45,13 +45,13 @@ atoms = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
 emt_np = EMT(backend="numpy")
 e_np, f_np = emt_np.energy_and_forces(atoms)
 
-# 编译态 JAX+JIT（适合长程 MD 与大批量结构弛豫）
+# 编译态 JAX+JIT（适合长程 MD 与大批量结构弛豫；需安装 arrayff[jax]）
 # emt_jax = EMT(backend="jax", jit=True)
 
-# 对比解析力与自动微分力（需安装 arrayff[autograd] 或 torch/jax）
+# 解析力（亦可通过 arrayff[autograd] / torch / jax 启用 method="autodiff"）
 lj = LennardJones(cutoff=8.0, sigma=3.405, epsilon=0.01032, backend="numpy")
 e_ana, f_ana = lj.energy_and_forces(atoms, method="analytic")
-# e_ad, f_ad = lj.energy_and_forces(atoms, method="autodiff")
+print(f"EMT E = {e_np:.4f} eV, LJ E = {e_ana:.4f} eV")
 ```
 
 ## 3. 加和组合势：色散（`DFT-D3`）与电荷平衡（`QEq` / `PQEq`）
@@ -73,12 +73,12 @@ composite = lj + qeq + d3
 res = composite.evaluate(water, properties=("energy", "forces", "charges"))
 print("组合势总能量:", res["energy"], "电荷分布:", res["charges"])
 
-# 方式 B：表达式字符串挂载为 ASE Calculator
+# 方式 B：表达式字符串挂载为 ASE Calculator（组件参数字典使用规范注册名）
 water.calc = ArrayFFCalculator(
     "lj+qeq+d3",
     lj={"sigma": 3.16, "epsilon": 0.0067, "cutoff": 8.0},
     qeq={"chi": {8: 8.5, 1: 4.5}, "J": {8: 10.0, 1: 12.0}},
-    d3={"functional": "pbe", "damping": "bj"},
+    dftd3={"functional": "pbe", "damping": "bj"},
     backend="numpy",
 )
 print("ASE 能量:", water.get_potential_energy())
@@ -91,12 +91,12 @@ pq_res = pqeq.evaluate(
 print("PQEq 能量:", pq_res["energy"])
 ```
 
-## 4. 反应力场（ReaxFF）
+## 4. 反应力场（ReaxFF）与 `element_map` 物种映射
 
 ```python
-from ase.build import molecule
+from ase.build import bulk, molecule
 from arrayff.data import resolve_potential
-from arrayff.models import ReaxFF
+from arrayff.models import EAM, ReaxFF
 
 ethanol = molecule("CH3CH2OH")
 ethanol.center(vacuum=6.0)
@@ -108,6 +108,15 @@ reax = ReaxFF(
 )
 e, f = reax.energy_and_forces(ethanol)
 print(f"ReaxFF 乙醇: E = {e:.4f} eV, max|F| = {abs(f).max():.4f} eV/A")
+
+# 使用 element_map 将势文件中的物种（"Cu"）映射到目标结构中的原子（"Ag"）
+ag = bulk("Ag", "fcc", a=4.09, cubic=True)
+eam_mapped = EAM(
+    resolve_potential("Cu_zhou.eam.alloy", "eam"),
+    element_map={"Cu": "Ag"},
+    backend="numpy",
+)
+print("映射后 EAM 能量 (eV):", eam_mapped.energy(ag))
 ```
 
 ## 5. 批量推理与 PyTorch 端到端参数拟合
@@ -132,7 +141,17 @@ print("应力形状:", batch_out["stress"].shape)   # (4, 3, 3)
 
 ```python
 import torch
+from ase.build import molecule
 from arrayff import TorchModel
+
+frames_h2o = []
+for seed in range(4):
+    w = molecule("H2O")
+    w.center(vacuum=6.0)
+    w.rattle(stdev=0.03, seed=seed)
+    frames_h2o.append(w)
+
+target_energies = torch.zeros(len(frames_h2o), dtype=torch.float64)
 
 model = TorchModel(
     "lj+qeq",
@@ -148,3 +167,5 @@ optimizer.step()
 # 将训练后的权重直接转换为独立的 ASE 计算器
 calc = model.to_calculator()
 ```
+
+关于 `UF3`/`SNAP` 闭式 `ridge_fit`、`torch.compile` 与原生 LAMMPS 势文件导出，请参见 [力场训练与参数导出](../user-guide/training.md)。

@@ -31,6 +31,7 @@ print("共评估:", len(scores), "首项结果:", scores[0])
 在常驻 Worker 槽位内预热势函数，并通过 `pool.scatter(..., broadcast=True)` + `MethodCacheSpec` + `WorkerCacheMixin` 避免重复序列化大型只读数组：
 
 ```python
+# 保存为 meam_worker.py（供示例 2、3、4 复用）
 import numpy as np
 from ase import Atoms
 from ase.build import bulk
@@ -66,38 +67,41 @@ class MEAMWorker(WorkerCacheMixin):
         res = self._meam.evaluate(atoms, properties=("energy", "forces"))
         return float(res["energy"])
 
-cu = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((4, 4, 4))
-rng = np.random.default_rng(0)
-deltas = [rng.normal(0.0, 0.02, cu.positions.shape) for _ in range(128)]
+if __name__ == "__main__":
+    cu = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((4, 4, 4))
+    rng = np.random.default_rng(0)
+    deltas = [rng.normal(0.0, 0.02, cu.positions.shape) for _ in range(128)]
 
-specs = {
-    "eval_shifted": MethodCacheSpec(
-        latest_slots={0: "pos", 1: "cell", 2: "nums"},
-        affinity_arg=0,
-    )
-}
-
-with LocalWorkerPool(
-    MEAMWorker, size=4, worker_threads=1, method_cache_specs=specs
-) as pool:
-    # 一次性放入零拷贝 POSIX 共享内存
-    with (
-        pool.scatter(cu.positions.copy(), broadcast=True) as h_pos,
-        pool.scatter(cu.cell.array.copy(), broadcast=True) as h_cell,
-        pool.scatter(cu.numbers.copy(), broadcast=True) as h_nums,
-    ):
-        ck = {0: h_pos.key, 1: h_cell.key, 2: h_nums.key}
-        energies = list(
-            iter_ordered_pool(
-                pool,
-                "eval_shifted",
-                deltas,
-                args_fn=lambda d: (h_pos, h_cell, h_nums, d),
-                cache_keys_fn=lambda _d: ck,
-            )
+    specs = {
+        "eval_shifted": MethodCacheSpec(
+            latest_slots={0: "pos", 1: "cell", 2: "nums"},
+            affinity_arg=0,
         )
-print(f"完成 {len(energies)} 帧 256 原子 Cu 评估；首帧能量 = {energies[0]:.4f} eV")
+    }
+
+    with LocalWorkerPool(
+        MEAMWorker, size=4, worker_threads=1, method_cache_specs=specs
+    ) as pool:
+        # 一次性放入零拷贝 POSIX 共享内存
+        with (
+            pool.scatter(cu.positions.copy(), broadcast=True) as h_pos,
+            pool.scatter(cu.cell.array.copy(), broadcast=True) as h_cell,
+            pool.scatter(cu.numbers.copy(), broadcast=True) as h_nums,
+        ):
+            ck = {0: h_pos.key, 1: h_cell.key, 2: h_nums.key}
+            energies = list(
+                iter_ordered_pool(
+                    pool,
+                    "eval_shifted",
+                    deltas,
+                    args_fn=lambda d: (h_pos, h_cell, h_nums, d),
+                    cache_keys_fn=lambda _d: ck,
+                )
+            )
+    print(f"完成 {len(energies)} 帧 256 原子 Cu 评估；首帧能量 = {energies[0]:.4f} eV")
 ```
+
+如需通过单个配置参数在 `"serial"`、`"multiprocessing"`、`"mpi"`、`"dask"`、`"ray"` 或 `"auto"` 之间一键切换后端，请直接调用统一工厂 `get_worker_pool(MEAMWorker, backend=backend, size=4, worker_threads=1)`。
 
 ## 3. 跨节点原生 RDMA 常驻池（`MPIWorkerPoolSession`）
 
@@ -113,6 +117,7 @@ from arrayff.parallel import (
     isolate_ase_mpi,
     iter_ordered_pool,
 )
+from meam_worker import MEAMWorker
 
 def main() -> None:
     isolate_ase_mpi()  # 防止 ASE 误绑定 MPI.COMM_WORLD
@@ -185,12 +190,16 @@ mpirun -np "$SLURM_NTASKS" python run_mpi_pool.py
 ```python
 # 保存为 run_dask_mpi.py
 import argparse
+import numpy as np
+from ase.build import bulk
 from arrayff.parallel import (
     DaskWorkerPool,
+    MethodCacheSpec,
     bootstrap_dask_mpi,
     isolate_ase_mpi,
     iter_ordered_pool,
 )
+from meam_worker import MEAMWorker
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -200,15 +209,40 @@ def main() -> None:
     isolate_ase_mpi()
     bootstrap_dask_mpi(worker_threads=1, interface=args.interface)
 
+    cu = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((4, 4, 4))
+    rng = np.random.default_rng(42)
+    deltas = [rng.normal(0.0, 0.02, cu.positions.shape) for _ in range(4032)]
+    specs = {
+        "eval_shifted": MethodCacheSpec(
+            latest_slots={0: "pos", 1: "cell", 2: "nums"},
+            affinity_arg=0,
+        )
+    }
+
     with DaskWorkerPool(
         MEAMWorker,
         use_mpi=True,
         worker_threads=1,
         interface=args.interface,
         use_actors=True,           # 2 跳 Client<->Worker 直连 RPC（吞吐翻倍）
+        method_cache_specs=specs,
         shutdown_mpi_on_exit=True,
     ) as pool:
-        results = list(iter_ordered_pool(pool, "eval_shifted", tasks, args_fn=lambda t: t))
+        with (
+            pool.scatter(cu.positions.copy(), broadcast=True) as h_pos,
+            pool.scatter(cu.cell.array.copy(), broadcast=True) as h_cell,
+            pool.scatter(cu.numbers.copy(), broadcast=True) as h_nums,
+        ):
+            ck = {0: h_pos.key, 1: h_cell.key, 2: h_nums.key}
+            results = list(
+                iter_ordered_pool(
+                    pool,
+                    "eval_shifted",
+                    deltas,
+                    args_fn=lambda d: (h_pos, h_cell, h_nums, d),
+                    cache_keys_fn=lambda _d: ck,
+                )
+            )
         print(f"DaskWorkerPool（{pool.size} Workers）：完成 {len(results)} 帧评估")
 
 if __name__ == "__main__":

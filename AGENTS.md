@@ -28,13 +28,15 @@ The full suite runs in well under a minute with `-n 8`. `addopts` sets
 | Package | Responsibility |
 | --- | --- |
 | `arrayff.core` | `do` dispatch (NumPy / autograd built in, torch / JAX through autoray), `ad` transforms, `jit`, `System`, B-splines, switching functions |
-| `arrayff.neighbors` | pair tables (edge list or padded), triplets / quadruplets, `NeighborCache` (Verlet skin) |
+| `arrayff.data` | Bundled potential parameter files (11 families) and lookup helpers (`resolve_potential`, `list_potentials`) |
+| `arrayff.neighbors` | pair tables (edge list or padded), mixed-PBC `MICKDTree` / `displacements_mic`, triplets / quadruplets, `NeighborCache` (Verlet skin) |
 | `arrayff.models` | potentials, charge models, the registry (`"lj+qeq"` specs), composites, the `XxxTorch` modules |
 | `arrayff.engine` | `Evaluator`: analytic vs autodiff split, compilation, strain stress |
 | `arrayff.io` | file readers and writers, `export(model, path)` |
 | `arrayff.interfaces` | `ArrayFFCalculator` (ASE), `TorchModel` |
+| `arrayff.train` | training engine (`Trainer`, EMA, LR schedulers, loss schedules, checkpointing) |
 | `arrayff.mc` | Monte Carlo samplers and moves |
-| `arrayff.optimize` | ASE optimization helpers (`call_optimization`) |
+| `arrayff.optimize` | ASE optimization, NEB, dimer and vibration helpers (`call_optimization`, `call_neb`, `call_dimer`, `call_vib`) |
 | `arrayff.parallel` | Multi-backend parallel executors (`serial`, `thread`, `multiprocessing`, `joblib`, optional `ray`, `dask`, `dask-mpi`, `mpi`), persistent worker pools, broadcast handles, streaming reorderers, thread pinning and POSIX shared memory |
 | `arrayff.cli` | `arrayff train` / `eval` / `export` / `mc` |
 
@@ -84,7 +86,7 @@ hands them to the `Evaluator`; it differentiates `total_energy` for whatever
 - Keep `CHANGELOG.md` synchronized with PyPI releases: link every release
   entry to its PyPI page (`https://pypi.org/project/arrayff/<version>/`) and
   GitHub tag, keep `pyproject.toml`'s `[project.urls].Changelog` pointing to
-  `CHANGELOG.md`, and mark upcoming versions (e.g. `0.3.0`) as unreleased
+  `CHANGELOG.md`, and mark upcoming versions (e.g. `0.5.0`) as unreleased
   until published to PyPI.
 - Whenever the package version (or dependencies) in `pyproject.toml` is
   updated, always run both `uv lock` and `pixi lock` from the repository root

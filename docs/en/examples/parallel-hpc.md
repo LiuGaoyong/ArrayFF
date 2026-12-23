@@ -36,6 +36,7 @@ arrays via `pool.scatter(..., broadcast=True)` + `MethodCacheSpec` +
 `WorkerCacheMixin`:
 
 ```python
+# save as meam_worker.py (imported by examples 2, 3, and 4)
 import numpy as np
 from ase import Atoms
 from ase.build import bulk
@@ -71,38 +72,43 @@ class MEAMWorker(WorkerCacheMixin):
         res = self._meam.evaluate(atoms, properties=("energy", "forces"))
         return float(res["energy"])
 
-cu = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((4, 4, 4))
-rng = np.random.default_rng(0)
-deltas = [rng.normal(0.0, 0.02, cu.positions.shape) for _ in range(128)]
+if __name__ == "__main__":
+    cu = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((4, 4, 4))
+    rng = np.random.default_rng(0)
+    deltas = [rng.normal(0.0, 0.02, cu.positions.shape) for _ in range(128)]
 
-specs = {
-    "eval_shifted": MethodCacheSpec(
-        latest_slots={0: "pos", 1: "cell", 2: "nums"},
-        affinity_arg=0,
-    )
-}
-
-with LocalWorkerPool(
-    MEAMWorker, size=4, worker_threads=1, method_cache_specs=specs
-) as pool:
-    # Stage shared NumPy arrays once into zero-copy POSIX shared memory
-    with (
-        pool.scatter(cu.positions.copy(), broadcast=True) as h_pos,
-        pool.scatter(cu.cell.array.copy(), broadcast=True) as h_cell,
-        pool.scatter(cu.numbers.copy(), broadcast=True) as h_nums,
-    ):
-        ck = {0: h_pos.key, 1: h_cell.key, 2: h_nums.key}
-        energies = list(
-            iter_ordered_pool(
-                pool,
-                "eval_shifted",
-                deltas,
-                args_fn=lambda d: (h_pos, h_cell, h_nums, d),
-                cache_keys_fn=lambda _d: ck,
-            )
+    specs = {
+        "eval_shifted": MethodCacheSpec(
+            latest_slots={0: "pos", 1: "cell", 2: "nums"},
+            affinity_arg=0,
         )
-print(f"Evaluated {len(energies)} 256-atom Cu frames; E0 = {energies[0]:.4f} eV")
+    }
+
+    with LocalWorkerPool(
+        MEAMWorker, size=4, worker_threads=1, method_cache_specs=specs
+    ) as pool:
+        # Stage shared NumPy arrays once into zero-copy POSIX shared memory
+        with (
+            pool.scatter(cu.positions.copy(), broadcast=True) as h_pos,
+            pool.scatter(cu.cell.array.copy(), broadcast=True) as h_cell,
+            pool.scatter(cu.numbers.copy(), broadcast=True) as h_nums,
+        ):
+            ck = {0: h_pos.key, 1: h_cell.key, 2: h_nums.key}
+            energies = list(
+                iter_ordered_pool(
+                    pool,
+                    "eval_shifted",
+                    deltas,
+                    args_fn=lambda d: (h_pos, h_cell, h_nums, d),
+                    cache_keys_fn=lambda _d: ck,
+                )
+            )
+    print(f"Evaluated {len(energies)} 256-atom Cu frames; E0 = {energies[0]:.4f} eV")
 ```
+
+To switch backends via a single configuration parameter (`"serial"`,
+`"multiprocessing"`, `"mpi"`, `"dask"`, `"ray"`, or `"auto"`), use the unified
+factory `get_worker_pool(MEAMWorker, backend=backend, size=4, worker_threads=1)`.
 
 ## 3. Multi-Node Native RDMA Pool (`MPIWorkerPoolSession`)
 
@@ -120,6 +126,7 @@ from arrayff.parallel import (
     isolate_ase_mpi,
     iter_ordered_pool,
 )
+from meam_worker import MEAMWorker
 
 def main() -> None:
     isolate_ase_mpi()  # Prevent ASE from touching MPI.COMM_WORLD
@@ -194,12 +201,16 @@ IPoIB/RoCE):
 ```python
 # save as run_dask_mpi.py
 import argparse
+import numpy as np
+from ase.build import bulk
 from arrayff.parallel import (
     DaskWorkerPool,
+    MethodCacheSpec,
     bootstrap_dask_mpi,
     isolate_ase_mpi,
     iter_ordered_pool,
 )
+from meam_worker import MEAMWorker
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -209,15 +220,40 @@ def main() -> None:
     isolate_ase_mpi()
     bootstrap_dask_mpi(worker_threads=1, interface=args.interface)
 
+    cu = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((4, 4, 4))
+    rng = np.random.default_rng(42)
+    deltas = [rng.normal(0.0, 0.02, cu.positions.shape) for _ in range(4032)]
+    specs = {
+        "eval_shifted": MethodCacheSpec(
+            latest_slots={0: "pos", 1: "cell", 2: "nums"},
+            affinity_arg=0,
+        )
+    }
+
     with DaskWorkerPool(
         MEAMWorker,
         use_mpi=True,
         worker_threads=1,
         interface=args.interface,
         use_actors=True,          # 2-hop direct Client<->Worker RPCs (2x faster)
+        method_cache_specs=specs,
         shutdown_mpi_on_exit=True,
     ) as pool:
-        results = list(iter_ordered_pool(pool, "eval_shifted", tasks, args_fn=lambda t: t))
+        with (
+            pool.scatter(cu.positions.copy(), broadcast=True) as h_pos,
+            pool.scatter(cu.cell.array.copy(), broadcast=True) as h_cell,
+            pool.scatter(cu.numbers.copy(), broadcast=True) as h_nums,
+        ):
+            ck = {0: h_pos.key, 1: h_cell.key, 2: h_nums.key}
+            results = list(
+                iter_ordered_pool(
+                    pool,
+                    "eval_shifted",
+                    deltas,
+                    args_fn=lambda d: (h_pos, h_cell, h_nums, d),
+                    cache_keys_fn=lambda _d: ck,
+                )
+            )
         print(f"DaskWorkerPool ({pool.size} workers): {len(results)} frames done")
 
 if __name__ == "__main__":

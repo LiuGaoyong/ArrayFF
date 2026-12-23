@@ -6,6 +6,7 @@
     options:
       members:
         - detect_available_cpus
+        - compute_worker_slots
         - get_executor
         - get_worker_pool
         - in_worker_process
@@ -24,6 +25,8 @@
       members:
         - iter_ordered
         - iter_ordered_pool
+        - iter_ordered_joblib
+        - iter_ordered_ray_pool
 
 ## Protocols, Broadcasting & Caching
 
@@ -36,6 +39,8 @@
         - WorkerCacheMixin
         - ParallelExecutor
         - WorkerPoolProtocol
+        - resolve_broadcast
+        - clear_broadcast_cache
 
 ## Local & Joblib Backends
 
@@ -65,6 +70,7 @@
     options:
       members:
         - DaskExecutor
+        - DaskSession
         - DaskWorkerPool
         - DaskMPISession
         - bootstrap_dask_mpi
@@ -73,8 +79,10 @@
     options:
       members:
         - RayExecutor
+        - RaySession
         - RayActorPool
         - RayWorkerPool
+        - StatelessRayPool
 
 ## Thread Control, Shared Memory & Reordering
 
@@ -83,6 +91,8 @@
       members:
         - limit_threads
         - thread_limit_context
+        - apply_thread_budget
+        - get_thread_budget
         - isolate_ase_mpi
 
 ::: arrayff.parallel.shm
@@ -91,5 +101,6 @@
         - SharedArrayBundle
         - SharedArrayRef
         - resolve_shared_arrays
+        - clear_shared_array_cache
 
 ::: arrayff.parallel.streaming.ReorderBuffer

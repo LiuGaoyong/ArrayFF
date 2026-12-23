@@ -7,7 +7,7 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 | Version | Release Date | PyPI | GitHub Tag | Status |
 | --- | --- | --- | --- | --- |
-| `0.4.0` | Unreleased | [arrayff 0.4.0](https://pypi.org/project/arrayff/0.4.0/) | [`v0.4.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0) | Unreleased |
+| `0.4.0` | 2026-12-22 | [arrayff 0.4.0](https://pypi.org/project/arrayff/0.4.0/) | [`v0.4.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0) | Published |
 | `0.3.0` | 2026-12-21 | [arrayff 0.3.0](https://pypi.org/project/arrayff/0.3.0/) | [`v0.3.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.3.0) | Published |
 | `0.2.0` | 2026-12-05 | [arrayff 0.2.0](https://pypi.org/project/arrayff/0.2.0/) | [`v0.2.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.2.0) | Published |
 | `0.1.0` | 2026-12-03 | [arrayff 0.1.0](https://pypi.org/project/arrayff/0.1.0/) | [`v0.1.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.1.0) | Published |
@@ -16,10 +16,17 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 ---
 
-## [0.4.0] - Unreleased
+## [Unreleased]
 
-- **PyPI**: <https://pypi.org/project/arrayff/0.4.0/> *(planned)*
-- **GitHub**: <https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0> *(planned)*
+### Documentation
+- Comprehensive documentation audit and bilingual (`docs/en/`, `docs/zh/`) expansion: fixed `DFTD3` two-body scope & preset listing, `TimeStampedMove` mass-scaling exponent, `docs/zh/index.md` hero cards HTML, `PQEq(preset="universal")` coverage, export suffix tables, and runnable examples; added dedicated guides and API references for training/export, optimization/MIC geometry, LAMMPS accuracy validation, bundled potentials, and tutorials; streamlined `README.md` and synchronized `CHANGELOG.md` with published PyPI releases.
+
+---
+
+## [0.4.0] - 2026-12-22
+
+- **PyPI**: <https://pypi.org/project/arrayff/0.4.0/>
+- **GitHub**: <https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0>
 
 ### Added
 - **Unified parallel engine & extreme-throughput multi-node HPC backends (`arrayff.parallel`)**:
@@ -32,7 +39,7 @@ Every released version is linked directly to its corresponding [PyPI](https://py
   - Added `RayWorkerPool` (wrapping `RayActorPool` under `WorkerPoolProtocol`, honouring explicit `size=N` allocations, O(1) `_SlotScheduler`, `submit_many`, and Plasma ref cleanup) and unified factories `get_executor()` / `get_worker_pool()`, generic ordered streaming helpers `iter_ordered()` / `iter_ordered_pool()` (with adaptive `batch_returns` scaling and `submit_many` refills), adaptive chunking across `ThreadExecutor`, `ProcessExecutor`, `JoblibExecutor`, `DaskExecutor`, `RayExecutor`, `executor_map`, and `parallel_map`, `state_factory` support, and `isolate_ase_mpi()` (including `ASE_PARALLEL_WORLD_HOOK` for ASE >= 3.30 subprocesses).
 - **Bilingual MkDocs Material documentation & streamlined CI workflows**: Added `mkdocs.yml`, symmetric English (`docs/en/`) and Simplified Chinese (`docs/zh/`) user guides, runnable examples (potentials, Monte Carlo, and parallel/Slurm HPC), `mkdocstrings` API reference pages, and orthogonal GitHub Actions workflows (`.github/workflows/docs.yml` for PR strict build + `main`/`v*`/release Pages deployment, `pytest.yml` with `paths-ignore`, `concurrency`, `uv lock --check`, and `workflow_call` gating, and `publish.yml` with tag-version parity checks, `pytest.yml` gating, and PEP 440 pre-release handling).
 - **Unified mixed-PBC spatial neighbour layer (`arrayff.neighbors`)**: Added `MICKDTree` (`PeriodicImageTree`), `complete_cell`, `lattice_shifts`, `cartesian_lattice_shifts`, `displacements_mic` (orthorhombic fast path + cached Minkowski reduction), `mic_pairs_within`, `mic_self_pairs_within`, `aabb_mic_candidates`, and native mixed-PBC support in `distance_pairs`.
-- **Grimme DFT-D3 dispersion model (`arrayff.models.dispersion.DFTD3`, `DFTD3Torch`)**: Pure multi-backend array-API implementation (`bj`, `bjm`, `zero`, `zerom` damping, closed-form analytic forces/stress including coordination-number chain-rule terms, bundled 95-element `arrayff/data/dispersion/param_dftd3.npz`), registered as `"dftd3"` / `"d3"` for direct `CompositePotential` composition (`"reaxff+d3"`, `"nequip+d3"`, `"lj+d3"`).
+- **Grimme DFT-D3 dispersion model (`arrayff.models.dispersion.DFTD3`, `DFTD3Torch`)**: Pure multi-backend two-body array-API implementation (`bj`, `bjm`, `zero`, `zerom` damping, 9 built-in functional presets, closed-form analytic forces/stress including coordination-number chain-rule terms, bundled 95-element `arrayff/data/dispersion/param_dftd3.npz`), registered as `"dftd3"` / `"d3"` for direct `CompositePotential` composition (`"reaxff+d3"`, `"nequip+d3"`, `"lj+d3"`).
 - **103-element universal PQEq preset & extra catalysis ReaxFF files**: Added `PQEQ_UNIVERSAL_PARAMETERS` (`PQEq(preset="universal")`, H–Lr, `lam=0.462770`) and 9 validated ReaxFF parameter files (`AgZnO.ff`, `AuCSOH.ff`, `CuCHO.ff`, `CuSCHO.ff`, `PtO.ff`, `ffield.CHOSMoNiLiBFPN`, `ffield.CeO`, `ffield.reax.CH.ci`, `ffield.reax.NiYSZCHO`) under `arrayff/data/reaxff/` (ReaxFF-LG format `ffield.reax.lg` deferred pending LG parser support).
 - **Monte Carlo & CLI enhancements**: Added `arrayff mc` CLI subcommand (NumPy-only, no PyTorch required), spherical `DisplacementMove(..., shape="sphere")`, enhanced `SwapMove` (`distinct_species`, `cutoff`, `bonded_only`, `FixAtoms` protection, exact Hastings `log_bias`), and automatic `ExternalASEPotential` wrapping for arbitrary ASE `Calculator`s passed to `MonteCarlo` samplers.
 
@@ -122,6 +129,7 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 ### Added
 - Initial multi-backend (`NumPy`, `autograd`, `PyTorch`, `JAX`) force-field framework with pairwise potentials, stress tensor calculation, Verlet neighbor skin, and GitHub Actions CI.
 
+[Unreleased]: https://github.com/LiuGaoyong/ArrayFF/compare/v0.4.0...HEAD
 [0.4.0]: https://github.com/LiuGaoyong/ArrayFF/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/LiuGaoyong/ArrayFF/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/LiuGaoyong/ArrayFF/compare/v0.1.0...v0.2.0

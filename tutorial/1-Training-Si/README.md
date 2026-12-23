@@ -103,44 +103,48 @@ stopping criteria as `mir-group/nequip-tutorial` (`max_epochs=1000`,
 
 ### 3.2 Evaluation Speed on Si Supercells (`ms/step`, CPU)
 
-Measured with [`benchmark_speed.py`](benchmark_speed.py) on rattled diamond-Si
-supercells of 64 (`2×2×2`), 216 (`3×3×3`), 512 (`4×4×4`) and 1000 (`5×5×5`)
-atoms (`backend="auto"` → JAX+JIT for classical/composite potentials, `torch`
-for NequIP and compiled `NequIP-OAM-*-0.1.nequip.pth` models, `builder="auto"`
-with `vesin`, median after 1 warm-up step with `1e-3 Å` atomic jitter).
+Measured on Apple M2 CPU (`float64`) on rattled diamond-Si supercells of 64
+(`2×2×2`), 216 (`3×3×3`), 512 (`4×4×4`) and 1000 (`5×5×5`) atoms using
+[`benchmark_speed.py`](benchmark_speed.py) (`backend="auto"` → JAX+JIT for
+classical/composite potentials, `torch` for NequIP and compiled
+`NequIP-OAM-*-0.1.nequip.pth` models, `builder="auto"` with `vesin`, median
+after 1 warm-up step with `1e-3 Å` atomic jitter). In v0.4.0, `QEq` defaults
+to `solver_method="auto"` (Smooth PME + projected MINRES for $N \ge 512$),
+reducing 1,000-atom `uf3+qeq` wall times by ~3.6× compared with earlier dense
+Ewald snapshots stored in `runs/speed_benchmark.json`.
 
 #### Energy Evaluation Speed (`energy()`, ms/step)
 
 | Model | 64 atoms (ms) | 216 atoms (ms) | 512 atoms (ms) | 1000 atoms (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| `lj` | 0.56 | 0.84 | 1.17 | 1.96 |
-| `eam` | 0.48 | 0.65 | 0.82 | 1.00 |
-| `uf2` | 0.39 | 0.59 | 0.94 | 1.19 |
-| `uf3` | 2.16 | 4.22 | 7.29 | 11.59 |
-| `uf3+qeq` | 3.57 | 7.71 | 28.72 | 123.38 |
-| `uf3+qeq+lj` | 4.23 | 7.95 | 28.00 | 141.48 |
-| `reaxff` | 1.42 | 2.31 | 6.51 | 16.47 |
-| `nequip` (`layers=2, feat=16`) | 7.21 | 16.38 | 35.54 | 61.51 |
-| `NequIP-OAM-S-0.1` | 6.50 | 15.54 | 37.38 | 63.90 |
-| `NequIP-OAM-M-0.1` | 183.62 | 474.99 | 1190.57 | 2410.55 |
-| `NequIP-OAM-L-0.1` | 825.42 | 2475.53 | 5918.11 | 11677.78 |
+| `lj` | 0.49 | 1.03 | 2.06 | 3.61 |
+| `eam` | 0.41 | 0.73 | 1.16 | 2.21 |
+| `uf2` | 0.39 | 0.91 | 1.50 | 2.24 |
+| `uf3` | 1.98 | 4.76 | 9.28 | 15.74 |
+| `uf3+qeq` | 4.35 | 15.05 | 18.09 | 33.10 |
+| `uf3+qeq+lj` | 4.94 | 16.20 | 20.45 | 36.81 |
+| `reaxff` | 2.24 | 4.59 | 8.47 | 14.01 |
+| `nequip` (`layers=2, feat=16`) | 5.41 | 12.57 | 25.63 | 48.41 |
+| `NequIP-OAM-S-0.1` | 6.09 | 14.33 | 32.12 | 59.70 |
+| `NequIP-OAM-M-0.1` | 174.90 | 461.82 | 1075.57 | 2026.88 |
+| `NequIP-OAM-L-0.1` | 774.92 | 1969.52 | 5691.21 | 12597.62 |
 | `NequIP-OAM-XL-0.1` | 2478.77 | 6630.59 | 30132.10 | 234948.86 |
 
 #### Force Evaluation Speed (`energy_and_forces()`, ms/step)
 
 | Model | 64 atoms (ms) | 216 atoms (ms) | 512 atoms (ms) | 1000 atoms (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| `lj` | 0.51 | 0.93 | 1.44 | 2.46 |
-| `eam` | 0.43 | 0.90 | 1.19 | 1.36 |
-| `uf2` | 0.45 | 0.72 | 1.04 | 1.54 |
-| `uf3` | 2.71 | 6.06 | 11.93 | 22.12 |
-| `uf3+qeq` | 4.21 | 10.95 | 38.09 | 161.24 |
-| `uf3+qeq+lj` | 5.17 | 10.92 | 36.81 | 164.54 |
-| `reaxff` | 1.92 | 3.64 | 8.50 | 19.86 |
-| `nequip` (`layers=2, feat=16`) | 6.55 | 16.17 | 35.18 | 54.90 |
-| `NequIP-OAM-S-0.1` | 5.98 | 15.53 | 36.13 | 63.14 |
-| `NequIP-OAM-M-0.1` | 139.96 | 478.67 | 1099.93 | 2307.72 |
-| `NequIP-OAM-L-0.1` | 618.68 | 2063.74 | 6290.05 | 11727.13 |
+| `lj` | 0.62 | 1.25 | 2.54 | 4.46 |
+| `eam` | 0.43 | 0.97 | 1.45 | 2.86 |
+| `uf2` | 0.46 | 1.09 | 1.98 | 2.92 |
+| `uf3` | 3.04 | 6.87 | 13.96 | 25.21 |
+| `uf3+qeq` | 5.43 | 18.53 | 24.65 | 45.33 |
+| `uf3+qeq+lj` | 6.01 | 19.76 | 27.66 | 49.60 |
+| `reaxff` | 3.74 | 6.83 | 12.62 | 21.01 |
+| `nequip` (`layers=2, feat=16`) | 5.22 | 12.53 | 25.71 | 48.29 |
+| `NequIP-OAM-S-0.1` | 5.67 | 14.27 | 32.10 | 59.48 |
+| `NequIP-OAM-M-0.1` | 131.31 | 441.11 | 1035.71 | 2041.77 |
+| `NequIP-OAM-L-0.1` | 577.54 | 1970.54 | 5694.81 | 9545.54 |
 | `NequIP-OAM-XL-0.1` | 1954.71 | 6567.62 | 28073.44 | 200116.05 |
 
 > Note: `NequIPGNNModel` computes energy and forces together in one forward

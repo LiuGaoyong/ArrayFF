@@ -41,11 +41,15 @@ distributed parallel backends you need:
 | Extra | Install Command | Purpose |
 | --- | --- | --- |
 | `autograd` | `pip install "arrayff[autograd]"` | NumPy automatic differentiation (`method="autodiff"`) |
+| `autoray` | `pip install "arrayff[autoray]"` | Array dispatch backend (installed automatically by `torch` and `jax`) |
 | `torch` | `pip install "arrayff[torch]"` | PyTorch backend, GPU/MPS, `TorchModel` training & `arrayff train` |
 | `jax` | `pip install "arrayff[jax]"` | JAX + `jax.jit` compiled high-throughput inference |
+| `sklearn` | `pip install "arrayff[sklearn]"` | `scikit-learn` `NearestNeighbors` neighbor builder |
 | `builders` | `pip install "arrayff[builders]"` | Fast neighbor list builders (`vesin`, `matscipy`, `pymatgen`, `scikit-learn`) |
+| `uf3`, `reaxff` | `pip install "arrayff[uf3]"` | Optional NumPy `method="autodiff"` stack (`autograd`, `autoray`) for UF3 / ReaxFF (analytic forces work with hard dependencies alone) |
 | `yaml` | `pip install "arrayff[yaml]"` | YAML configuration support for `arrayff train` |
 | `nequip` | `pip install "arrayff[nequip]"` | External compiled `.nequip.pth` and `NequIPTorch` adapter |
+| `parallel` | `pip install "arrayff[parallel]"` | Backward-compatible alias (`joblib` and `threadpoolctl` are now core dependencies) |
 | `mpi` | `pip install "arrayff[mpi]"` | Native RDMA `MPIWorkerPool` and `MPISession` over `mpi4py` |
 | `dask` | `pip install "arrayff[dask]"` | Distributed `DaskExecutor` and `DaskWorkerPool` |
 | `dask-mpi` | `pip install "arrayff[dask-mpi]"` | Multi-node Slurm HPC `DaskMPISession` via `mpirun` / `srun` |

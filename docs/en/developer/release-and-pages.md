@@ -14,10 +14,21 @@ NO_MKDOCS_2_WARNING=1 uv run --no-sync mkdocs build --strict
 NO_MKDOCS_2_WARNING=1 uv run --no-sync mkdocs serve
 ```
 
+To verify a strict build without modifying your local `.venv`:
+
+```bash
+NO_MKDOCS_2_WARNING=1 uv run --isolated --extra docs --no-dev mkdocs build --strict
+```
+
 The built static site outputs:
 
 - English (default): `site/index.html`
 - Simplified Chinese: `site/zh/index.html`
+
+!!! tip "Bilingual Symmetry Rule"
+    Whenever you add or rename a page under `docs/en/`, create the matching
+    Simplified Chinese page under `docs/zh/` and add its title translation to
+    `plugins.i18n.languages[zh].nav_translations` in `mkdocs.yml`.
 
 ## Enabling GitHub Pages (One-Time Repository Setup)
 
@@ -64,7 +75,7 @@ The built static site outputs:
    .venv/bin/pyright
    .venv/bin/python -m pytest src/tests -n 8 -m "not slow"
    .venv/bin/python -m pytest src/tests -n 8 -m slow
-   NO_MKDOCS_2_WARNING=1 uv run --extra docs --no-sync mkdocs build --strict
+   NO_MKDOCS_2_WARNING=1 uv run --isolated --extra docs --no-dev mkdocs build --strict
    ```
 5. Tag and push `vX.Y.Z` — `publish.yml` gates on `pytest.yml` + `check_tag`,
    builds wheels/conda packages, publishes to PyPI, and creates the GitHub

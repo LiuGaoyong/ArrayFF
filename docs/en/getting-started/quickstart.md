@@ -1,8 +1,8 @@
 # Quick Start
 
-This page walks through the three core workflows in ArrayFF: evaluating
-potentials across array backends, running Monte Carlo simulations, and scaling
-throughput with `arrayff.parallel`.
+This page walks through ArrayFF's core workflows: evaluating potentials across
+array backends, running Monte Carlo simulations, relaxing structures with
+`arrayff.optimize`, and scaling throughput with `arrayff.parallel`.
 
 ## 1. Evaluate a Potential (Direct API or ASE Calculator)
 
@@ -29,14 +29,21 @@ Combine short-range, dispersion, and charge-equilibration models with `+` or
 string specs:
 
 ```python
+from ase.build import molecule
 from arrayff import build_potential
 
+water = molecule("H2O")
+water.center(vacuum=6.0)
+
 calc = build_potential(
-    "lj+qeq",
-    lj={"sigma": 3.405, "epsilon": 0.01032, "cutoff": 8.0},
+    "lj+qeq+d3",
+    lj={"sigma": 3.16, "epsilon": 0.0067, "cutoff": 8.0},
     qeq={"chi": {8: 8.5, 1: 4.5}, "J": {8: 10.0, 1: 12.0}},
+    dftd3={"functional": "pbe", "damping": "bj"},
     backend="numpy",
 )
+res = calc.evaluate(water, properties=("energy", "forces", "charges"))
+print("E (eV):", res["energy"], "Charges:", res["charges"])
 ```
 
 You can also compose models in Python directly using `+` (for example,
@@ -56,7 +63,27 @@ result = mc.run(steps=2000, n_equil=500)
 print(f"Mean E = {result.mean_energy:.4f} eV, acc = {result.acceptance}")
 ```
 
-## 4. Parallelize Across Cores or HPC Nodes
+## 4. Relax Structures & Query Mixed-PBC Neighbors
+
+```python
+from ase.build import fcc111
+from arrayff.neighbors import mic_self_pairs_within
+from arrayff.optimize import call_optimization
+
+slab = fcc111("Cu", size=(2, 2, 3), vacuum=8.0)
+slab.rattle(stdev=0.05, seed=0)
+
+opt = call_optimization(slab, "emt", method="LBFGS", fmax=0.01, logfile=None)
+pairs = mic_self_pairs_within(
+    opt.latest.positions, opt.latest.cell.array, opt.latest.pbc, cutoff=2.8
+)
+print(f"Converged={opt.converged}, nearest pairs={len(pairs[0])}")
+```
+
+See [Optimization & Mixed-PBC Geometry](../user-guide/optimization-and-neighbors.md)
+for NEB, dimer saddle-point searches, vibrational frequencies, and `MICKDTree`.
+
+## 5. Parallelize Across Cores or HPC Nodes
 
 ```python
 from ase.build import bulk

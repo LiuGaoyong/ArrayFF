@@ -12,10 +12,19 @@ NO_MKDOCS_2_WARNING=1 uv run --no-sync mkdocs build --strict
 NO_MKDOCS_2_WARNING=1 uv run --no-sync mkdocs serve
 ```
 
+如需在不改动本地 `.venv` 环境的前提下验证严格构建：
+
+```bash
+NO_MKDOCS_2_WARNING=1 uv run --isolated --extra docs --no-dev mkdocs build --strict
+```
+
 构建产物输出目录：
 
 - 英文默认站点：`site/index.html`
 - 简体中文站点：`site/zh/index.html`
+
+!!! tip "中英文双语对称规范"
+    在 `docs/en/` 下新增或重命名页面时，请同步在 `docs/zh/` 下维护对应中文页面，并在 `mkdocs.yml` 的 `plugins.i18n.languages[zh].nav_translations` 中补充导航栏译名。
 
 ## 首次启用 GitHub Pages
 
@@ -48,6 +57,6 @@ NO_MKDOCS_2_WARNING=1 uv run --no-sync mkdocs serve
    .venv/bin/pyright
    .venv/bin/python -m pytest src/tests -n 8 -m "not slow"
    .venv/bin/python -m pytest src/tests -n 8 -m slow
-   NO_MKDOCS_2_WARNING=1 uv run --extra docs --no-sync mkdocs build --strict
+   NO_MKDOCS_2_WARNING=1 uv run --isolated --extra docs --no-dev mkdocs build --strict
    ```
 5. 推送 `vX.Y.Z` 标签后，`publish.yml` 将先运行 `pytest.yml` 门禁与 `check_tag` 校验，通过后自动构建 wheel 与 conda 包、发布 PyPI 并创建 GitHub Release；`docs.yml` 同步独立响应标签推送并刷新双语文档站点。

@@ -1,6 +1,6 @@
 # 快速上手
 
-本页介绍 ArrayFF 的三大核心使用流程：跨数组后端求值势函数、运行蒙特卡洛采样，以及利用 `arrayff.parallel` 将计算扩展至多核工作站或 Slurm 超算集群。
+本页介绍 ArrayFF 的核心使用流程：跨数组后端求值势函数、运行蒙特卡洛采样、调用结构优化与混合周期几何工具，以及利用 `arrayff.parallel` 将计算扩展至多核工作站或 Slurm 超算集群。
 
 ## 1. 调用势函数（原生接口与 ASE 计算器）
 
@@ -26,14 +26,21 @@ print("最大受力 |F| (eV/A):", abs(atoms.get_forces()).max())
 可通过 `+` 运算符或字符串表达式自由组合多种势函数：
 
 ```python
+from ase.build import molecule
 from arrayff import build_potential
 
+water = molecule("H2O")
+water.center(vacuum=6.0)
+
 calc = build_potential(
-    "lj+qeq",
-    lj={"sigma": 3.405, "epsilon": 0.01032, "cutoff": 8.0},
+    "lj+qeq+d3",
+    lj={"sigma": 3.16, "epsilon": 0.0067, "cutoff": 8.0},
     qeq={"chi": {8: 8.5, 1: 4.5}, "J": {8: 10.0, 1: 12.0}},
+    dftd3={"functional": "pbe", "damping": "bj"},
     backend="numpy",
 )
+res = calc.evaluate(water, properties=("energy", "forces", "charges"))
+print("能量 (eV):", res["energy"], "电荷:", res["charges"])
 ```
 
 亦可在 Python 中直接以 `LennardJones(...) + QEq(...)` 或 `ReaxFF(...) + DFTD3(functional="pbe")` 方式拼接。
@@ -52,7 +59,26 @@ result = mc.run(steps=2000, n_equil=500)
 print(f"平均能量 = {result.mean_energy:.4f} eV, 接受率 = {result.acceptance}")
 ```
 
-## 4. 一键扩展至多核与超算多节点并行
+## 4. 结构弛豫与混合周期近邻查询
+
+```python
+from ase.build import fcc111
+from arrayff.neighbors import mic_self_pairs_within
+from arrayff.optimize import call_optimization
+
+slab = fcc111("Cu", size=(2, 2, 3), vacuum=8.0)
+slab.rattle(stdev=0.05, seed=0)
+
+opt = call_optimization(slab, "emt", method="LBFGS", fmax=0.01, logfile=None)
+pairs = mic_self_pairs_within(
+    opt.latest.positions, opt.latest.cell.array, opt.latest.pbc, cutoff=2.8
+)
+print(f"是否收敛={opt.converged}, 近邻对数={len(pairs[0])}")
+```
+
+更多关于 NEB、Dimer 过渡态搜索、振动频率分析及 `MICKDTree` 的用法，请参见 [结构优化与 MIC 几何](../user-guide/optimization-and-neighbors.md)。
+
+## 5. 一键扩展至多核与超算多节点并行
 
 ```python
 from ase.build import bulk
