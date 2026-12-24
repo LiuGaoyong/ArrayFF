@@ -12,6 +12,7 @@ from typing import Any
 
 from arrayff.models.adp import ADP
 from arrayff.models.base import Potential, PotentialBase
+from arrayff.models.committee import CommitteePotential
 from arrayff.models.composite import CompositePotential
 from arrayff.models.dispersion import DFTD3
 from arrayff.models.eam.eam import EAM
@@ -23,7 +24,9 @@ from arrayff.models.meam import MEAM
 from arrayff.models.pairwise.buck import Buckingham
 from arrayff.models.pairwise.lj import LennardJones
 from arrayff.models.pairwise.lj93 import LennardJones93 as LJ93
+from arrayff.models.pairwise.mie import Mie
 from arrayff.models.pairwise.morse import Morse
+from arrayff.models.pairwise.repulsion import PowerRepulsion
 from arrayff.models.pairwise.table import TabulatedPair
 from arrayff.models.pairwise.zbl import ZBL
 from arrayff.models.reaxff import ReaxFF
@@ -69,21 +72,30 @@ __all__ = [
     "ArrayFFCalculator",  # type: ignore
     "Buckingham",
     "BuckinghamTorch",  # type: ignore
+    "CommitteePotential",
     "CompositePotential",
     "Coulomb",
     "CoulombTorch",  # type: ignore
     "DFTD3",
     "DFTD3Torch",  # type: ignore
+    "DeepMD",  # type: ignore
+    "DeepMDTorch",  # type: ignore
     "EAMTorch",  # type: ignore
     "EMTTorch",  # type: ignore
     "LJ93Torch",  # type: ignore
     "LJTorch",  # type: ignore
     "LennardJones",
+    "Mie",
+    "MieTorch",  # type: ignore
     "Morse",
     "MorseTorch",  # type: ignore
+    "NequIP",  # type: ignore
+    "NequIPTorch",  # type: ignore
     "PairwiseTorch",  # type: ignore
     "Potential",
     "PotentialBase",
+    "PowerRepulsion",
+    "PowerRepulsionTorch",  # type: ignore
     "ZBL",
     "ZBLTorch",  # type: ignore
     "available_potentials",
@@ -100,12 +112,18 @@ _LAZY: dict[str, str] = {
     "BuckinghamTorch": "arrayff.models.pairwise._torch",
     "CoulombTorch": "arrayff.models.electrostatics._torch",
     "DFTD3Torch": "arrayff.models.dispersion._torch",
+    "DeepMD": "arrayff.models.external.deepmd",
+    "DeepMDTorch": "arrayff.models.external.deepmd",
     "ILPTorch": "arrayff.models.interlayer._torch",
     "KCTorch": "arrayff.models.interlayer._torch",
     "LJTorch": "arrayff.models.pairwise._torch",
+    "MieTorch": "arrayff.models.pairwise._torch",
     "MorseTorch": "arrayff.models.pairwise._torch",
+    "NequIP": "arrayff.models.external.nequip",
+    "NequIPTorch": "arrayff.models.external.nequip",
     "LJ93Torch": "arrayff.models.pairwise._torch",
     "PairwiseTorch": "arrayff.models.pairwise._torch",
+    "PowerRepulsionTorch": "arrayff.models.pairwise._torch",
     "SNAPTorch": "arrayff.models.snap._torch",
     "SWTorch": "arrayff.models.sw._torch",
     "TersoffTorch": "arrayff.models.tersoff._torch",

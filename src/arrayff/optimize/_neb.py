@@ -1,9 +1,14 @@
 import dataclasses as dc
 import inspect
+from collections.abc import Mapping
 from copy import deepcopy
+from pathlib import Path
+from typing import IO, Any
 
+import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
+from ase.calculators.singlepoint import SinglePointCalculator as SPC
 from ase.mep.neb import NEB, DyNEB
 
 from ._helper import (
@@ -24,6 +29,79 @@ class NEBResult(OptimizationResult):
         return self.lst[-abs(self.nimages) :]
 
 
+class BatchedNEB(NEB):
+    """NEB band evaluating all interior images in one batched potential call.
+
+    Uses a single :class:`~arrayff.models.base.PotentialBase` instance with
+    ``evaluate_batch()`` (avoiding duplicating heavy MLIP weights across
+    images) while delegating all spring, tangent, and climbing-image algebra
+    to ASE's :class:`ase.mep.neb.NEB`.
+    """
+
+    def __init__(
+        self,
+        images: list[Atoms],
+        potential: Any,
+        *,
+        k: float = 0.1,
+        climb: bool = True,
+        method: str = "improvedtangent",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            images=images,
+            k=k,
+            climb=climb,
+            method=method,
+            allow_shared_calculator=True,
+            **kwargs,
+        )
+        self._potential = potential
+
+    def _populate_endpoints(self) -> None:
+        endpoints = [self.images[0], self.images[-1]]
+        res = self._potential.evaluate_batch(
+            endpoints, properties=("energy", "forces")
+        )
+        n0 = len(endpoints[0])
+        e_arr = np.asarray(res["energy"], dtype=float).reshape(2)
+        f_arr = np.asarray(res["forces"], dtype=float)
+        endpoints[0].calc = SPC(
+            endpoints[0], energy=float(e_arr[0]), forces=f_arr[:n0].copy()
+        )
+        endpoints[1].calc = SPC(
+            endpoints[1], energy=float(e_arr[1]), forces=f_arr[n0:].copy()
+        )
+
+    def get_forces(self) -> np.ndarray:
+        interior = self.images[1:-1]
+        if interior:
+            res = self._potential.evaluate_batch(
+                interior, properties=("energy", "forces")
+            )
+            e_arr = np.asarray(res["energy"], dtype=float).reshape(
+                len(interior)
+            )
+            f_all = np.asarray(res["forces"], dtype=float)
+            offset = 0
+            for idx, img in enumerate(interior):
+                n = len(img)
+                f_img = f_all[offset : offset + n].copy()
+                offset += n
+                img.calc = SPC(img, energy=float(e_arr[idx]), forces=f_img)
+        return super().get_forces()
+
+
+def _interpolate_neb(
+    neb: NEB, method: str, *, mic: bool
+) -> None:
+    sig = inspect.signature(neb.interpolate).parameters
+    if "mic" in sig:
+        neb.interpolate(method=method, mic=mic)
+    else:
+        neb.interpolate(method=method)
+
+
 def call_neb_raw(
     images: list[Atoms],
     calc: CalculatorLike,
@@ -37,94 +115,100 @@ def call_neb_raw(
     max_steps: int = 100,
     fmax: float = 0.05,
     record_interval: int = 1,
+    mic: bool | None = None,
+    logfile: IO[str] | Path | str | None = "-",
+    allow_shared_calculator: bool = False,
+    batched: bool = False,
+    pre_relax_steps: int = 0,
+    opt_kwargs: Mapping[str, Any] | None = None,
 ) -> NEBResult:
-    """Call NEB method to search transition state.
+    """Call NEB method to search transition state."""
+    use_mic = bool(images[0].pbc.any()) if mic is None else bool(mic)
+    pre_steps = max(0, int(pre_relax_steps))
+    initial_climb = False if (climb and pre_steps > 0) else bool(climb)
 
-    Parameters
-    ----------
-    images : list[Atoms]
-        The images to optimize.
-    calc : CalculatorLike
-        A potential spec or calculator factory (one fresh calculator per
-        image), or a calculator instance (deep-copied per image).
-    climb : bool, optional
-        Whether to climb. Defaults to True.
-    k4spring : float, optional
-        The spring constant. Defaults to 0.1.
-    dynamic_relaxation : bool, optional
-        Whether to use dynamic relaxation. Defaults to True.
-        True skips images with forces below the convergence criterion.
-        This is updated after each force call; if a previously converged
-        image goes out of tolerance (due to spring adjustments between
-        the image and its neighbors), it will be optimized again.
-        False reverts to the default NEB implementation.
-    method4spring : str | None, optional
-        The method to use for spring optimization. Defaults to None.
-        Choice betweeen five methods:
+    batched_pot: Any = None
+    if batched:
+        probe_calc = make_calculator(calc)
+        pot = getattr(probe_calc, "potential", None)
+        if (
+            pot is not None
+            and callable(getattr(pot, "evaluate_batch", None))
+            and bool(getattr(pot.capabilities, "batched", False))
+        ):
+            batched_pot = pot
 
-            * aseneb: legacy ase NEB implementation
-            * improvedtangent: Paper I NEB implementation (default)
-            * eb: Paper III full spring force implementation
-            * spline: Paper IV spline interpolation (supports precon)
-            * string: Paper IV string method (supports precon)
-
-    method4interpolate : str | None, optional
-        Method by which to interpolate the images first: 'linear' or 'idpp'
-        (``None`` keeps the given positions). linear provides a standard
-        straight-line interpolation, while idpp uses an image-dependent pair
-        potential.
-    record_interval : int, optional
-        Record every ``record_interval``-th optimizer step (the final step is
-        always recorded). Defaults to 1.
-
-
-    Paper I:
-        G. Henkelman, B. P. Uberuaga, and H. Jonsson, Chem. Phys,
-        113, 9901 (2000).
-        :doi:`10.1063/1.1329672`
-    Paper III:
-        E. L. Kolsbjerg, M. N. Groves, and B. Hammer, J. Chem. Phys,
-        145, 094107 (2016)
-        :doi:`10.1063/1.4961868`
-    Paper IV:
-        S. Makri, C. Ortner and J. R. Kermode, J. Chem. Phys.
-        150, 094109 (2019)
-        https://dx.doi.org/10.1063/1.5064465
-
-
-    Returns:
-    -------
-    NEBResult
-        The optimized images trajectory and whether the optimization converged.
-    """
-    if dynamic_relaxation:
-        # DyNEB zeroes the forces of images below its own ``fmax``; it must
-        # match the optimizer tolerance or convergence is reported early.
-        options = dict(fmax=fmax, method=method4spring, climb=climb, k=k4spring)
-        if "dynamic_relaxation" in inspect.signature(DyNEB).parameters:
-            options["dynamic_relaxation"] = True  # ASE < 3.30
-        neb = DyNEB(images=images, **options)  # type: ignore
-    else:
-        neb = NEB(
+    if batched_pot is not None:
+        neb: NEB = BatchedNEB(
             images=images,
-            method=method4spring,
-            climb=climb,
+            potential=batched_pot,
             k=k4spring,
+            climb=initial_climb,
+            method=method4spring,
         )
-
-    if method4interpolate is not None:
-        neb.interpolate(method=method4interpolate)
-    for at in images:
-        if isinstance(calc, Calculator):
-            at.calc = deepcopy(calc)
+        if method4interpolate is not None:
+            _interpolate_neb(neb, method4interpolate, mic=use_mic)
+        neb._populate_endpoints()
+    else:
+        neb_extra: dict[str, Any] = {}
+        neb_sig = inspect.signature(
+            DyNEB if dynamic_relaxation else NEB
+        ).parameters
+        if allow_shared_calculator and "allow_shared_calculator" in neb_sig:
+            neb_extra["allow_shared_calculator"] = True
+        if dynamic_relaxation:
+            options: dict[str, Any] = dict(
+                fmax=fmax,
+                method=method4spring,
+                climb=initial_climb,
+                k=k4spring,
+                **neb_extra,
+            )
+            if "dynamic_relaxation" in neb_sig:
+                options["dynamic_relaxation"] = True  # ASE < 3.30
+            neb = DyNEB(images=images, **options)  # type: ignore[arg-type]
         else:
-            at.calc = make_calculator(calc)
-        at.calc.reset()  # type: ignore
-    # Ensure fixed endpoints carry evaluated energy/forces even under
-    # spring methods such as 'aseneb' that never query endpoint calculators.
-    for endpoint in (images[0], images[-1]):
-        endpoint.get_potential_energy()
-        endpoint.get_forces()
+            neb = NEB(
+                images=images,
+                method=method4spring,
+                climb=initial_climb,
+                k=k4spring,
+                **neb_extra,
+            )
+
+        if method4interpolate is not None:
+            _interpolate_neb(neb, method4interpolate, mic=use_mic)
+
+        shared_inst = (
+            make_calculator(calc) if allow_shared_calculator else None
+        )
+        for at in images:
+            if shared_inst is not None:
+                at.calc = shared_inst
+            elif isinstance(calc, Calculator):
+                at.calc = deepcopy(calc)
+            else:
+                at.calc = make_calculator(calc)
+            at.calc.reset()  # type: ignore[union-attr]
+        for endpoint in (images[0], images[-1]):
+            endpoint.get_potential_energy()
+            endpoint.get_forces()
+
+    if climb and pre_steps > 0:
+        # Two-stage CI-NEB: relax elastic band first without climbing image.
+        call_optimization(
+            neb,  # type: ignore[arg-type]
+            None,
+            method=method4opt,
+            max_steps=pre_steps,
+            fmax=max(fmax * 2.0, fmax),
+            record_interval=max(1, pre_steps),
+            logfile=logfile,
+            record_trajectory=False,
+            opt_kwargs=opt_kwargs,
+        )
+        neb.climb = True
+
     result = call_optimization(
         neb,  # type: ignore[arg-type]
         None,
@@ -132,6 +216,8 @@ def call_neb_raw(
         max_steps=max_steps,
         fmax=fmax,
         record_interval=record_interval,
+        logfile=logfile,
+        opt_kwargs=opt_kwargs,
     )
     return NEBResult(
         lst=result.lst,
@@ -155,89 +241,39 @@ def call_neb(
     max_steps: int = 100,
     fmax: float = 0.05,
     record_interval: int = 1,
+    mic: bool | None = None,
+    logfile: IO[str] | Path | str | None = "-",
+    allow_shared_calculator: bool = False,
+    batched: bool = False,
+    pre_relax_steps: int = 0,
+    optimize_endpoints: bool = True,
+    copy_endpoints: bool = True,
+    opt_kwargs: Mapping[str, Any] | None = None,
 ) -> NEBResult:
-    """Call NEB method to search transition state.
-
-    Parameters
-    ----------
-    atoms : Atoms
-        The atoms to optimize.
-    calc : CalculatorLike
-        A potential spec or calculator factory (one fresh calculator per
-        image), or a calculator instance (deep-copied per image).
-    final_atoms : Atoms
-        The final atoms to optimize.
-    nimages : int, optional
-        The number of images. Defaults to 5.
-    climb : bool, optional
-        Whether to climb. Defaults to True.
-    k4spring : float, optional
-        The spring constant. Defaults to 0.1.
-    dynamic_relaxation : bool, optional
-        Whether to use dynamic relaxation. Defaults to True.
-        True skips images with forces below the convergence criterion.
-        This is updated after each force call; if a previously converged
-        image goes out of tolerance (due to spring adjustments between
-        the image and its neighbors), it will be optimized again.
-        False reverts to the default NEB implementation.
-    method4spring : str | None, optional
-        The method to use for spring optimization. Defaults to None.
-        Choice betweeen five methods:
-
-            * aseneb: legacy ase NEB implementation
-            * improvedtangent: Paper I NEB implementation (default)
-            * eb: Paper III full spring force implementation
-            * spline: Paper IV spline interpolation (supports precon)
-            * string: Paper IV string method (supports precon)
-
-    method4interpolate : str, optional
-        Method by which to interpolate the images: 'idpp' (default) or
-        'linear'. idpp uses an image-dependent pair potential and avoids
-        unphysically short distances; linear is a straight-line path.
-    record_interval : int, optional
-        Record every ``record_interval``-th optimizer step (the final step is
-        always recorded). Defaults to 1.
-
-
-    Paper I:
-        G. Henkelman and H. Jonsson, Chem. Phys, 113, 9978 (2000).
-        :doi:`10.1063/1.1323224`
-
-    Paper II:
-        G. Henkelman, B. P. Uberuaga, and H. Jonsson, Chem. Phys,
-        113, 9901 (2000).
-        :doi:`10.1063/1.1329672`
-
-    Paper III:
-        E. L. Kolsbjerg, M. N. Groves, and B. Hammer, J. Chem. Phys,
-        145, 094107 (2016)
-        :doi:`10.1063/1.4961868`
-
-    Paper IV:
-        S. Makri, C. Ortner and J. R. Kermode, J. Chem. Phys.
-        150, 094109 (2019)
-        https://dx.doi.org/10.1063/1.5064465
-
-
-    Returns:
-    -------
-    NEBResult
-        The optimized images trajectory and whether the optimization converged.
-    """
+    """Call NEB method to search transition state."""
     images: list[Atoms] = []
     if nimages < 3:
         raise ValueError("nimages must be at least 3.")
-    for k, at in zip(["first", "final"], [atoms, final_atoms], strict=True):
-        res = call_optimization(
-            at,
-            calc,
-            method=method4opt,
-            max_steps=max_steps,
-            fmax=fmax,
-        )
-        if not res.converged:
-            raise RuntimeError(f"Optimization did not converge for {k} image.")
-        images.append(res.latest)
+    start_at = atoms.copy() if copy_endpoints else atoms
+    end_at = final_atoms.copy() if copy_endpoints else final_atoms
+    for k, at in zip(["first", "final"], [start_at, end_at], strict=True):
+        if optimize_endpoints:
+            res = call_optimization(
+                at,
+                calc,
+                method=method4opt,
+                max_steps=max_steps,
+                fmax=fmax,
+                logfile=logfile,
+                opt_kwargs=opt_kwargs,
+            )
+            if not res.converged:
+                raise RuntimeError(
+                    f"Optimization did not converge for {k} image."
+                )
+            images.append(res.latest)
+        else:
+            images.append(at)
     assert len(images) == 2
     for _ in range(nimages - 2):
         target = images[0].copy()
@@ -255,4 +291,10 @@ def call_neb(
         k4spring=k4spring,
         fmax=fmax,
         record_interval=record_interval,
+        mic=mic,
+        logfile=logfile,
+        allow_shared_calculator=allow_shared_calculator,
+        batched=batched,
+        pre_relax_steps=pre_relax_steps,
+        opt_kwargs=opt_kwargs,
     )

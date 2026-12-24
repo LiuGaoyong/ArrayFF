@@ -20,6 +20,7 @@ __all__ = [
     "GeneralizedLJ",
     "Morse",
     "PairForm",
+    "PowerRepulsionForm",
     "ZBL",
 ]
 
@@ -106,12 +107,14 @@ class GeneralizedLJ(PairForm):
         "depth": "geometric",
     }
 
-    def __init__(self, m: int = 12, n: int = 6) -> None:
-        if not 0 < n < m:
+    def __init__(self, m: float = 12, n: float = 6) -> None:
+        m_f = float(m)
+        n_f = float(n)
+        if not 0.0 < n_f < m_f:
             raise ValueError("GeneralizedLJ requires 0 < n < m")
-        self.m = int(m)
-        self.n = int(n)
-        self.name = f"lj{m}-{n}"
+        self.m: int | float = int(m_f) if m_f.is_integer() else m_f
+        self.n: int | float = int(n_f) if n_f.is_integer() else n_f
+        self.name = f"lj{self.m}-{self.n}"
 
     def _powers(self, x: Any) -> tuple[Any, Any]:
         if self.m == 12 and self.n == 6:
@@ -323,3 +326,49 @@ class ZBL(PairForm):
     def d_energy_dr(self, r: Any, params: dict[str, Any]) -> Any:
         _, deriv = self.energy_and_derivative(r, params)
         return deriv
+
+
+class PowerRepulsionForm(PairForm):
+    r"""Pure repulsive inverse-power pair form ``strength * (r0 / r) ** n``.
+
+    Suited to steric and adsorbate lateral repulsion / gas-phase strain
+    models (e.g., ``n = 3`` through ``12``).
+    """
+
+    param_names = ("r0", "strength")
+    default_mixing: ClassVar[dict[str, str]] = {
+        "r0": "arithmetic",
+        "strength": "geometric",
+    }
+
+    def __init__(self, n: float = 3.0) -> None:
+        n_f = float(n)
+        if not n_f > 0.0:
+            raise ValueError(f"PowerRepulsionForm requires n > 0, got {n}")
+        self.n: int | float = int(n_f) if n_f.is_integer() else n_f
+        self.name = f"power_repulsion_{self.n}"
+
+    def _power(self, x: Any) -> Any:
+        if self.n == 3:
+            return x * x * x
+        if self.n == 6:
+            x2 = x * x
+            return x2 * x2 * x2
+        if self.n == 12:
+            x2 = x * x
+            x6 = x2 * x2 * x2
+            return x6 * x6
+        return x**self.n
+
+    def energy(self, r: Any, params: dict[str, Any]) -> Any:
+        return params["strength"] * self._power(params["r0"] / r)
+
+    def d_energy_dr(self, r: Any, params: dict[str, Any]) -> Any:
+        val = self.energy(r, params)
+        return (-self.n) * val / r
+
+    def energy_and_derivative(
+        self, r: Any, params: dict[str, Any]
+    ) -> tuple[Any, Any]:
+        val = self.energy(r, params)
+        return val, (-self.n) * val / r

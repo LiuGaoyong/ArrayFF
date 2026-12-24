@@ -30,20 +30,26 @@ def _error_mean(
     residual: Any,
     loss_type: str,
     delta: float,
+    sample_weights: Any = None,
 ) -> Any:
     import torch
     import torch.nn.functional as F
 
     if loss_type == "mse":
-        return (residual**2).mean()
-    if loss_type == "mae":
-        return residual.abs().mean()
-    if loss_type == "huber":
+        elem = residual**2
+    elif loss_type == "mae":
+        elem = residual.abs()
+    elif loss_type == "huber":
         zeros = torch.zeros_like(residual)
-        return F.huber_loss(residual, zeros, delta=delta, reduction="mean")
-    raise ValueError(
-        f"loss.type must be one of {LOSS_TYPES}, got {loss_type!r}"
-    )
+        elem = F.huber_loss(residual, zeros, delta=delta, reduction="none")
+    else:
+        raise ValueError(
+            f"loss.type must be one of {LOSS_TYPES}, got {loss_type!r}"
+        )
+    if sample_weights is None:
+        return elem.mean()
+    denom = sample_weights.sum()
+    return (elem * sample_weights).sum() / torch.clamp(denom, min=1e-12)
 
 
 def compute_residuals(
@@ -57,7 +63,11 @@ def compute_residuals(
     import torch
 
     dtype = out["energy"].dtype
+    has_weights = any(
+        float(getattr(ref, "weight", 1.0)) != 1.0 for ref in batch
+    )
     result: dict[str, Any] = {}
+    sample_weights: dict[str, Any] = {}
     if all(ref.energy is not None for ref in batch):
         targets = torch.tensor(
             [float(ref.energy) for ref in batch], dtype=dtype, device=device
@@ -69,6 +79,12 @@ def compute_residuals(
             )
             diff = diff / counts
         result["energy"] = diff
+        if has_weights:
+            sample_weights["energy"] = torch.tensor(
+                [float(getattr(ref, "weight", 1.0)) for ref in batch],
+                dtype=dtype,
+                device=device,
+            )
     else:
         e_parts = [
             (
@@ -81,6 +97,16 @@ def compute_residuals(
         ]
         if e_parts:
             result["energy"] = torch.cat(e_parts)
+            if has_weights:
+                sample_weights["energy"] = torch.tensor(
+                    [
+                        float(getattr(ref, "weight", 1.0))
+                        for ref in batch
+                        if ref.energy is not None
+                    ],
+                    dtype=dtype,
+                    device=device,
+                )
 
     if "forces" in out:
         if all(ref.forces is not None for ref in batch):
@@ -88,8 +114,21 @@ def compute_residuals(
                 [ref.tensor("forces", device, dtype=dtype) for ref in batch]
             )
             result["forces"] = out["forces"].reshape(-1) - ref_f
+            if has_weights:
+                sample_weights["forces"] = torch.cat(
+                    [
+                        torch.full(
+                            (len(ref.atoms) * 3,),
+                            float(getattr(ref, "weight", 1.0)),
+                            dtype=dtype,
+                            device=device,
+                        )
+                        for ref in batch
+                    ]
+                )
         else:
             f_parts = []
+            fw_parts = []
             start = 0
             for ref in batch:
                 count = len(ref.atoms)
@@ -98,9 +137,20 @@ def compute_residuals(
                     f_parts.append(
                         pred - ref.tensor("forces", device, dtype=dtype)
                     )
+                    if has_weights:
+                        fw_parts.append(
+                            torch.full(
+                                (count * 3,),
+                                float(getattr(ref, "weight", 1.0)),
+                                dtype=dtype,
+                                device=device,
+                            )
+                        )
                 start += count
             if f_parts:
                 result["forces"] = torch.cat(f_parts)
+                if has_weights:
+                    sample_weights["forces"] = torch.cat(fw_parts)
 
     if "stress" in out:
         indices = out.get("stress_indices")
@@ -113,25 +163,65 @@ def compute_residuals(
                     ]
                 )
                 result["stress"] = out["stress"].reshape(-1) - ref_s
+                if has_weights:
+                    sample_weights["stress"] = torch.cat(
+                        [
+                            torch.full(
+                                (9,),
+                                float(getattr(ref, "weight", 1.0)),
+                                dtype=dtype,
+                                device=device,
+                            )
+                            for ref in batch
+                        ]
+                    )
             else:
-                s_parts = [
-                    out["stress"][i].reshape(-1)
-                    - ref.tensor("stress", device, dtype=dtype)
-                    for i, ref in enumerate(batch)
-                    if ref.stress is not None
-                ]
+                s_parts = []
+                sw_parts = []
+                for i, ref in enumerate(batch):
+                    if ref.stress is not None:
+                        s_parts.append(
+                            out["stress"][i].reshape(-1)
+                            - ref.tensor("stress", device, dtype=dtype)
+                        )
+                        if has_weights:
+                            sw_parts.append(
+                                torch.full(
+                                    (9,),
+                                    float(getattr(ref, "weight", 1.0)),
+                                    dtype=dtype,
+                                    device=device,
+                                )
+                            )
                 if s_parts:
                     result["stress"] = torch.cat(s_parts)
+                    if has_weights:
+                        sample_weights["stress"] = torch.cat(sw_parts)
         else:
-            s_parts = [
-                out["stress"][k].reshape(-1)
-                - batch[i].tensor("stress", device, dtype=dtype)
-                for k, i in enumerate(indices)
-                if batch[i].stress is not None
-            ]
+            s_parts = []
+            sw_parts = []
+            for k, i in enumerate(indices):
+                if batch[i].stress is not None:
+                    s_parts.append(
+                        out["stress"][k].reshape(-1)
+                        - batch[i].tensor("stress", device, dtype=dtype)
+                    )
+                    if has_weights:
+                        sw_parts.append(
+                            torch.full(
+                                (9,),
+                                float(getattr(batch[i], "weight", 1.0)),
+                                dtype=dtype,
+                                device=device,
+                            )
+                        )
             if s_parts:
                 result["stress"] = torch.cat(s_parts)
+                if has_weights:
+                    sample_weights["stress"] = torch.cat(sw_parts)
 
+    if sample_weights:
+        result["_weights"] = sample_weights
     return result
 
 
@@ -145,13 +235,19 @@ def compute_loss(
     active_weights = weights if weights is not None else loss_cfg
     loss_type = str(loss_cfg.get("type", "mse")).lower()
     huber_delta = loss_cfg.get("huber_delta", 0.01)
+    sample_weights = residuals.get("_weights") or {}
     total = None
     for name, values in residuals.items():
+        if name == "_weights":
+            continue
         weight = float(active_weights.get(name, 0.0))
         if weight <= 0.0:
             continue
         term = weight * _error_mean(
-            values, loss_type, _delta_for(huber_delta, name)
+            values,
+            loss_type,
+            _delta_for(huber_delta, name),
+            sample_weights=sample_weights.get(name),
         )
         total = term if total is None else total + term
     if total is None:

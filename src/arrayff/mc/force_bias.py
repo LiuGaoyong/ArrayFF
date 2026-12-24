@@ -29,7 +29,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.constraints import FixAtoms
+from ase.constraints import FixAtoms, FixCartesian
 
 from arrayff.mc.moves import Move
 
@@ -170,15 +170,47 @@ def _mean_timestep(delta: float, mass_min: float, beta: float) -> float:
     return (delta / 3.0) * np.sqrt(np.pi * mass_min * beta / 2.0)
 
 
-def _fixed_mask(atoms: Atoms) -> np.ndarray | None:
-    """Boolean mask of atoms pinned by ASE ``FixAtoms`` constraints."""
+def _fixed_dof_mask(
+    atoms: Atoms, *, strict_constraints: bool = False
+) -> np.ndarray | None:
+    """Return ``(N, 3)`` boolean mask of pinned Cartesian DOFs, or ``None``.
+
+    Supports :class:`ase.constraints.FixAtoms` and
+    :class:`ase.constraints.FixCartesian`. Raises :class:`ValueError` on
+    non-Cartesian constraints when ``strict_constraints=True`` so Metropolis
+    detailed balance is never silently violated.
+    """
     mask: np.ndarray | None = None
     for constraint in atoms.constraints:
         if isinstance(constraint, FixAtoms):
             if mask is None:
-                mask = np.zeros(len(atoms), dtype=bool)
-            mask[constraint.get_indices()] = True
+                mask = np.zeros((len(atoms), 3), dtype=bool)
+            mask[constraint.get_indices(), :] = True
+        elif isinstance(constraint, FixCartesian):
+            if mask is None:
+                mask = np.zeros((len(atoms), 3), dtype=bool)
+            c_idx = np.asarray(constraint.index, dtype=int).reshape(-1)
+            # In ASE FixCartesian, True in ``constraint.mask`` means fixed.
+            c_mask = np.asarray(constraint.mask, dtype=bool).reshape(-1, 3)
+            if c_mask.shape[0] == 1 and len(c_idx) > 1:
+                mask[c_idx, :] |= c_mask[0]
+            else:
+                mask[c_idx, :] |= c_mask
+        elif strict_constraints:
+            raise ValueError(
+                f"ForceBiasMove(acceptance='metropolis') does not support "
+                f"constraint {type(constraint).__name__}; only FixAtoms and "
+                "FixCartesian preserve Cartesian detailed balance."
+            )
     return mask
+
+
+def _fixed_mask(atoms: Atoms) -> np.ndarray | None:
+    """Boolean mask of atoms pinned along all 3 axes."""
+    dof = _fixed_dof_mask(atoms, strict_constraints=False)
+    if dof is None:
+        return None
+    return np.all(dof, axis=1)
 
 
 class ForceBiasMove(Move):
@@ -249,32 +281,37 @@ class ForceBiasMove(Move):
             raise ValueError("ForceBiasMove needs the sampler (for forces)")
         if len(atoms) == 0:
             return None
-        fixed = _fixed_mask(atoms)
-        if fixed is not None and bool(np.all(fixed)):
+        fixed_dof = _fixed_dof_mask(
+            atoms, strict_constraints=(self.acceptance == "metropolis")
+        )
+        if fixed_dof is not None and bool(np.all(fixed_dof)):
             return None
+        fixed_atoms = (
+            np.all(fixed_dof, axis=1) if fixed_dof is not None else None
+        )
         forces = ensemble._forces()
         beta = float(ensemble.beta)
-        delta, lightest = self._deltas_and_lightest(atoms, fixed)
+        delta, lightest = self._deltas_and_lightest(atoms, fixed_atoms)
         gamma = self._gamma(forces, beta, delta)
         xi = self._sample_xi(gamma, rng)
         displacement = xi * delta
-        if fixed is not None:
-            xi[fixed] = 0.0
-            displacement[fixed] = 0.0
+        if fixed_dof is not None:
+            xi[fixed_dof] = 0.0
+            displacement[fixed_dof] = 0.0
         previous = atoms.positions.copy()
         prev_time = float(getattr(ensemble, "time", 0.0))
         atoms.set_positions(previous + displacement)
         if atoms.pbc.any():
             atoms.wrap()
-            if fixed is not None:
-                atoms.positions[fixed] = previous[fixed]
+            if fixed_dof is not None:
+                atoms.positions[fixed_dof] = previous[fixed_dof]
         self._advance_time(ensemble, atoms, beta, lightest)
         return {
             "positions": previous,
             "xi": xi,
             "gamma": gamma,
             "delta": delta,
-            "fixed": fixed,
+            "fixed": fixed_dof,
             "ensemble": ensemble,
             "prev_time": prev_time,
         }

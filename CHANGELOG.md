@@ -7,6 +7,7 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 | Version | Release Date | PyPI | GitHub Tag | Status |
 | --- | --- | --- | --- | --- |
+| `0.4.2` | Unreleased | — | — | In progress |
 | `0.4.1` | 2026-12-23 | [arrayff 0.4.1](https://pypi.org/project/arrayff/0.4.1/) | [`v0.4.1`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.1) | Published |
 | `0.4.0` | 2026-12-22 | [arrayff 0.4.0](https://pypi.org/project/arrayff/0.4.0/) | [`v0.4.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0) | Published |
 | `0.3.0` | 2026-12-21 | [arrayff 0.3.0](https://pypi.org/project/arrayff/0.3.0/) | [`v0.3.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.3.0) | Published |
@@ -14,6 +15,21 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 | `0.1.0` | 2026-12-03 | [arrayff 0.1.0](https://pypi.org/project/arrayff/0.1.0/) | [`v0.1.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.1.0) | Published |
 | `0.0.2` | 2026-11-03 | [arrayff 0.0.2](https://pypi.org/project/arrayff/0.0.2/) | [`v0.0.2`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.0.2) | Published |
 | `0.0.1` | 2026-10-29 | [arrayff 0.0.1](https://pypi.org/project/arrayff/0.0.1/) | [`v0.0.1`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.0.1) | Published |
+
+---
+
+## [0.4.2] - Unreleased
+
+### Added
+- **Pairwise Mie & soft-core `PowerRepulsion` potentials (`arrayff.models.pairwise`)**:
+  - Added multi-backend `Mie` / `MieTorch` (`"mie"`, generalized `(m, n)` exponents, shifted/unshifted cutoffs, analytic forces/stress, `batched=True`) and `PowerRepulsion` / `PowerRepulsionTorch` (`"power_repulsion"`, soft-core steric repulsion for fast adsorbate/coadsorbate screening, `batched=True`).
+- **DeePMD-kit MLIP interface, `CommitteePotential` & unified pretrained model hub (`arrayff.models.external.deepmd`, `arrayff.models.committee`, `arrayff.data.remote`, `arrayff fetch` CLI)**:
+  - Added `DeepMD` / `DeepMDTorch` (`"deepmd"`, supporting `.pb`/`.pth`/`.pt2` models and optional `deepmd` extra, bringing the registry to 29 registered specs) and `CommitteePotential` for ensemble energy/force uncertainty quantification.
+  - Added `arrayff.data.remote` (`REMOTE_POTENTIALS`, `fetch_potential`, `list_remote_potentials` across 18 curated foundation MLIP entries spanning `NequIP-OAM-0.1`/`0.2` (`CC-BY-4.0`) and `DPA4-OMat24`/`OMol25` (`CC-BY-NC-4.0` license notice); CN mirror routing `ARRAYFF_MIRROR`, offline cache search `ARRAYFF_MODEL_DIRS`, SHA-256 verification, and `arrayff fetch` CLI subcommand).
+- **Batched NEB, Dimer & Lanczos saddle search (`arrayff.optimize`)**:
+  - Added `BatchedNEB`, `BatchedDimer`, `LanczosSaddleSearch`, `compute_vibrations`, and `harmonic_tst_rate`, plus keyword-only `nsteps` metadata on `OptimizationResult` (100% backward-compatible).
+- **Zero-`MPI_Init` auto-MPI detection (`arrayff.parallel`)**:
+  - Added `mpi_world_size_hint()` inspecting standard MPI launcher environment variables (`OMPI_COMM_WORLD_SIZE`, `PMI_SIZE`, `PMIX_SIZE`, `SLURM_NTASKS`, `MV2_COMM_WORLD_SIZE`, `MPI_LOCALNRANKS`) without triggering `MPI_Init()`, and `prefer_mpi_in_auto` in `resolve_engine()` / `get_worker_pool()`.
 
 ---
 

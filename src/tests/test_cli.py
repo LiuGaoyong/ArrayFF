@@ -488,3 +488,80 @@ def test_reaxff_training_and_ffield_export(tmp_path, capsys):
     assert exported.energy(frames[0]) == pytest.approx(
         component.energy(frames[0]), rel=1e-12
     )
+
+
+def test_cli_fetch_list_info_gate_and_mock_download(
+    tmp_path, monkeypatch, capsys
+):
+    import hashlib
+    import http.server
+    import threading
+
+    from arrayff.data import remote as remote_mod
+
+    monkeypatch.setenv("ARRAYFF_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("ARRAYFF_MODEL_DIRS", raising=False)
+
+    out_list = _run(["fetch", "--list", "--kind", "nequip", "--json"], capsys)
+    parsed = json.loads(out_list)
+    assert len(parsed) == 8
+    assert any(row["name"] == "NequIP-OAM-S-0.2" for row in parsed)
+
+    out_info = _run(
+        ["fetch", "--info", "NequIP-OAM-S", "--version", "0.1", "--json"],
+        capsys,
+    )
+    info = json.loads(out_info)
+    assert info["name"] == "NequIP-OAM-S-0.1"
+
+    # Non-commercial gate returns non-zero without --accept-noncommercial
+    rc = main(["fetch", "DPA4-Nano-OMat24", "--no-progress"])
+    _, err = capsys.readouterr()
+    assert rc != 0
+    assert "non-commercial" in err.lower() or "accept-noncommercial" in err
+
+    # Local mock HTTP server download via `arrayff fetch`
+    payload = b"cli-fetch-test-bytes" * 10
+    sha256 = hashlib.sha256(payload).hexdigest()
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *a):
+            del fmt, a
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        entry = remote_mod.RemotePotential(
+            name="MockFetch-1.0",
+            kind="nequip",
+            filename="MockFetch-1.0.nequip.zip",
+            urls=(f"http://127.0.0.1:{srv.server_address[1]}/ok",),
+            version="1.0",
+            family="MockFetch",
+            sha256=sha256,
+            size_bytes=len(payload),
+        )
+        monkeypatch.setattr(
+            remote_mod,
+            "REMOTE_POTENTIALS",
+            (*remote_mod.REMOTE_POTENTIALS, entry),
+        )
+        out_dl = _run(
+            ["fetch", "MockFetch-1.0", "--mirror", "cn", "--no-progress"],
+            capsys,
+        )
+        assert "MockFetch-1.0" in out_dl
+        cached = tmp_path / "cache" / "nequip" / "MockFetch-1.0.nequip.zip"
+        assert cached.read_bytes() == payload
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2.0)

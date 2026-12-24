@@ -73,6 +73,7 @@ if TYPE_CHECKING:
         joblib_available,
         mark_worker_process,
         mpi_available,
+        mpi_world_size_hint,
         normalize_backend,
         ray_available,
         require_dask,
@@ -94,6 +95,8 @@ if TYPE_CHECKING:
         iter_ordered_joblib,
         iter_ordered_pool,
         iter_ordered_ray_pool,
+        iter_unordered,
+        iter_unordered_pool,
     )
     from arrayff.parallel.threads import (
         ASE_PARALLEL_WORLD_HOOK,
@@ -163,6 +166,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mark_worker_process",
     ),
     "mpi_available": ("arrayff.parallel.registry", "mpi_available"),
+    "mpi_world_size_hint": (
+        "arrayff.parallel.registry",
+        "mpi_world_size_hint",
+    ),
     "normalize_backend": ("arrayff.parallel.registry", "normalize_backend"),
     "ray_available": ("arrayff.parallel.registry", "ray_available"),
     "require_dask": ("arrayff.parallel.registry", "require_dask"),
@@ -234,6 +241,11 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "arrayff.parallel.streaming",
         "iter_ordered_ray_pool",
     ),
+    "iter_unordered": ("arrayff.parallel.streaming", "iter_unordered"),
+    "iter_unordered_pool": (
+        "arrayff.parallel.streaming",
+        "iter_unordered_pool",
+    ),
     # shm
     "SharedArrayBundle": ("arrayff.parallel.shm", "SharedArrayBundle"),
     "SharedArrayRef": ("arrayff.parallel.shm", "SharedArrayRef"),
@@ -302,10 +314,13 @@ __all__ = [
     "iter_ordered_joblib",
     "iter_ordered_pool",
     "iter_ordered_ray_pool",
+    "iter_unordered",
+    "iter_unordered_pool",
     "joblib_available",
     "limit_threads",
     "mark_worker_process",
     "mpi_available",
+    "mpi_world_size_hint",
     "normalize_backend",
     "parallel_map",
     "ray_available",

@@ -78,6 +78,7 @@ uv sync
 | `builders` | Fast neighbor builders (`vesin`, `matscipy`, `pymatgen`, `scikit-learn`) |
 | `uf3`, `reaxff` | NumPy `method="autodiff"` stack (`autograd`, `autoray`) for UF3 / ReaxFF |
 | `nequip` | External compiled `.nequip.pth` & `NequIPTorch` adapter |
+| `deepmd` | External DeePMD-kit (`.pb`/`.pth`/`.pt2`) MLIP adapter (`DeepMD` / `DeepMDTorch`) |
 | `yaml` | YAML config support for `arrayff train` |
 | `parallel` | Backward-compatible alias (`joblib` + `threadpoolctl` are now hard deps) |
 | `ray` | `RayExecutor` & `RayWorkerPool` (multi-node / multi-GPU actors) |
@@ -131,31 +132,33 @@ atoms.calc = ArrayFFCalculator(
 
 ## Models & Backend Support
 
-ArrayFF ships **26 registered potential specs** (24 with trainable `*Torch`
-modules, plus `table`/`tabulated` and `hybrid`), `ExternalASEPotential`
+ArrayFF ships **29 registered potential specs** (27 with trainable `*Torch`
+modules, plus `table`/`tabulated` and `hybrid`), `CommitteePotential` (ensemble
+uncertainty), `ExternalASEPotential`
 (wrapping any external ASE `Calculator`), `CompositePotential`, and **143
 bundled parameter files across 11 families** under `arrayff.data`
-(`resolve_potential`, `list_potentials`). Every built-in model and `*Torch`
+(`resolve_potential`, `list_potentials`) plus **18 curated foundation MLIP
+entries** via `arrayff.data.remote` (`fetch_potential`, `arrayff fetch`). Every built-in model and `*Torch`
 wrapper supports `element_map` (including non-chemical LAMMPS labels such as
 `"Si1"` or `"C_g"`).
 
 | Category | Spec (`aliases`) | Class / Torch Module | Analytic F/σ | Per-Atom E | Batched | Highlights & Validation Reference |
 | --- | --- | --- | :---: | :---: | :---: | --- |
-| Pairwise | `lj` (`lennard-jones`), `lj93`, `morse`, `buck` (`buckingham`), `zbl`, `table` (`tabulated`) | `LennardJones`, `LJ93`, `Morse`, `Buckingham`, `ZBL` (`*Torch`), `TabulatedPair` | yes | yes | yes | OpenKIM 118-element shifted LJ, pair tables, smooth switch, pair-scoped `ZBL(pairs=...)`, LAMMPS `pair_style table` (`LINEAR`/`SPLINE`, `R`/`RSQ`); matches LAMMPS ($<10^{-13}$ eV/atom) |
+| Pairwise | `lj` (`lennard-jones`), `lj93`, `mie`, `power_repulsion`, `morse`, `buck` (`buckingham`), `zbl`, `table` (`tabulated`) | `LennardJones`, `LJ93`, `Mie`, `PowerRepulsion`, `Morse`, `Buckingham`, `ZBL` (`*Torch`), `TabulatedPair` | yes | yes | yes | OpenKIM 118-element shifted LJ, generalized `(m, n)` Mie, soft-core `PowerRepulsion` clash screening, pair tables, smooth switch, pair-scoped `ZBL(pairs=...)`, LAMMPS `pair_style table` (`LINEAR`/`SPLINE`, `R`/`RSQ`); matches LAMMPS ($<10^{-13}$ eV/atom) |
 | Embedded Atom | `emt`, `eam` (`eam_fs`, `eam/fs`), `adp` | `EMT`, `EAM`, `ADP` (`*Torch`) | yes | yes | yes | ASE-exact EMT; `setfl` & Finnis-Sinclair `eam/fs` not-a-knot splines; dipole/quadrupole `.adp` |
 | Bond-Order & Angular | `sw` (`stillinger-weber`), `tersoff` (`tersoff_mod`, `tersoff_zbl`), `vashishta`, `meam` | `StillingerWeber`, `Tersoff`, `Vashishta`, `MEAM` (`*Torch`) | yes | yes | yes | Multi-element `.sw`; `.tersoff` / `.tersoff.mod` / `.tersoff.modc` / `.tersoff.zbl` (Devanathan-1998 ZBL, $<10^{-14}$ eV/atom); `.vashishta`; 1NN & 2NN MEAM (`fcc`/`bcc`/`hcp`/`dia`/`sc`/`dim`/`b1`/`b2`/`l12`, `nn2=1`, `ialloy`, `delta(i,j)`, `zbl`, `erose_form=0\|1\|2`) |
 | 2D Interlayer | `kc` (`kolmogorov-crespi`), `ilp` | `KolmogorovCrespi`, `ILP` (`*Torch`) | yes | yes | no | LAMMPS `.KC`/`.KC-full` & `.ILP` (`ilp/graphene/hbn` & tri-layer `ilp/tmd` `MoS2.ILP`/`TMD.ILP`), automatic layer/sublayer detection, closed-form local normal backpropagation |
-| Basis & MLIP | `snap`, `uf2`, `uf3`, `nequip` | `SNAP`, `UF2`, `UF3`, `NequIP` (`*Torch`) | yes | yes | yes | Linear/quadratic/multi-chem (`chemflag=1`) SNAP & cubic B-spline UF2/UF3 with closed-form `ridge_fit`; optional PyTorch `NequIP` (`.nequip.pth` / `NequIPGNNModel`) |
+| Basis & MLIP | `snap`, `uf2`, `uf3`, `nequip`, `deepmd` | `SNAP`, `UF2`, `UF3`, `NequIP`, `DeepMD` (`*Torch`) | yes | yes | yes | Linear/quadratic/multi-chem (`chemflag=1`) SNAP & cubic B-spline UF2/UF3 with closed-form `ridge_fit`; optional PyTorch `NequIP` (`.nequip.pth` / `NequIPGNNModel`) & `DeepMD` (`arrayff[deepmd]`) |
 | Hybrid Loader | `hybrid` | `load_lammps_hybrid` (`CompositePotential`) | per-part | per-part | no | Loads LAMMPS `pair_style hybrid/overlay` scripts (combining `zbl`, `snap`, `table`, etc., incl. bundled `W_2940_2017_2_He_JW2013.snap`) |
 | Reactive | `reaxff` | `ReaxFF` (`ReaxFFTorch`) | yes | no | no | Full 14-term LAMMPS `ffield` parity ($<10^{-14}$ eV/atom), `solver_method="auto"` (CSR-CG at $N \ge 1536$), `charge_response="frozen" \| "relaxed"`, 19 bundled `ffield`s |
 | Dispersion | `dftd3` (`d3`) | `DFTD3` (`DFTD3Torch`) | yes | yes | yes | Grimme two-body DFT-D3 with `bj`/`bjm`/`zero`/`zerom` damping, 9 built-in presets (`pbe`, `rpbe`, `b3lyp`, `pbe0`) or custom parameters, 94-element table (`Z=1–94`), CN chain-rule analytic forces/stress |
 | Electrostatics | `coul` (`coulomb`), `qeq`, `eem`, `pqeq` | `Coulomb`, `QEq`, `EEM`, `PQEq` (`*Torch`) | yes | `dsf`/`wolf` | `dsf`/`wolf` | Direct, Ewald, Smooth PME ($O(N \log N)$), Wolf/DSF; `QEq`/`EEM` default `solver_method="auto"` (dense Cholesky $<512$, PME + MINRES $\ge 512$); `PQEq` with 103-element `preset="universal"` (H–Lr, Naserifar 2017) & envelope-theorem analytic forces/stress |
 
-- **Multi-backend & `jit=True`**: All 24 native potentials run on NumPy, PyTorch,
-  and JAX (`NequIP` runs on PyTorch; `hybrid` returns a `CompositePotential`).
-  23 of 26 registered specs have `_auto_jit=True` (`PQEq`, `NequIP`, `hybrid`,
+- **Multi-backend & `jit=True`**: All 26 native potentials run on NumPy, PyTorch,
+  and JAX (`NequIP` runs on PyTorch; `DeepMD` wraps DeePMD-kit; `hybrid` returns a `CompositePotential`).
+  25 of 29 registered specs have `_auto_jit=True` (`PQEq`, `NequIP`, `deepmd`, `hybrid`,
   and `ExternalASEPotential` run with `_auto_jit=False`).
-  Pair-bucketed models (`pads_pairs=True`: `LJ`, `LJ93`, `Morse`, `Buckingham`,
+  Pair-bucketed models (`pads_pairs=True`: `LJ`, `LJ93`, `Mie`, `PowerRepulsion`, `Morse`, `Buckingham`,
   `ZBL`, `TabulatedPair`, `EMT`, `EAM`, `ADP`, `SNAP`, `UF2`/`UF3`, and
   `DFTD3`) pad edge lists to reuse compiled XLA/TorchScript kernels across
   Verlet rebuilds. For `QEq`/`EEM`, JAX `jit` supports both dense and Krylov
@@ -246,7 +249,7 @@ export(model, {"lj": "lj.json", "qeq": "qeq.json"})
 
 ### Command Line Interface (`arrayff`)
 
-ArrayFF installs four subcommands (`train`, `eval`, `export`, and NumPy-only `mc`):
+ArrayFF installs five subcommands (`train`, `eval`, `export`, NumPy-only `mc`, and pretrained MLIP `fetch`):
 
 ```bash
 # Train from TOML / YAML / JSON config or directly from flags (requires arrayff[torch])
@@ -262,7 +265,15 @@ arrayff export run/best.pt --out lj=lj.json --out qeq=qeq.json
 
 # Run Metropolis Monte Carlo directly on NumPy (no PyTorch required)
 arrayff mc --structure cu.xyz --potential emt --ensemble nvt -T 300 --steps 2000 --disp-shape sphere
+
+# List and fetch pretrained foundation MLIP weights (NequIP-OAM-0.1/0.2 & DPA4-OMat24/OMol25)
+arrayff fetch --list
+arrayff fetch NequIP-OAM-S-0.1 --mirror cn    # or offline ARRAYFF_MODEL_DIRS=~/.local/nequip-oam-0.1
 ```
+
+> **License note**: Foundation MLIP weights fetched by `arrayff fetch` remain
+> subject to their upstream licenses (e.g., DPA-4 checkpoints are distributed
+> under `CC-BY-NC-4.0` non-commercial terms).
 
 See [Training & Export Guide](https://liugaoyong.github.io/ArrayFF/user-guide/training/)
 (including the full Silicon training benchmark) and [CLI Reference](https://liugaoyong.github.io/ArrayFF/getting-started/cli/).
@@ -272,8 +283,10 @@ See [Training & Export Guide](https://liugaoyong.github.io/ArrayFF/user-guide/tr
 - **`arrayff.optimize`**: ASE-compatible helpers accepting a `Calculator`,
   potential spec string, or factory: `call_optimization` (`LBFGS`/`BFGS`/`FIRE`/etc.
   via `irun` with `logfile`, `trajectory`, `append_trajectory`, `record_trajectory`),
-  `call_neb` (IDPP/linear interpolation, climbing image, `DyNEB`), `call_dimer` /
-  `call_dimer_displace` (automatic `FixAtoms` mask parsing), and `call_vib`.
+  batched transition-state & pathway solvers (`BatchedNEB`, `BatchedDimer`,
+  `LanczosSaddleSearch`), `call_neb` (IDPP/linear interpolation, climbing image,
+  `DyNEB`), `call_dimer` / `call_dimer_displace` (automatic `FixAtoms` mask
+  parsing), `call_vib`, `compute_vibrations`, and `harmonic_tst_rate`.
 - **`arrayff.neighbors`**: Mixed-PBC spatial geometry layer supporting 0D/1D/2D/3D
   periodic cells: `MICKDTree` (`PeriodicImageTree`), `displacements_mic`
   (orthorhombic fast path + cached Minkowski reduction), `mic_pairs_within`,

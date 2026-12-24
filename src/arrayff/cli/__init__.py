@@ -1,4 +1,4 @@
-"""``arrayff`` command line: ``train``, ``eval``, ``export`` and ``mc``.
+"""``arrayff`` command line: ``train``, ``eval``, ``export``, ``mc``, ``fetch``.
 
 ::
 
@@ -7,10 +7,13 @@
     arrayff eval  run/best.pt --data test.extxyz
     arrayff export run/best.pt --out trained.json
     arrayff mc --structure structure.xyz --potential emt --steps 100
+    arrayff fetch --list
+    arrayff fetch NequIP-OAM-S-0.1
 
 PyTorch is imported only when ``train`` / ``eval`` / ``export`` runs; without
 it those commands raise :class:`~arrayff.core.exceptions.MissingBackendError`.
-``arrayff mc`` runs with NumPy alone.
+``arrayff mc`` runs with NumPy alone; ``arrayff fetch`` uses only the Python
+standard library.
 """
 
 from __future__ import annotations
@@ -259,6 +262,73 @@ def _parser() -> argparse.ArgumentParser:
         "--backend",
         default="numpy",
         help="array backend for built-in potentials (default: numpy)",
+    )
+
+    fetch = commands.add_parser(
+        "fetch",
+        help="list or download pretrained remote potentials into local cache",
+    )
+    fetch.add_argument(
+        "names",
+        nargs="*",
+        help=(
+            "potential name(s) to download, e.g. NequIP-OAM-S or "
+            "DPA4-Nano-OMat24"
+        ),
+    )
+    fetch.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_catalog",
+        help="list available remote potentials and cache status",
+    )
+    fetch.add_argument(
+        "--info",
+        help="show detailed metadata for one remote potential",
+    )
+    fetch.add_argument(
+        "--kind",
+        choices=("nequip", "deepmd"),
+        help="filter --list or lookup by potential kind",
+    )
+    fetch.add_argument(
+        "--version",
+        help="explicit model version (e.g. 0.1, 0.2, v20260805)",
+    )
+    fetch.add_argument(
+        "--mirror",
+        choices=("auto", "cn", "global"),
+        default="auto",
+        help="mirror preference (default: auto)",
+    )
+    fetch.add_argument(
+        "--url",
+        help="override download URL (still verified against catalog checksum)",
+    )
+    fetch.add_argument(
+        "--dest",
+        help="destination directory (defaults to ARRAYFF_CACHE_DIR/<kind>)",
+    )
+    fetch.add_argument(
+        "--force",
+        action="store_true",
+        help="re-download even if a verified file is already cached",
+    )
+    fetch.add_argument(
+        "--accept-noncommercial",
+        action="store_true",
+        help="acknowledge non-commercial license (required for CC-BY-NC-4.0)",
+    )
+    fetch.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="disable download progress output",
+    )
+    fetch.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="emit machine-readable JSON for --list / --info / downloads",
     )
     return parser
 
@@ -536,6 +606,129 @@ def _mc(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_cached(entry: Any) -> str | None:
+    from arrayff.data.remote import cache_dir, extra_model_dirs
+
+    for root in (cache_dir(entry.kind), *extra_model_dirs(entry.kind)):
+        cand = root / entry.filename
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _fetch(args: argparse.Namespace) -> int:
+    from arrayff.data.remote import (
+        fetch_potential,
+        get_remote_potential,
+        list_remote_potentials,
+    )
+
+    if args.list_catalog:
+        if args.kind:
+            entries = list_remote_potentials(args.kind)
+        else:
+            grouped = list_remote_potentials()
+            entries = [e for items in grouped.values() for e in items]
+        if args.as_json:
+            payload = [
+                {
+                    "name": e.name,
+                    "kind": e.kind,
+                    "family": e.family,
+                    "version": e.version,
+                    "aliases": list(e.aliases),
+                    "filename": e.filename,
+                    "size_bytes": e.size_bytes,
+                    "license": e.license,
+                    "requires_noncommercial_ack": e.requires_noncommercial_ack,
+                    "status": "cached" if _is_cached(e) else "remote",
+                    "cached_path": _is_cached(e),
+                }
+                for e in entries
+            ]
+            print(json.dumps(payload, indent=2))
+            return 0
+        header = (
+            f"{'NAME':<34} {'KIND':<8} {'SIZE(MiB)':>9} "
+            f"{'LICENSE':<14} {'STATUS':<7} ALIASES"
+        )
+        print(header)
+        print("-" * len(header))
+        for e in entries:
+            size_mib = (
+                f"{e.size_bytes / 1048576:.2f}"
+                if e.size_bytes is not None
+                else "-"
+            )
+            status = "cached" if _is_cached(e) else "remote"
+            aliases = ", ".join(e.aliases) if e.aliases else "-"
+            print(
+                f"{e.name:<34} {e.kind:<8} {size_mib:>9} "
+                f"{e.license:<14} {status:<7} {aliases}"
+            )
+        return 0
+
+    if args.info:
+        entry = get_remote_potential(
+            args.info, kind=args.kind, version=args.version
+        )
+        if entry is None:
+            raise KeyError(f"Unknown remote potential {args.info!r}")
+        cached_path = _is_cached(entry)
+        info_dict = {
+            "name": entry.name,
+            "kind": entry.kind,
+            "family": entry.family,
+            "version": entry.version,
+            "filename": entry.filename,
+            "aliases": list(entry.aliases),
+            "size_bytes": entry.size_bytes,
+            "sha256": entry.sha256,
+            "md5": entry.md5,
+            "license": entry.license,
+            "requires_noncommercial_ack": entry.requires_noncommercial_ack,
+            "homepage": entry.homepage,
+            "urls": list(entry.urls),
+            "cn_urls": list(entry.cn_urls),
+            "status": "cached" if cached_path else "remote",
+            "cached_path": cached_path,
+            "description": entry.description,
+        }
+        if args.as_json:
+            print(json.dumps(info_dict, indent=2))
+        else:
+            for k, v in info_dict.items():
+                print(f"{k}: {v}")
+        return 0
+
+    if not args.names:
+        raise ValueError(
+            "provide at least one potential name, --list, or --info"
+        )
+    if args.url and len(args.names) > 1:
+        raise ValueError("--url can only be used with a single potential name")
+
+    downloaded: list[dict[str, str]] = []
+    for name in args.names:
+        path = fetch_potential(
+            name,
+            kind=args.kind,
+            version=args.version,
+            dest=args.dest,
+            mirror=args.mirror,
+            url=args.url,
+            force=bool(args.force),
+            accept_noncommercial=bool(args.accept_noncommercial),
+            progress=not bool(args.no_progress),
+        )
+        downloaded.append({"name": name, "path": str(path)})
+        if not args.as_json:
+            print(f"{name} -> {path}")
+    if args.as_json:
+        print(json.dumps(downloaded, indent=2))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line; returns the exit status."""
     args = _parser().parse_args(argv)
@@ -544,6 +737,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "eval": _evaluate,
         "export": _export,
         "mc": _mc,
+        "fetch": _fetch,
     }
     try:
         return commands[args.command](args)
@@ -553,6 +747,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         TypeError,
         KeyError,
         FileNotFoundError,
+        PermissionError,
+        OSError,
     ) as exc:
         print(f"arrayff {args.command}: error: {exc}", file=sys.stderr)
         return 2

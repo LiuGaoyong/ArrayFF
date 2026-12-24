@@ -1,11 +1,12 @@
 # 命令行接口（CLI）
 
-安装 ArrayFF 后自动注册 `arrayff` 命令行工具，包含四个子命令：
+安装 ArrayFF 后自动注册 `arrayff` 命令行工具，包含五个子命令：
 
 - `arrayff train`：基于 `TorchModel` 对 ASE 可读轨迹拟合力场参数（需安装 `arrayff[torch]`）。
 - `arrayff eval`：在测试集上评估检查点的能量、力与应力误差指标。
 - `arrayff export`：将训练好的权重导出为原生 LAMMPS 势文件或 JSON 参数文件。
 - `arrayff mc`：仅基于 NumPy 运行 Metropolis 蒙特卡洛采样（无需 PyTorch）。
+- `arrayff fetch`：列出与下载内置精选通用机器学习势权重（支持国内镜像路由与离线缓存查找）。
 
 ## 力场训练（`arrayff train`）
 
@@ -135,3 +136,17 @@ arrayff mc \
 ```
 
 运行 `arrayff <子命令> --help` 可查看全部可选参数。
+
+## 预训练 MLIP 权重下载（`arrayff fetch`）
+
+`arrayff fetch` 管理 18 个精选通用机器学习势（`NequIP-OAM-0.1`/`0.2` 与 `DPA4-OMat24`/`OMol25`）的下载、SHA-256 校验与离线目录发现：
+
+```bash
+# 列出全部已注册模型、许可证与本地缓存状态
+arrayff fetch --list
+
+# 下载指定模型（支持 --mirror auto|official|cn 与 ARRAYFF_MODEL_DIRS 离线目录）
+arrayff fetch NequIP-OAM-S-0.1 --mirror cn
+```
+
+> 通过 `arrayff fetch` 获取的权重遵循上游各自许可证（例如 DPA-4 权重遵循 `CC-BY-NC-4.0` 非商业许可）。

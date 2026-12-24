@@ -95,3 +95,163 @@ def test_potentials_load_bundled_files_by_name():
         pbc=True,
     )
     assert np.isfinite(ReaxFF("ffield.reax.cho").energy(water))
+
+
+def test_remote_catalog_lookup_offline_fail_fast_and_model_dirs(
+    tmp_path, monkeypatch
+):
+    from arrayff.data import (
+        cache_dir,
+        fetch_potential,
+        get_remote_potential,
+        list_remote_potentials,
+    )
+
+    monkeypatch.setenv("ARRAYFF_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("ARRAYFF_MODEL_DIRS", raising=False)
+
+    assert cache_dir("nequip") == tmp_path / "cache" / "nequip"
+    assert len(list_remote_potentials("nequip")) == 8
+    assert len(list_remote_potentials("deepmd")) == 10
+
+    # Short alias defaults to 0.2; explicit version forms resolve 0.1
+    e02 = get_remote_potential("NequIP-OAM-S", "nequip")
+    assert e02 is not None and e02.version == "0.2"
+    for query, ver in (
+        ("NequIP-OAM-S-0.1", None),
+        ("NequIP-OAM-S:0.1", None),
+        ("NequIP-OAM-S@0.1", None),
+        ("NequIP-OAM-S", "0.1"),
+    ):
+        e01 = get_remote_potential(query, "nequip", version=ver)
+        assert e01 is not None and e01.name == "NequIP-OAM-S-0.1"
+    with pytest.raises(ValueError, match="Conflicting version"):
+        get_remote_potential("NequIP-OAM-S:0.1", "nequip", version="0.2")
+
+    # Offline default download=False fails fast with arrayff fetch hint
+    with pytest.raises(FileNotFoundError, match="arrayff fetch"):
+        resolve_potential("NequIP-OAM-S-0.1", "nequip")
+    with pytest.raises(FileNotFoundError, match="--accept-noncommercial"):
+        resolve_potential("DPA4-Nano-OMat24", "deepmd")
+    with pytest.raises(PermissionError, match="CC-BY-NC-4.0"):
+        fetch_potential("DPA4-Nano-OMat24", accept_noncommercial=False)
+
+    # ARRAYFF_MODEL_DIRS resolves pre-downloaded model offline
+    ext_dir = tmp_path / "local_models"
+    ext_dir.mkdir()
+    fake = ext_dir / "NequIP-OAM-S-0.1.nequip.zip"
+    fake.write_bytes(b"offline-cached-payload")
+    monkeypatch.setenv("ARRAYFF_MODEL_DIRS", str(ext_dir))
+    assert (
+        resolve_potential("NequIP-OAM-S-0.1", "nequip").resolve()
+        == fake.resolve()
+    )
+    assert (
+        resolve_potential("NequIP-OAM-S", "nequip", version="0.1").resolve()
+        == fake.resolve()
+    )
+
+
+def test_remote_fetch_failover_http_range_resume_and_checksum(
+    tmp_path, monkeypatch
+):
+    import hashlib
+    import http.server
+    import threading
+
+    from arrayff.data import remote as remote_mod
+
+    payload = b"ArrayFF-Resumable-Mirror-Payload-" * 64
+    sha256 = hashlib.sha256(payload).hexdigest()
+    saw_range: list[str] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            del format, args
+
+        def do_GET(self):
+            if self.path == "/fail":
+                self.send_response(404)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if self.path == "/corrupt":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b"X" * len(payload))
+                return
+            rng_hdr = self.headers.get("Range")
+            if rng_hdr and rng_hdr.startswith("bytes="):
+                saw_range.append(rng_hdr)
+                start = int(rng_hdr.split("=", 1)[1].split("-", 1)[0])
+                chunk = payload[start:]
+                self.send_response(206)
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        test_entry = remote_mod.RemotePotential(
+            name="TestModel-1.0",
+            kind="deepmd",
+            filename="TestModel-1.0.pt",
+            urls=(f"{base}/fail", f"{base}/ok"),
+            cn_urls=(f"{base}/fail", f"{base}/ok"),
+            version="1.0",
+            family="TestModel",
+            sha256=sha256,
+            size_bytes=len(payload),
+            license="CC-BY-NC-4.0",
+            requires_noncommercial_ack=True,
+        )
+        monkeypatch.setattr(
+            remote_mod,
+            "REMOTE_POTENTIALS",
+            (*remote_mod.REMOTE_POTENTIALS, test_entry),
+        )
+        monkeypatch.setenv("ARRAYFF_CACHE_DIR", str(tmp_path / "cache"))
+        monkeypatch.delenv("ARRAYFF_MODEL_DIRS", raising=False)
+
+        # Pre-seed partial .part file to test Range resume + mirror failover
+        cdir = tmp_path / "cache" / "deepmd"
+        cdir.mkdir(parents=True)
+        part = cdir / "TestModel-1.0.pt.part"
+        part.write_bytes(payload[:100])
+
+        out = remote_mod.fetch_potential(
+            "TestModel-1.0",
+            accept_noncommercial=True,
+            progress=False,
+        )
+        assert out.is_file()
+        assert out.read_bytes() == payload
+        assert not part.exists()
+        assert any("bytes=100-" in h for h in saw_range)
+
+        # Checksum mismatch rejects corrupted payload
+        with pytest.raises(ValueError, match="Checksum mismatch"):
+            remote_mod.fetch_potential(
+                "TestModel-1.0",
+                url=f"{base}/corrupt",
+                force=True,
+                accept_noncommercial=True,
+                progress=False,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

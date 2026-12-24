@@ -72,6 +72,15 @@ _BUILTINS: dict[str, Entry] = {
         f"{_M}.pairwise.lj93:LennardJones93",
         torch=f"{_M}.pairwise._torch:LJ93Torch",
     ),
+    "mie": Entry(
+        f"{_M}.pairwise.mie:Mie",
+        torch=f"{_M}.pairwise._torch:MieTorch",
+    ),
+    "power_repulsion": Entry(
+        f"{_M}.pairwise.repulsion:PowerRepulsion",
+        torch=f"{_M}.pairwise._torch:PowerRepulsionTorch",
+        aliases=("repulsion",),
+    ),
     "morse": Entry(
         f"{_M}.pairwise.morse:Morse", torch=f"{_M}.pairwise._torch:MorseTorch"
     ),
@@ -161,6 +170,11 @@ _BUILTINS: dict[str, Entry] = {
     "nequip": Entry(
         f"{_M}.external.nequip:NequIP",
         torch=f"{_M}.external.nequip:NequIPTorch",
+    ),
+    "deepmd": Entry(
+        f"{_M}.external.deepmd:DeepMD",
+        torch=f"{_M}.external.deepmd:DeepMDTorch",
+        aliases=("dp", "dpa"),
     ),
 }
 

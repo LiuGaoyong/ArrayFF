@@ -1168,3 +1168,137 @@ def test_gcmc_z_bounds_periodic_wrap_validation_and_record_step():
     r_rec = mc.run(30, n_equil=5, record_interval=3)
     assert len(r_rec.energies) == 10
     assert float(r_rec.energies[-1]) == pytest.approx(r_rec.current_energy)
+
+
+def test_swap_magmoms_rigid_body_molecule_gcmc_and_sgc():
+    from ase.constraints import FixAtoms, FixBondLength, FixCartesian
+
+    from arrayff.mc import (
+        ForceBiasMove,
+        MoleculeInsertDeleteMove,
+        RigidBodyMove,
+        SemiGrandCanonical,
+        TransmutationMove,
+    )
+    from arrayff.models import LennardJones
+
+    # 1. SwapMove preserves and swaps initial_magmoms
+    a_mag = Atoms("FeCu", positions=[[0, 0, 0], [2.5, 0, 0]])
+    a_mag.set_initial_magnetic_moments([2.2, 0.0])
+    sw = SwapMove(distinct_species=True)
+    rng = np.random.default_rng(0)
+    tr = sw.propose(a_mag, rng)
+    assert tr is not None
+    assert list(a_mag.numbers) == [29, 26]
+    np.testing.assert_allclose(a_mag.get_initial_magnetic_moments(), [0.0, 2.2])
+    sw.revert(a_mag, tr)
+    np.testing.assert_allclose(a_mag.get_initial_magnetic_moments(), [2.2, 0.0])
+
+    # 2. RigidBodyMove preserves bond length & FixAtoms
+    slab_co = Atoms(
+        "CuCO",
+        positions=[[0, 0, 0], [0, 0, 2.0], [0, 0, 3.15]],
+        cell=[10, 10, 15],
+        pbc=[True, True, False],
+    )
+    slab_co.set_constraint(FixAtoms(indices=[0]))
+    slab_co.new_array("mol-id", np.array([0, 1, 1], dtype=np.int64))
+    rb = RigidBodyMove(max_trans=0.3, max_angle=0.5)
+    d0 = float(np.linalg.norm(slab_co.positions[2] - slab_co.positions[1]))
+    res_rb = NVT(slab_co, Zero(), 300.0, moves=[rb], rng=5).run(30)
+    np.testing.assert_allclose(res_rb.current_atoms.positions[0], [0, 0, 0])
+    d1 = float(
+        np.linalg.norm(
+            res_rb.current_atoms.positions[2]
+            - res_rb.current_atoms.positions[1]
+        )
+    )
+    assert d1 == pytest.approx(d0, abs=1e-10)
+
+    # 3. MoleculeInsertDeleteMove ideal gas mean molecule count
+    co_tpl = Atoms("CO", positions=[[0, 0, 0], [0, 0, 1.15]])
+    vol = 100.0
+    box = Atoms(cell=np.eye(3) * vol ** (1.0 / 3.0), pbc=True)
+    temp = 1.0 / kB
+    target_n = 3.0
+    mu = float(np.log(target_n / vol))
+    mid = MoleculeInsertDeleteMove(
+        co_tpl, chemical_potential=mu, de_broglie=1.0
+    )
+    gcmc_mol = GrandCanonical(
+        box, Zero(), temp, mu, elements=[6], de_broglie=1.0, moves=[mid], rng=7
+    ).run(2000, n_equil=500)
+    mean_n_mol = float(gcmc_mol.n_atoms.mean()) / 2.0
+    assert np.isclose(mean_n_mol, target_n, rtol=0.25)
+
+    # 4. SemiGrandCanonical with TransmutationMove + LocalEnergy
+    # With zero energy and d_mu = mu_B - mu_A, exact fraction of B is
+    # 1 / (1 + exp(-beta * d_mu)).
+    alloy = Atoms(
+        "Cu" * 8,
+        positions=np.column_stack(
+            [np.arange(8) * 3.0, np.zeros(8), np.zeros(8)]
+        ),
+        cell=[30, 10, 10],
+        pbc=True,
+    )
+    beta_sgc = 1.0
+    t_sgc = 1.0 / (kB * beta_sgc)
+    d_mu = 0.7
+    sgc = SemiGrandCanonical(
+        alloy,
+        Zero(),
+        t_sgc,
+        chemical_potentials={"Cu": 0.0, "Ni": d_mu},
+        max_step=0.0,
+        disp_weight=0.0,
+        rng=11,
+    )
+    res_sgc = sgc.run(1500, n_equil=300, record_atoms=True)
+    frac_ni = float(
+        np.mean([np.mean(a.numbers == 28) for a in res_sgc.atoms_history])
+    )
+    expected_frac = 1.0 / (1.0 + np.exp(-beta_sgc * d_mu))
+    assert np.isclose(frac_ni, expected_frac, atol=0.08)
+
+    # LocalEnergy works on TransmutationMove with LennardJones
+    lj = LennardJones(
+        sigma={28: 2.3, 29: 2.4},
+        epsilon={28: 0.2, 29: 0.15},
+        cutoff=5.0,
+        shift=True,
+    )
+    sgc_lj = SemiGrandCanonical(
+        alloy,
+        lj,
+        500.0,
+        chemical_potentials={29: 0.0, 28: 0.1},
+        moves=[TransmutationMove([29, 28])],
+        rng=13,
+    )
+    r_lj = sgc_lj.run(20)
+    assert r_lj.current_energy == pytest.approx(
+        lj.energy(r_lj.current_atoms), abs=1e-10
+    )
+
+    # 5. ForceBiasMove supports FixCartesian and rejects FixBondLength;
+    # MonteCarlo.__init__ merges initial energy+forces evaluation.
+    a_fc = Atoms("Ar2", positions=[[0, 0, 0], [3.5, 0, 0]])
+    a_fc.set_constraint(FixCartesian(0, mask=[True, True, False]))
+    calls: list[tuple[str, ...]] = []
+
+    class _CountingHarmonic(Harmonic):
+        def evaluate(self, atoms, *, properties=("energy",), method=None):
+            calls.append(tuple(properties))
+            return super().evaluate(atoms, properties=properties, method=method)
+
+    fb = ForceBiasMove(delta=0.1, acceptance="metropolis")
+    mc_fb = NVT(a_fc, _CountingHarmonic(), 300.0, moves=[fb], rng=2)
+    assert calls == [("energy", "forces")]
+    r_fb = mc_fb.run(10)
+    np.testing.assert_allclose(r_fb.current_atoms.positions[0, :2], [0.0, 0.0])
+
+    a_bad = Atoms("Ar2", positions=[[0, 0, 0], [3.5, 0, 0]])
+    a_bad.set_constraint(FixBondLength(0, 1))
+    with pytest.raises(ValueError, match="FixBondLength"):
+        NVT(a_bad, Harmonic(), 300.0, moves=[fb], rng=2).run(1)

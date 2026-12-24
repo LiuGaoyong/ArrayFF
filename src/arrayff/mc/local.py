@@ -18,7 +18,7 @@ from ase import Atoms
 from arrayff.core.dispatch import to_numpy
 from arrayff.core.exceptions import ScopeError
 from arrayff.core.system import System
-from arrayff.mc.moves import DisplacementMove, SwapMove
+from arrayff.mc.moves import DisplacementMove, SwapMove, TransmutationMove
 from arrayff.models.base import Potential
 from arrayff.neighbors._mic import displacements_mic
 from arrayff.neighbors._table import NeighborEdgeList, NeighborPaddedTable
@@ -87,7 +87,9 @@ class LocalEnergy:
 
     def applies(self, move: Any) -> bool:
         """Whether this move can use the incremental path on this potential."""
-        if not isinstance(move, (DisplacementMove, SwapMove)):
+        if not isinstance(
+            move, (DisplacementMove, SwapMove, TransmutationMove)
+        ):
             return False
         if getattr(self.potential, "_compiles", False):
             return False
@@ -117,6 +119,8 @@ class LocalEnergy:
             "kc",
             "ilp",
             "nequip",
+            "deepmd",
+            "committee",
             "external_ase",
         }
         return not blocked.intersection(name.split("+"))
@@ -207,6 +211,8 @@ class LocalEnergy:
         if isinstance(move, DisplacementMove):
             index, previous = trial
             return np.vstack([previous, atoms.positions[index]])
+        if isinstance(move, TransmutationMove):
+            return atoms.positions[[int(trial[0])]]
         first, second = int(trial[0]), int(trial[1])
         return atoms.positions[[first, second]]
 
@@ -429,6 +435,6 @@ class LocalEnergy:
 
     @staticmethod
     def _moved(move: Any, trial: Any) -> np.ndarray:
-        if isinstance(move, DisplacementMove):
+        if isinstance(move, (DisplacementMove, TransmutationMove)):
             return np.array([int(trial[0])])
         return np.array([int(trial[0]), int(trial[1])])

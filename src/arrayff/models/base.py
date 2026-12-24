@@ -213,8 +213,13 @@ class PotentialBase(abc.ABC):
             f"{type(self).__name__} does not provide atomic charges"
         )
 
-    def clear_cache(self) -> None:
-        """Drop cached neighbour tables / compiled kernels."""
+    def clear_neighbor_cache(self) -> None:
+        """Drop only cached neighbour tables while keeping compiled kernels."""
+
+    def clear_cache(self, *, keep_compiled: bool = False) -> None:
+        """Drop cached neighbour tables and (unless ``keep_compiled``) JIT."""
+        del keep_compiled
+        self.clear_neighbor_cache()
 
     # -- composition ---------------------------------------------------------
     def __add__(self, other: Any) -> Any:
@@ -438,11 +443,16 @@ class Potential[ParamsT](PotentialBase):
             self._table_options() + ("pairs",),
         )
 
-    def clear_cache(self) -> None:
-        """Drop the cached neighbour table and compiled kernels."""
+    def clear_neighbor_cache(self) -> None:
+        """Drop cached neighbour tables while preserving compiled kernels."""
         self._neighbors.clear()
         self._batch_nbrs_cache.clear()
-        self._evaluator.clear()
+
+    def clear_cache(self, *, keep_compiled: bool = False) -> None:
+        """Drop the cached neighbour table and optionally compiled kernels."""
+        self.clear_neighbor_cache()
+        if not keep_compiled:
+            self._evaluator.clear()
 
     # -- pipeline -----------------------------------------------------------
     def _context(self, atoms: Atoms) -> tuple[System, Neighbors, Any]:

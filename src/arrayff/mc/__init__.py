@@ -11,7 +11,10 @@ from arrayff.mc.local import LocalEnergy
 from arrayff.mc.moves import (
     DisplacementMove,
     InsertDeleteMove,
+    MoleculeInsertDeleteMove,
+    RigidBodyMove,
     SwapMove,
+    TransmutationMove,
     VolumeMove,
     thermal_de_broglie,
 )
@@ -22,6 +25,7 @@ from arrayff.mc.samplers import (
     NPT,
     NVE,
     NVT,
+    SemiGrandCanonical,
 )
 
 __all__ = [
@@ -31,12 +35,16 @@ __all__ = [
     "InsertDeleteMove",
     "LocalEnergy",
     "MCRunResult",
+    "MoleculeInsertDeleteMove",
     "MonteCarlo",
     "NPT",
     "NVE",
     "NVT",
+    "RigidBodyMove",
+    "SemiGrandCanonical",
     "SwapMove",
     "TimeStampedMove",
+    "TransmutationMove",
     "VolumeMove",
     "thermal_de_broglie",
 ]

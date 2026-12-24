@@ -1217,9 +1217,12 @@ class DaskWorkerPool:
         *args: Any,
         meta: Any = None,
         cache_keys: Mapping[int | str, Any] | None = None,
+        timeout: float | None = None,
         **kwargs: Any,
     ) -> Any:
-        return self._submit(
+        if timeout is not None and float(timeout) <= 0.0:
+            raise ValueError(f"timeout must be positive, got {timeout}")
+        fut = self._submit(
             method,
             *args,
             meta=meta,
@@ -1227,6 +1230,11 @@ class DaskWorkerPool:
             _attach_cb=True,
             **kwargs,
         )
+        if timeout is not None:
+            if not hasattr(self, "_deadlines"):
+                self._deadlines: dict[Any, float] = {}
+            self._deadlines[fut] = time.monotonic() + float(timeout)
+        return fut
 
     def submit_many(
         self,
@@ -1309,8 +1317,46 @@ class DaskWorkerPool:
         if not self._pending:
             return []
         limit = max(1, int(max_returns))
+        deadlines: dict[Any, float] = getattr(self, "_deadlines", {})
+        eff_timeout = timeout
+        if deadlines:
+            now = time.monotonic()
+            expired = [f for f, dl in list(deadlines.items()) if now >= dl]
+            if expired:
+                out_exp: list[tuple[Any, Any, BaseException | None]] = []
+                for fut in expired[:limit]:
+                    deadlines.pop(fut, None)
+                    self._no_callback_futs.discard(fut)
+                    entry = self._pending.pop(fut, None)
+                    if entry is None:
+                        continue
+                    slot, gen, meta, updates = entry
+                    if not self._use_actors:
+                        try:
+                            self._client.cancel(fut, force=True)
+                        except Exception:
+                            pass
+                    if gen == self._generations[slot]:
+                        self._sched.release(slot)
+                        if updates:
+                            self._sched.discard_updates(slot, updates)
+                    out_exp.append(
+                        (
+                            None,
+                            meta,
+                            TimeoutError("DaskWorkerPool task timed out."),
+                        )
+                    )
+                if out_exp:
+                    return out_exp
+            min_rem = max(0.0, min(deadlines.values()) - now)
+            eff_timeout = (
+                min_rem
+                if eff_timeout is None
+                else min(float(eff_timeout), min_rem)
+            )
         if self._has_callbacks and not self._no_callback_futs:
-            done = self._pop_ready_callbacks(limit, timeout)
+            done = self._pop_ready_callbacks(limit, eff_timeout)
         elif self._use_actors:
             # Fallback when ActorFuture exposes neither add_done_callback nor
             # an inner _future: poll with short backoff (50us -> 500us).
@@ -1347,6 +1393,7 @@ class DaskWorkerPool:
             return []
         entries = []
         for fut in done:
+            deadlines.pop(fut, None)
             self._no_callback_futs.discard(fut)
             entries.append(self._pending.pop(fut))
         for slot, gen, _, _ in entries:
@@ -1395,11 +1442,39 @@ class DaskWorkerPool:
             )
         return out
 
+    def cancel_pending(self) -> int:
+        """Cancel all pending Dask tasks."""
+        return self.cancel_all(kill_running=False)
+
+    def cancel_all(self, *, kill_running: bool = False) -> int:
+        """Cancel all pending tasks; ``kill_running`` passes ``force=True``."""
+        count = len(self._pending)
+        if count == 0:
+            return 0
+        for fut, (slot, gen, _, updates) in list(self._pending.items()):
+            if not self._use_actors:
+                try:
+                    self._client.cancel(fut, force=kill_running)
+                except Exception:
+                    pass
+            if gen == self._generations[slot]:
+                self._sched.release(slot)
+                if updates:
+                    self._sched.discard_updates(slot, updates)
+        self._pending.clear()
+        self._no_callback_futs.clear()
+        if hasattr(self, "_deadlines"):
+            self._deadlines.clear()
+        with self._ready_cond:
+            self._ready_queue.clear()
+        return count
+
     def run_one(
         self,
         method: str,
         *args: Any,
         cache_keys: Mapping[int | str, Any] | None = None,
+        timeout: float | None = None,
         **kwargs: Any,
     ) -> Any:
         fut = self._submit(
@@ -1412,7 +1487,11 @@ class DaskWorkerPool:
         self._no_callback_futs.discard(fut)
         slot, gen, _, updates = self._pending.pop(fut)
         try:
-            val = fut.result()
+            val = (
+                fut.result()
+                if timeout is None
+                else fut.result(timeout=float(timeout))
+            )
             if updates and gen == self._generations[slot]:
                 self._sched.commit_updates(slot, updates)
             return val

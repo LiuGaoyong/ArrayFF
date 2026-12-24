@@ -392,7 +392,7 @@ def test_registry_aliases_torch_model_and_pairwise_validation(tmp_path):
         },
     )
     assert isinstance(pot, CompositePotential)
-    assert pot.capabilities.batched is False
+    assert pot.capabilities.batched is True
 
     with pytest.raises(TypeError, match="duplicate options"):
         build_potential(

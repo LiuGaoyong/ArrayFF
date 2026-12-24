@@ -742,10 +742,13 @@ class RayWorkerPool:
         *args: Any,
         meta: Any = None,
         cache_keys: Mapping[int | str, Any] | None = None,
+        timeout: float | None = None,
         **kwargs: Any,
     ) -> Any:
         if self._closed:
             raise RuntimeError("RayWorkerPool is closed.")
+        if timeout is not None and float(timeout) <= 0.0:
+            raise ValueError(f"timeout must be positive, got {timeout}")
         spec = self._cache_specs.get(method)
         eff_preview = (
             self._sched.mirrors[0].derive_effective_keys(
@@ -769,6 +772,12 @@ class RayWorkerPool:
         )
         self._sched.acquire(slot, updates)
         self._pending[ref] = (slot, self._generations[slot], meta, updates)
+        if timeout is not None:
+            import time as _time
+
+            if not hasattr(self, "_deadlines"):
+                self._deadlines: dict[Any, float] = {}
+            self._deadlines[ref] = _time.monotonic() + float(timeout)
         return ref
 
     def submit_many(
@@ -803,15 +812,52 @@ class RayWorkerPool:
             return []
         ray = require_ray()
         actor_err_cls = self._actor_error_cls
+        deadlines: dict[Any, float] = getattr(self, "_deadlines", {})
+        eff_timeout = timeout
+        if deadlines:
+            import time as _time
+
+            now = _time.monotonic()
+            expired = [r for r, dl in list(deadlines.items()) if now >= dl]
+            if expired:
+                out_exp: list[tuple[Any, Any, BaseException | None]] = []
+                for ref in expired[: max(1, int(max_returns))]:
+                    deadlines.pop(ref, None)
+                    entry = self._pending.pop(ref, None)
+                    if entry is None:
+                        continue
+                    slot, gen, meta, _ = entry
+                    try:
+                        ray.cancel(ref, force=True)
+                    except Exception:
+                        pass
+                    self._respawn(slot, expected_gen=gen)
+                    out_exp.append(
+                        (
+                            None,
+                            meta,
+                            TimeoutError("RayWorkerPool task timed out."),
+                        )
+                    )
+                if out_exp:
+                    return out_exp
+            min_rem = max(0.0, min(deadlines.values()) - now)
+            eff_timeout = (
+                min_rem
+                if eff_timeout is None
+                else min(float(eff_timeout), min_rem)
+            )
 
         done, _ = ray_wait_ready(
             list(self._pending.keys()),
             max_returns=max_returns,
-            timeout=timeout,
+            timeout=eff_timeout,
             fetch_local=False,
         )
         if not done:
             return []
+        for ref in done:
+            deadlines.pop(ref, None)
         entries = [self._pending.pop(ref) for ref in done]
         for slot, gen, _, _ in entries:
             if gen == self._generations[slot]:
@@ -854,11 +900,41 @@ class RayWorkerPool:
             )
         return results
 
+    def cancel_pending(self) -> int:
+        """Cancel all pending tasks without forcing actor termination."""
+        return self.cancel_all(kill_running=False)
+
+    def cancel_all(self, *, kill_running: bool = False) -> int:
+        """Cancel pending tasks; optionally force-kill and respawn actors."""
+        if not self._pending:
+            return 0
+        ray = require_ray()
+        count = len(self._pending)
+        busy_slots: set[int] = set()
+        for ref, (slot, gen, _, updates) in list(self._pending.items()):
+            try:
+                ray.cancel(ref, force=kill_running)
+            except Exception:
+                pass
+            if gen == self._generations[slot]:
+                self._sched.release(slot)
+                if updates:
+                    self._sched.discard_updates(slot, updates)
+                busy_slots.add(slot)
+        self._pending.clear()
+        if hasattr(self, "_deadlines"):
+            self._deadlines.clear()
+        if kill_running:
+            for slot in sorted(busy_slots):
+                self._respawn(slot)
+        return count
+
     def run_one(
         self,
         method: str,
         *args: Any,
         cache_keys: Mapping[int | str, Any] | None = None,
+        timeout: float | None = None,
         **kwargs: Any,
     ) -> Any:
         ray = require_ray()
@@ -867,7 +943,11 @@ class RayWorkerPool:
         ref = self.submit(method, *args, cache_keys=cache_keys, **kwargs)
         slot, gen, _, updates = self._pending.pop(ref)
         try:
-            val = ray.get(ref)
+            val = (
+                ray.get(ref)
+                if timeout is None
+                else ray.get(ref, timeout=float(timeout))
+            )
             if updates and gen == self._generations[slot]:
                 self._sched.commit_updates(slot, updates)
             return val

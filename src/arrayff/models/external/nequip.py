@@ -18,6 +18,8 @@ without the ``nequip`` package installed.
 from __future__ import annotations
 
 import pathlib
+import warnings
+import zipfile
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar
 
@@ -26,8 +28,8 @@ from ase import Atoms
 from ase.data import atomic_numbers, chemical_symbols
 from ase.stress import voigt_6_to_full_3x3_stress
 
-from arrayff.core.exceptions import ScopeError
-from arrayff.core.optional import require
+from arrayff.core.exceptions import MissingBackendError, ScopeError
+from arrayff.core.optional import is_available, require
 from arrayff.data import resolve_potential
 from arrayff.models.base import Capabilities
 from arrayff.models.external.base import ExternalPotential
@@ -247,6 +249,241 @@ def _dtype_name(dtype: Any) -> str:
     return "float64"
 
 
+def _parse_torch_dtype(value: Any, torch_mod: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, torch_mod.dtype):
+        return value
+    text = str(value).strip().lower()
+    if text.startswith("torch."):
+        text = text[len("torch.") :]
+    if text in ("float32", "float", "f32"):
+        return torch_mod.float32
+    if text in ("float64", "double", "f64"):
+        return torch_mod.float64
+    return getattr(torch_mod, text, None)
+
+
+def _parse_type_names_raw(raw: Any) -> list[str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    if isinstance(raw, str):
+        tokens = [
+            tok.strip().strip("'\"")
+            for tok in raw.replace(",", " ").replace("\n", " ").split()
+            if tok.strip().strip("'\"")
+        ]
+        return tokens or None
+    if isinstance(raw, Mapping):
+        try:
+            ordered = sorted(raw.items(), key=lambda kv: int(kv[0]))
+            return [str(v) for _, v in ordered]
+        except (TypeError, ValueError):
+            return [str(k) for k in raw]
+    if isinstance(raw, Sequence):
+        return [str(x) for x in raw]
+    return None
+
+
+def _read_package_metadata(path: pathlib.Path) -> dict[str, Any]:
+    """Parse ``model/package_metadata.txt`` inside a ``.nequip.zip`` archive."""
+    meta: dict[str, Any] = {}
+    try:
+        with zipfile.ZipFile(path) as zf:
+            target = next(
+                (
+                    n
+                    for n in zf.namelist()
+                    if n.endswith(("package_metadata.txt", "metadata.txt"))
+                ),
+                None,
+            )
+            if target is None:
+                return meta
+            text = zf.read(target).decode("utf-8", errors="replace")
+    except Exception:
+        return meta
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+
+        parsed = yaml.safe_load(text)
+        if isinstance(parsed, Mapping):
+            return dict(parsed)
+    except Exception:
+        pass
+
+    # Pure stdlib fallback for simple ``key: value`` and ``atom_types:`` map.
+    in_atom_types = False
+    atom_types: dict[int, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not line.startswith((" ", "\t")):
+            in_atom_types = stripped.startswith("atom_types:")
+            if ":" in stripped and not in_atom_types:
+                k, _, v = stripped.partition(":")
+                meta[k.strip()] = v.strip().strip("'\"")
+        elif in_atom_types and ":" in stripped:
+            k, _, v = stripped.partition(":")
+            try:
+                atom_types[int(k.strip())] = v.strip().strip("'\"")
+            except ValueError:
+                pass
+    if atom_types:
+        meta["atom_types"] = atom_types
+    return meta
+
+
+def _extract_module_metadata(
+    module: Any,
+    fallback_meta: Mapping[str, Any] | None = None,
+    *,
+    infer_param_dtype: bool = False,
+) -> tuple[float | None, list[str] | None, Any]:
+    """Extract ``(r_max, type_names, model_dtype)`` from a loaded NequIP net."""
+    meta_attr = getattr(module, "metadata", None)
+    meta_dict: dict[str, Any] = {}
+    if isinstance(fallback_meta, Mapping):
+        meta_dict.update(fallback_meta)
+    if isinstance(meta_attr, Mapping):
+        meta_dict.update(meta_attr)
+
+    r_max_raw = getattr(module, "r_max", None)
+    if r_max_raw is None:
+        r_max_raw = meta_dict.get("r_max")
+    r_max_val: float | None = None
+    if r_max_raw is not None:
+        if hasattr(r_max_raw, "item"):
+            r_max_val = float(r_max_raw.item())
+        else:
+            try:
+                r_max_val = float(r_max_raw)
+            except (TypeError, ValueError):
+                r_max_val = None
+
+    tn_raw = (
+        getattr(module, "type_names", None)
+        or meta_dict.get("type_names")
+        or meta_dict.get("atom_types")
+    )
+    type_names = _parse_type_names_raw(tn_raw)
+
+    mdtype = getattr(module, "model_dtype", None)
+    if mdtype is None:
+        mdtype = meta_dict.get("model_dtype")
+    if infer_param_dtype and mdtype is None and hasattr(module, "parameters"):
+        try:
+            first_param = next(module.parameters())
+            mdtype = first_param.dtype
+        except StopIteration:
+            mdtype = None
+    return r_max_val, type_names, mdtype
+
+
+def _load_nequip_package(
+    path: pathlib.Path,
+    *,
+    device: Any,
+    compile_mode: str = "eager",
+) -> tuple[Any, float | None, list[str] | None, Any]:
+    """Load a ``.nequip.zip`` package as a trainable ``GraphModel`` module."""
+    torch = require("torch", extra="torch")
+    dev_str = "cpu" if device is None else str(device)
+    pkg_meta = _read_package_metadata(path)
+
+    net: Any = None
+    if is_available("nequip"):
+        try:
+            import nequip.model as nq_model  # type: ignore[import-not-found]
+
+            loader = getattr(nq_model, "ModelFromPackage", None)
+            if callable(loader):
+                loaded = loader(
+                    package_path=str(path), compile_mode=compile_mode
+                )
+                if isinstance(loaded, Mapping):
+                    net = next(iter(loaded.values()))
+                else:
+                    net = loaded
+        except Exception:
+            net = None
+
+    if net is None:
+        if not hasattr(torch, "package"):
+            raise MissingBackendError(
+                "Loading .nequip.zip packages requires PyTorch with "
+                "torch.package support (or install `arrayff[nequip]`)."
+            )
+        try:
+            importer = torch.package.PackageImporter(str(path))
+            resource = f"{compile_mode}_model.pkl"
+            net = importer.load_pickle("model", resource, map_location=dev_str)
+        except ModuleNotFoundError as exc:
+            raise MissingBackendError(
+                f"Loading {path.name!r} requires optional dependency "
+                f"{exc.name!r}; install with `pip install arrayff[nequip]` "
+                f"or `pip install {exc.name}`."
+            ) from exc
+
+    r_max_val, type_names, mdtype = _extract_module_metadata(
+        net, pkg_meta, infer_param_dtype=True
+    )
+    return net, r_max_val, type_names, _parse_torch_dtype(mdtype, torch)
+
+
+def _load_torchscript_nequip(
+    path: pathlib.Path,
+    *,
+    device: Any,
+) -> tuple[Any, float | None, list[str] | None, Any]:
+    """Load a ``.nequip.pth`` TorchScript archive with ``_extra_files``."""
+    torch = require("torch", extra="torch")
+    dev_str = "cpu" if device is None else str(device)
+    extra_files: dict[str, Any] = {
+        "r_max": "",
+        "type_names": "",
+        "model_dtype": "",
+    }
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*torch\.jit\.load.*",
+            category=FutureWarning,
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*TorchScript.*",
+            category=FutureWarning,
+        )
+        loaded = torch.jit.load(
+            str(path), map_location=dev_str, _extra_files=extra_files
+        )
+
+    def _decode(val: Any) -> str:
+        if isinstance(val, bytes):
+            return val.decode("utf-8", errors="replace").strip()
+        return str(val).strip()
+
+    r_max_str = _decode(extra_files.get("r_max", ""))
+    r_max_val: float | None = None
+    if r_max_str:
+        try:
+            r_max_val = float(r_max_str)
+        except ValueError:
+            r_max_val = None
+    type_names = _parse_type_names_raw(extra_files.get("type_names", ""))
+    mdtype_str = _decode(extra_files.get("model_dtype", ""))
+    mdtype = _parse_torch_dtype(mdtype_str or None, torch)
+    if mdtype is None:
+        _, _, mod_dt = _extract_module_metadata(loaded, infer_param_dtype=True)
+        mdtype = _parse_torch_dtype(mod_dt, torch)
+    return loaded, r_max_val, type_names, mdtype
+
+
 def _build_nequip_from_config(
     cfg: Mapping[str, Any],
     *,
@@ -305,75 +542,139 @@ def _load_nequip_artifact(
     species: Sequence[int | str] | None,
     r_max: float | None,
     dtype: Any = None,
-) -> tuple[Any, Any, float, dict[int, int]]:
+    compile_mode: str = "eager",
+    version: str | None = None,
+    download: bool = False,
+    mirror: str = "auto",
+) -> tuple[Any, Any, float, dict[int, int], Any]:
     """Load a NequIP model or calculator from a path or config dict.
 
-    Returns ``(nn_module_or_None, ase_calculator_or_None, r_max, type_map)``.
+    Returns ``(nn_module, ase_calculator, r_max, type_map, native_dtype)``.
     """
     torch = require("torch", extra="torch")
-    nequip = require("nequip", extra="nequip")
-    del nequip
 
     if isinstance(source, Mapping):
+        require("nequip", extra="nequip")
         net, cutoff, type_map = _build_nequip_from_config(
             source, species=species, r_max=r_max, dtype=dtype
         )
-        return net, None, cutoff, type_map
+        return net, None, cutoff, type_map, _parse_torch_dtype(dtype, torch)
 
-    resolved = resolve_potential(source, "nequip")
+    resolved = resolve_potential(
+        source,
+        "nequip",
+        version=version,
+        download=download,
+        mirror=mirror,
+    )
     suffix = resolved.suffix.lower()
     if suffix in (".yaml", ".yml"):
         yaml = require("yaml", extra="yaml")
         cfg = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
         return _load_nequip_artifact(
-            cfg, device=device, species=species, r_max=r_max, dtype=dtype
+            cfg,
+            device=device,
+            species=species,
+            r_max=r_max,
+            dtype=dtype,
+            compile_mode=compile_mode,
         )
+
+    # .nequip.zip package: unified inference + fine-tuning via GraphModel
+    if resolved.name.lower().endswith(".nequip.zip") or suffix == ".zip":
+        net, inferred_cut, type_names, native_dt = _load_nequip_package(
+            resolved, device=device, compile_mode=compile_mode
+        )
+        cutoff = float(
+            r_max
+            if r_max is not None
+            else (inferred_cut if inferred_cut is not None else 5.0)
+        )
+        tmap = _normalize_type_map(type_names=type_names, species=species)
+        return net, None, cutoff, tmap, native_dt
+
+    # .nequip.pth TorchScript: loadable with torch alone (no nequip needed)
+    if suffix in (".pth", ".pt") and not resolved.name.lower().endswith(".pt2"):
+        try:
+            loaded, inferred_cut, type_names, native_dt = (
+                _load_torchscript_nequip(resolved, device=device)
+            )
+            cutoff = float(
+                r_max
+                if r_max is not None
+                else (inferred_cut if inferred_cut is not None else 5.0)
+            )
+            tmap = _normalize_type_map(type_names=type_names, species=species)
+            return loaded, None, cutoff, tmap, native_dt
+        except Exception:
+            if not is_available("nequip"):
+                raise
 
     # Try NequIP ASE calculator loaders (0.7+/0.19+ integrations.ase, 0.6 ase)
     dev_str = "cpu" if device is None else str(device)
-    try:
+    if is_available("nequip"):
         try:
-            from nequip.integrations.ase import (  # type: ignore[import-not-found]
-                NequIPCalculator,
-            )
-        except ImportError:
-            from nequip.ase import (  # type: ignore[import-not-found]
-                NequIPCalculator,
-            )
-
-        if hasattr(NequIPCalculator, "from_compiled_model"):
             try:
-                calc = NequIPCalculator.from_compiled_model(
-                    compile_path=str(resolved),
-                    device=dev_str,
-                    chemical_species_to_atom_type_map=True,
+                from nequip.integrations.ase import (  # type: ignore[import-not-found]
+                    NequIPCalculator,
                 )
-            except TypeError:
-                calc = NequIPCalculator.from_compiled_model(
-                    compile_path=str(resolved), device=dev_str
+            except ImportError:
+                from nequip.ase import (  # type: ignore[import-not-found]
+                    NequIPCalculator,
                 )
-            cutoff = float(
-                getattr(calc, "r_max", None)
-                or (r_max if r_max is not None else 5.0)
-            )
-            return None, calc, cutoff, _normalize_type_map(species=species)
-        if hasattr(NequIPCalculator, "from_deployed_model"):
-            calc_cls: Any = NequIPCalculator
-            calc = calc_cls.from_deployed_model(
-                model_path=str(resolved), device=dev_str
-            )
-            cutoff = float(
-                getattr(calc, "r_max", None)
-                or (r_max if r_max is not None else 5.0)
-            )
-            return None, calc, cutoff, _normalize_type_map(species=species)
-    except Exception:
-        pass
 
-    # Fallback: TorchScript / PyTorch checkpoint holding a module
-    loaded = torch.jit.load(str(resolved), map_location=dev_str)
-    cutoff = float(r_max if r_max is not None else 5.0)
-    return loaded, None, cutoff, _normalize_type_map(species=species)
+            if hasattr(NequIPCalculator, "from_compiled_model"):
+                try:
+                    calc = NequIPCalculator.from_compiled_model(
+                        compile_path=str(resolved),
+                        device=dev_str,
+                        chemical_species_to_atom_type_map=True,
+                    )
+                except TypeError:
+                    calc = NequIPCalculator.from_compiled_model(
+                        compile_path=str(resolved), device=dev_str
+                    )
+                cutoff = float(
+                    getattr(calc, "r_max", None)
+                    or (r_max if r_max is not None else 5.0)
+                )
+                return (
+                    None,
+                    calc,
+                    cutoff,
+                    _normalize_type_map(species=species),
+                    None,
+                )
+            if hasattr(NequIPCalculator, "from_deployed_model"):
+                calc_cls: Any = NequIPCalculator
+                calc = calc_cls.from_deployed_model(
+                    model_path=str(resolved), device=dev_str
+                )
+                cutoff = float(
+                    getattr(calc, "r_max", None)
+                    or (r_max if r_max is not None else 5.0)
+                )
+                return (
+                    None,
+                    calc,
+                    cutoff,
+                    _normalize_type_map(species=species),
+                    None,
+                )
+        except Exception:
+            pass
+
+    # Fallback: TorchScript archive
+    loaded, inferred_cut, type_names, native_dt = _load_torchscript_nequip(
+        resolved, device=device
+    )
+    cutoff = float(
+        r_max
+        if r_max is not None
+        else (inferred_cut if inferred_cut is not None else 5.0)
+    )
+    tmap = _normalize_type_map(type_names=type_names, species=species)
+    return loaded, None, cutoff, tmap, native_dt
 
 
 class NequIP(ExternalPotential):
@@ -414,6 +715,10 @@ class NequIP(ExternalPotential):
         builder: str = "auto",
         skin: float = 0.0,
         method: str = "auto",
+        compile_mode: str = "eager",
+        version: str | None = None,
+        download: bool = False,
+        mirror: str = "auto",
     ) -> None:
         torch = require("torch", extra="torch")
         super().__init__(
@@ -424,6 +729,7 @@ class NequIP(ExternalPotential):
         )
         self.builder = builder
         self.skin = float(skin)
+        self.compile_mode = str(compile_mode)
         self._neighbors = NeighborCache(self.skin)
         self._ase_calc: Any = None
         self._module: Any = None
@@ -435,9 +741,11 @@ class NequIP(ExternalPotential):
             type_names=type_names,
             chemical_symbol_to_type=chemical_symbol_to_type,
         )
+        native_dtype: Any = None
         if isinstance(model, torch.nn.Module):
             self._module = model
-            inferred_cut = getattr(model, "r_max", None)
+            inferred_cut, inferred_tn, mod_dt = _extract_module_metadata(model)
+            native_dtype = _parse_torch_dtype(mod_dt, torch)
             self.r_max = float(
                 r_max
                 if r_max is not None
@@ -446,19 +754,24 @@ class NequIP(ExternalPotential):
             if explicit_map:
                 self.type_map = explicit_map
             else:
-                inferred_tn = getattr(model, "type_names", None)
                 self.type_map = (
                     _normalize_type_map(type_names=inferred_tn)
                     if inferred_tn is not None
                     else {}
                 )
         else:
-            net, calc, inferred_cut, inferred_map = _load_nequip_artifact(
-                model,
-                device=device,
-                species=species,
-                r_max=r_max,
-                dtype=dtype,
+            net, calc, inferred_cut, inferred_map, native_dtype = (
+                _load_nequip_artifact(
+                    model,
+                    device=device,
+                    species=species,
+                    r_max=r_max,
+                    dtype=dtype,
+                    compile_mode=compile_mode,
+                    version=version,
+                    download=download,
+                    mirror=mirror,
+                )
             )
             self._module = net
             self._ase_calc = calc
@@ -468,19 +781,30 @@ class NequIP(ExternalPotential):
         if isinstance(dtype, torch.dtype):
             self._torch_dtype = dtype
         elif dtype is not None:
-            name = getattr(dtype, "__name__", str(dtype))
-            self._torch_dtype = getattr(torch, name, torch.float64)
+            parsed_dt = _parse_torch_dtype(dtype, torch)
+            self._torch_dtype = (
+                parsed_dt if parsed_dt is not None else torch.float64
+            )
+        elif native_dtype is not None:
+            self._torch_dtype = native_dtype
         else:
             self._torch_dtype = torch.float64
         self._torch_device = (
             torch.device("cpu") if device is None else torch.device(device)
         )
         if self._module is not None:
-            self._module = self._module.to(
-                device=self._torch_device, dtype=self._torch_dtype
-            )
+            if dtype is not None or native_dtype is None:
+                self._module = self._module.to(
+                    device=self._torch_device, dtype=self._torch_dtype
+                )
+            else:
+                self._module = self._module.to(device=self._torch_device)
 
-    def clear_cache(self) -> None:
+    def clear_neighbor_cache(self) -> None:
+        self._neighbors.clear()
+
+    def clear_cache(self, *, keep_compiled: bool = False) -> None:
+        del keep_compiled
         self._neighbors.clear()
 
     def _run_module(
@@ -544,6 +868,9 @@ class NequIP(ExternalPotential):
             retain_eval_grad: bool = False,
             retain_all_non_norm: bool = False,
         ):
+            # Skip the single-slot Verlet NeighborCache on multi-frame batches
+            # so batched evaluation does not thrash cache entries.
+            use_cache = self._neighbors if len(structures) == 1 else None
             d, p, disp = atoms_to_atomic_data(
                 structures,
                 r_max=self.r_max,
@@ -551,7 +878,7 @@ class NequIP(ExternalPotential):
                 dtype=self._torch_dtype,
                 device=self._torch_device,
                 builder=self.builder,
-                cache=self._neighbors,
+                cache=use_cache,
                 requires_grad_pos=req_pos,
                 with_displacement=with_disp,
             )
@@ -641,15 +968,16 @@ class NequIP(ExternalPotential):
                 )
             if stress and not need_s:
                 if STRESS_KEY in out:
-                    result["stress"] = out[STRESS_KEY].reshape(
-                        len(structures), 3, 3
-                    )
+                    s_out = out[STRESS_KEY].reshape(len(structures), 3, 3)
                 else:
                     volumes = torch.abs(torch.linalg.det(data[CELL_KEY]))
-                    result["stress"] = (
+                    s_out = (
                         -out[VIRIAL_KEY].reshape(len(structures), 3, 3)
                         / volumes[:, None, None]
                     )
+                result["stress"] = (
+                    s_out if (create_graph and outer_grad) else s_out.detach()
+                )
 
             if need_f or need_s:
                 inputs = []
@@ -811,6 +1139,105 @@ class NequIP(ExternalPotential):
             )
         return converted
 
+    def evaluate_batch(
+        self,
+        atoms_list: Sequence[Atoms],
+        *,
+        properties: tuple[str, ...] = ("energy",),
+        method: str | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Evaluate several structures in one batched forward pass."""
+        del method
+        structures = list(atoms_list)
+        if not structures:
+            raise ValueError("NequIP.evaluate_batch needs at least one frame")
+        props = tuple(properties)
+        if self._ase_calc is not None:
+            per_frame = [
+                self.evaluate(a, properties=props) for a in structures
+            ]
+            out: dict[str, np.ndarray] = {}
+            if "energy" in props:
+                out["energy"] = np.array(
+                    [float(r["energy"]) for r in per_frame], dtype=float
+                )
+            if "forces" in props:
+                out["forces"] = np.concatenate(
+                    [np.asarray(r["forces"], dtype=float) for r in per_frame],
+                    axis=0,
+                )
+            if "stress" in props:
+                out["stress"] = np.stack(
+                    [np.asarray(r["stress"], dtype=float) for r in per_frame],
+                    axis=0,
+                )
+            if "energies" in props:
+                out["energies"] = np.concatenate(
+                    [
+                        np.asarray(r["energies"], dtype=float)
+                        for r in per_frame
+                    ],
+                    axis=0,
+                )
+            return out
+
+        torch = require("torch", extra="torch")
+        has_builtin = hasattr(self._module, "type_names") and (
+            hasattr(self._module, "model")
+            or type(self._module).__name__
+            in {
+                "GraphModel",
+                "ForceOutput",
+                "StressForceOutput",
+                "RecursiveScriptModule",
+            }
+        )
+        need_deriv = has_builtin or "forces" in props or "stress" in props
+        ctx = torch.enable_grad() if need_deriv else torch.no_grad()
+        with ctx:
+            res = self._run_module(
+                structures,
+                forces="forces" in props,
+                stress="stress" in props,
+                create_graph=False,
+            )
+        converted: dict[str, np.ndarray] = {}
+        if "energy" in props:
+            converted["energy"] = (
+                res["energy"]
+                .detach()
+                .cpu()
+                .numpy()
+                .reshape(len(structures))
+                .astype(float, copy=False)
+            )
+        if "forces" in props:
+            converted["forces"] = (
+                res["forces"].detach().cpu().numpy().astype(float, copy=False)
+            )
+        if "stress" in props:
+            converted["stress"] = (
+                res["stress"]
+                .detach()
+                .cpu()
+                .numpy()
+                .reshape(len(structures), 3, 3)
+                .astype(float, copy=False)
+            )
+        if "energies" in props:
+            if "energies" not in res:
+                raise ScopeError(
+                    "NequIP module did not provide per-atom 'energies'"
+                )
+            converted["energies"] = (
+                res["energies"]
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(float, copy=False)
+            )
+        return converted
+
 
 _NEQUIP_TORCH_CONCRETE: dict[type, type] = {}
 
@@ -851,11 +1278,13 @@ class NequIPTorch(NequIP):
         skin: float = 0.0,
         dtype: Any = None,
         device: Any = None,
+        compile_mode: str = "eager",
+        version: str | None = None,
+        download: bool = False,
+        mirror: str = "auto",
     ) -> None:
         torch = require("torch", extra="torch")
         torch.nn.Module.__init__(self)  # type: ignore[arg-type]
-        if dtype is None:
-            dtype = torch.float64
         NequIP.__init__(
             self,
             model,
@@ -868,6 +1297,10 @@ class NequIPTorch(NequIP):
             device=device,
             builder=builder,
             skin=skin,
+            compile_mode=compile_mode,
+            version=version,
+            download=download,
+            mirror=mirror,
         )
         if self._module is None:
             raise TypeError(
@@ -876,7 +1309,9 @@ class NequIPTorch(NequIP):
             )
         self.net = self._module
         self.register_buffer(  # type: ignore[attr-defined]
-            "_placement", torch.zeros(0, dtype=dtype), persistent=False
+            "_placement",
+            torch.zeros(0, dtype=self._torch_dtype),
+            persistent=False,
         )
         if device is not None:
             self.to(device)  # type: ignore[attr-defined]

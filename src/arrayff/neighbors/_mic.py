@@ -626,6 +626,27 @@ class MICKDTree:
         """Completed full-rank ``(3, 3)`` cell, or ``None`` if non-periodic."""
         return self._full
 
+    @property
+    def image_owners(self) -> np.ndarray:
+        """Read-only mapping from internal ghost-tree index to atom index."""
+        view = self._orig.view()
+        view.setflags(write=False)
+        return view
+
+    @property
+    def kdtree(self) -> KDTree | None:
+        """Underlying ``scipy.spatial.KDTree`` over wrapped + ghost points."""
+        return self._tree
+
+    @property
+    def work_cell(self) -> np.ndarray | None:
+        """Read-only Minkowski-reduced working cell used for ghost tiling."""
+        if self._work_cell is None:
+            return None
+        view = self._work_cell.view()
+        view.setflags(write=False)
+        return view
+
     def wrap(self, positions: np.ndarray) -> np.ndarray:
         """Wrap Cartesian ``positions`` into the work cell on periodic axes."""
         pts = np.asarray(positions, dtype=float)
@@ -772,6 +793,246 @@ class MICKDTree:
             np.sqrt(d2[keep]),
             disp[keep],
         )
+
+    def query_nearest(
+        self,
+        p1: np.ndarray,
+        k: int = 1,
+        *,
+        distance_upper_bound: float = np.inf,
+        workers: int = 1,
+        wrapped: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return up to ``k`` nearest unique MIC neighbors for each query point.
+
+        Uses ``scipy.spatial.KDTree.query`` with ``distance_upper_bound`` for
+        $O(\\log N)$ branch-and-bound pruning.
+
+        Args:
+            p1: ``(m, 3)`` (or ``(3,)``) query Cartesian coordinates.
+            k: Number of nearest unique target atoms to return (``>= 1``).
+            distance_upper_bound: Maximum search distance (defaults to
+                ``self.cutoff`` when periodic and ``np.inf`` is passed).
+            workers: Threads passed to ``KDTree.query``.
+            wrapped: Set ``True`` if ``p1`` was already wrapped via
+                :meth:`wrap`.
+
+        Returns:
+            ``(distances, indices)`` of shape ``(m,)`` when ``k == 1`` and
+            ``p1`` is 2D (or ``(m, k)`` when ``k > 1``; scalar / ``(k,)`` when
+            ``p1`` is 1D). Missing entries carry distance ``np.inf`` and index
+            ``-1``.
+        """
+        k_int = int(k)
+        if k_int < 1:
+            raise ValueError(f"k must be >= 1; got {k}.")
+        p1_raw = np.asarray(p1, dtype=float)
+        single = p1_raw.ndim == 1
+        p1_arr = p1_raw.reshape(1, 3) if single else p1_raw
+        if p1_arr.ndim != 2 or p1_arr.shape[1] != 3:
+            raise ValueError(
+                f"p1 must have shape (m, 3) or (3,); got {p1_raw.shape}."
+            )
+        m = len(p1_arr)
+        bound = float(distance_upper_bound)
+        if self.periodic:
+            if not np.isfinite(bound):
+                bound = self.cutoff
+            elif bound > self.cutoff + 1e-12:
+                raise ValueError(
+                    f"distance_upper_bound {bound} exceeds MICKDTree cutoff "
+                    f"{self.cutoff}."
+                )
+        if m == 0 or self.natoms == 0 or bound < 0.0:
+            if k_int == 1:
+                d_out = np.full(m, np.inf, dtype=float)
+                i_out = np.full(m, -1, dtype=np.intp)
+                if single:
+                    return np.asarray(d_out[0]), np.asarray(i_out[0])
+                return d_out, i_out
+            d_out = np.full((m, k_int), np.inf, dtype=float)
+            i_out = np.full((m, k_int), -1, dtype=np.intp)
+            return (d_out[0], i_out[0]) if single else (d_out, i_out)
+
+        q_pts = (
+            p1_arr
+            if (wrapped and self._cell_matches_work)
+            else self.wrap(p1_arr)
+        )
+        assert self._tree is not None
+        kd_w = _kd_workers(workers)
+        n_tree = len(self._all_pts)
+
+        if k_int == 1 or not self.periodic or n_tree == self.natoms:
+            k_eff = min(k_int, n_tree)
+            dists_raw, raw_idx = self._tree.query(
+                q_pts,
+                k=k_eff,
+                distance_upper_bound=bound,
+                workers=kd_w,
+            )
+            dists_arr = np.asarray(dists_raw, dtype=float)
+            idx_arr = np.asarray(raw_idx, dtype=np.intp)
+            valid = idx_arr < n_tree
+            mapped = np.full(idx_arr.shape, -1, dtype=np.intp)
+            if np.any(valid):
+                mapped[valid] = self._orig[idx_arr[valid]]
+            if k_int > k_eff:
+                d_pad = np.full((m, k_int), np.inf, dtype=float)
+                i_pad = np.full((m, k_int), -1, dtype=np.intp)
+                if k_eff == 1:
+                    d_pad[:, 0] = dists_arr
+                    i_pad[:, 0] = mapped
+                else:
+                    d_pad[:, :k_eff] = dists_arr
+                    i_pad[:, :k_eff] = mapped
+                dists_arr, mapped = d_pad, i_pad
+            if single:
+                return dists_arr[0], mapped[0]
+            return dists_arr, mapped
+
+        # Periodic k > 1: deduplicate periodic images of the same original atom.
+        k_probe = min(n_tree, max(k_int * 4, k_int + 8))
+        dists_raw, raw_idx = self._tree.query(
+            q_pts,
+            k=k_probe,
+            distance_upper_bound=bound,
+            workers=kd_w,
+        )
+        dists_2d = np.asarray(dists_raw, dtype=float).reshape(m, k_probe)
+        idx_2d = np.asarray(raw_idx, dtype=np.intp).reshape(m, k_probe)
+        d_out = np.full((m, k_int), np.inf, dtype=float)
+        i_out = np.full((m, k_int), -1, dtype=np.intp)
+        for row in range(m):
+            seen: set[int] = set()
+            filled = 0
+            for col in range(k_probe):
+                ridx = int(idx_2d[row, col])
+                if ridx >= n_tree:
+                    break
+                orig_j = int(self._orig[ridx])
+                if orig_j in seen:
+                    continue
+                seen.add(orig_j)
+                d_out[row, filled] = float(dists_2d[row, col])
+                i_out[row, filled] = orig_j
+                filled += 1
+                if filled == k_int:
+                    break
+        if single:
+            return d_out[0], i_out[0]
+        return d_out, i_out
+
+    def has_any_within(
+        self,
+        p1: np.ndarray,
+        radii: float | np.ndarray,
+        *,
+        exclude_indices: np.ndarray
+        | list[int]
+        | tuple[int, ...]
+        | set[int]
+        | None = None,
+        wrapped: bool = False,
+        strict: bool = False,
+        workers: int = 1,
+    ) -> bool:
+        """Return True if any point in ``p1`` has a neighbor within ``radii``.
+
+        Uses branch-and-bound ``KDTree.query(..., distance_upper_bound=...)``
+        for $O(\\log N)$ early-exit clash detection.
+
+        Args:
+            p1: ``(m, 3)`` (or ``(3,)``) query coordinates.
+            radii: Scalar radius or ``(m,)`` per-query distance threshold.
+            exclude_indices: Optional target atom indices to ignore.
+            wrapped: Set ``True`` if ``p1`` was already wrapped via
+                :meth:`wrap`.
+            strict: Use strict ``<`` comparison when True, ``<=`` when False.
+            workers: Threads passed to ``KDTree.query``.
+        """
+        p1_raw = np.asarray(p1, dtype=float)
+        p1_arr = p1_raw.reshape(1, 3) if p1_raw.ndim == 1 else p1_raw
+        if p1_arr.ndim != 2 or p1_arr.shape[1] != 3:
+            raise ValueError(
+                f"p1 must have shape (m, 3) or (3,); got {p1_raw.shape}."
+            )
+        m = len(p1_arr)
+        if m == 0 or self.natoms == 0:
+            return False
+
+        r_arr = np.asarray(radii, dtype=float)
+        if r_arr.ndim == 0:
+            r_vec = np.full(m, float(r_arr), dtype=float)
+        else:
+            r_vec = r_arr.reshape(-1)
+            if len(r_vec) != m:
+                raise ValueError(
+                    f"radii length {len(r_vec)} does not match p1 length {m}."
+                )
+        max_r = float(np.max(r_vec))
+        if max_r < 0.0 or (strict and max_r <= 0.0):
+            return False
+        if self.periodic and max_r > self.cutoff + 1e-12:
+            raise ValueError(
+                f"Query radius {max_r} exceeds MICKDTree cutoff {self.cutoff}."
+            )
+
+        q_pts = (
+            p1_arr
+            if (wrapped and self._cell_matches_work)
+            else self.wrap(p1_arr)
+        )
+        assert self._tree is not None
+        kd_w = _kd_workers(workers)
+        n_tree = len(self._all_pts)
+        # scipy's distance_upper_bound is strict (<), so add tiny epsilon for <=
+        ub = (
+            max_r
+            if strict
+            else min(self.cutoff, max_r + 1e-12)
+            if self.periodic
+            else max_r + 1e-12
+        )
+        dists, raw_idx = self._tree.query(
+            q_pts, k=1, distance_upper_bound=ub, workers=kd_w
+        )
+        dists = np.asarray(dists, dtype=float).reshape(m)
+        raw_idx = np.asarray(raw_idx, dtype=np.intp).reshape(m)
+        within = (
+            (raw_idx < n_tree) & (dists < r_vec)
+            if strict
+            else (raw_idx < n_tree) & (dists <= r_vec)
+        )
+        if not np.any(within):
+            return False
+        if exclude_indices is None:
+            return True
+
+        excl = {int(x) for x in exclude_indices}
+        if not excl:
+            return True
+        hit_rows = np.flatnonzero(within)
+        for row in hit_rows:
+            orig_j = int(self._orig[int(raw_idx[row])])
+            if orig_j not in excl:
+                return True
+        # Every k=1 hit was an excluded atom; inspect remaining neighbors only
+        # for those rows.
+        for row in hit_rows:
+            r_i = float(r_vec[row])
+            if r_i < 0.0 or (strict and r_i <= 0.0):
+                continue
+            cand = self._tree.query_ball_point(q_pts[row], r=r_i)
+            for c_idx in cand:
+                if int(self._orig[c_idx]) in excl:
+                    continue
+                if not strict:
+                    return True
+                diff = self._all_pts[c_idx] - q_pts[row]
+                if float(np.dot(diff, diff)) < r_i * r_i:
+                    return True
+        return False
 
 
 PeriodicImageTree = MICKDTree

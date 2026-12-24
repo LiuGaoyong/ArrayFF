@@ -100,8 +100,17 @@ class ArrayFFCalculator(Calculator):
 
     def reset(self) -> None:
         super().reset()
+        clear_nbrs = getattr(self.potential, "clear_neighbor_cache", None)
         clear = getattr(self.potential, "clear_cache", None)
         if callable(clear):
+            try:
+                clear(keep_compiled=True)
+                return
+            except TypeError:
+                pass
+        if callable(clear_nbrs):
+            clear_nbrs()
+        elif callable(clear):
             clear()
 
     def check_state(self, atoms: Any, tol: float = 1e-15) -> list[str]:
@@ -169,7 +178,18 @@ class ArrayFFCalculator(Calculator):
             )
         elif nonperiodic_stress:
             self.results["stress"] = np.zeros(6)
-        for prop in ("charges", "energies"):
+        for prop in (
+            "charges",
+            "energies",
+            "energy_std",
+            "forces_std",
+            "max_force_std",
+            "energies_std",
+        ):
             if prop in result:
                 self.results[prop] = result[prop]
+        if "max_force_std" in result:
+            self.results["force_uncertainty"] = result["max_force_std"]
+        if "energy_std" in result:
+            self.results["energy_uncertainty"] = result["energy_std"]
 

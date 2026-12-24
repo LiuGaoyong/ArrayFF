@@ -318,12 +318,20 @@ class Trainer:
         config: dict[str, Any],
         *,
         model: Any = None,
+        train_structures: Sequence[Reference] | None = None,
+        valid_structures: Sequence[Reference] | None = None,
         stream: Any = None,
     ) -> None:
         import sys
 
         self.config = config
         self._explicit_model = model
+        self._train_structures = (
+            None if train_structures is None else list(train_structures)
+        )
+        self._valid_structures = (
+            None if valid_structures is None else list(valid_structures)
+        )
         self.stream = sys.stdout if stream is None else stream
 
     def _step(
@@ -390,14 +398,30 @@ class Trainer:
         torch.manual_seed(seed)
         rng = random.Random(seed)
 
-        structures = load_structures(data["train"], data)
-        if data.get("valid"):
-            train_set = structures
-            valid_set = load_structures(data["valid"], data)
+        if self._train_structures is not None:
+            structures = list(self._train_structures)
+            if self._valid_structures is not None:
+                train_set = structures
+                valid_set = list(self._valid_structures)
+            elif data.get("valid"):
+                train_set = structures
+                valid_set = load_structures(data["valid"], data)
+            else:
+                train_set, valid_set = split_structures(
+                    structures, float(data.get("valid_fraction", 0.0)), seed
+                )
         else:
-            train_set, valid_set = split_structures(
-                structures, float(data["valid_fraction"]), seed
-            )
+            structures = load_structures(data["train"], data)
+            if self._valid_structures is not None:
+                train_set = structures
+                valid_set = list(self._valid_structures)
+            elif data.get("valid"):
+                train_set = structures
+                valid_set = load_structures(data["valid"], data)
+            else:
+                train_set, valid_set = split_structures(
+                    structures, float(data["valid_fraction"]), seed
+                )
         species = _species(config, train_set + valid_set)
         model = (
             self._explicit_model.to(options["device"])

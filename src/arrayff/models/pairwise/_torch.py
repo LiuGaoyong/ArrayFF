@@ -18,16 +18,20 @@ from arrayff.models.pairwise.lj import (
     LennardJones,
 )
 from arrayff.models.pairwise.lj93 import LennardJones93
+from arrayff.models.pairwise.mie import Mie
 from arrayff.models.pairwise.morse import Morse
 from arrayff.models.pairwise.params import PairParameters
+from arrayff.models.pairwise.repulsion import PowerRepulsion
 from arrayff.models.pairwise.zbl import ZBL
 
 __all__ = [
     "BuckinghamTorch",
     "LJ93Torch",
     "LJTorch",
+    "MieTorch",
     "MorseTorch",
     "PairwiseTorch",
+    "PowerRepulsionTorch",
     "ZBLTorch",
 ]
 
@@ -179,6 +183,63 @@ class LJ93Torch(PairwiseTorch, LennardJones93):
 
     potential_cls = LennardJones93
     potential_kwargs: ClassVar[dict[str, Any]] = {"r0": 1.0, "depth": 1.0}
+
+
+class MieTorch(PairwiseTorch, Mie):
+    """Trainable generalized Mie (m, n) potential."""
+
+    potential_cls = Mie
+    potential_kwargs: ClassVar[dict[str, Any]] = {"r0": 1.0, "depth": 1.0}
+
+    def __init__(
+        self,
+        species: list[int] | tuple[int, ...],
+        initial: dict[int, dict[str, float]],
+        *,
+        m: float = 12.0,
+        n: float = 6.0,
+        cutoff: float = 10.0,
+        element_map: Mapping[int | str, int | str] | None = None,
+        dtype: torch.dtype = torch.float64,
+        device: Any = None,
+    ) -> None:
+        self.potential_kwargs = {"r0": 1.0, "depth": 1.0, "m": m, "n": n}
+        super().__init__(
+            species,
+            initial,
+            cutoff=cutoff,
+            element_map=element_map,
+            dtype=dtype,
+            device=device,
+        )
+
+
+class PowerRepulsionTorch(PairwiseTorch, PowerRepulsion):
+    """Trainable pure inverse-power repulsion potential."""
+
+    potential_cls = PowerRepulsion
+    potential_kwargs: ClassVar[dict[str, Any]] = {"r0": 1.0, "strength": 0.1}
+
+    def __init__(
+        self,
+        species: list[int] | tuple[int, ...],
+        initial: dict[int, dict[str, float]],
+        *,
+        n: float = 3.0,
+        cutoff: float = 6.0,
+        element_map: Mapping[int | str, int | str] | None = None,
+        dtype: torch.dtype = torch.float64,
+        device: Any = None,
+    ) -> None:
+        self.potential_kwargs = {"r0": 1.0, "strength": 0.1, "n": n}
+        super().__init__(
+            species,
+            initial,
+            cutoff=cutoff,
+            element_map=element_map,
+            dtype=dtype,
+            device=device,
+        )
 
 
 class LJTorch(LennardJones, TorchPotential):

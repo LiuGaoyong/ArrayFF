@@ -8,6 +8,7 @@ compiled as a whole (set ``jit=True`` on the components instead).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -122,7 +123,7 @@ class CompositePotential(PotentialBase):
             static_shapes=all(
                 c.capabilities.static_shapes for c in self.components
             ),
-            batched=False,
+            batched=all(c.capabilities.batched for c in self.components),
         )
         self.name = "+".join(
             getattr(component, "name", type(component).__name__)
@@ -204,6 +205,97 @@ class CompositePotential(PotentialBase):
             out["charges"] = results[index]["charges"]
         return out
 
+    def evaluate_batch(
+        self,
+        atoms_list: Sequence[Atoms],
+        *,
+        properties: tuple[str, ...] = ("energy",),
+        method: str | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Evaluate several structures by summing batched component outputs."""
+        structures = list(atoms_list)
+        if not structures:
+            raise ValueError("evaluate_batch requires at least one structure")
+        props = tuple(properties)
+        unsupported = [p for p in props if not self.supports(p)]
+        if unsupported:
+            raise ScopeError(
+                f"Unsupported properties for composite: {sorted(unsupported)}"
+            )
+        component_props = tuple(
+            dict.fromkeys(p for p in props if p != "charges")
+        )
+        results: list[dict[str, Any]] = []
+        for component in self.components:
+            wanted = component_props
+            if "charges" in props and component is self._charge_component:
+                wanted = component_props + ("charges",)
+            if not wanted:
+                results.append({})
+                continue
+            eval_batch = getattr(component, "evaluate_batch", None)
+            if callable(eval_batch) and component.capabilities.batched:
+                results.append(
+                    eval_batch(structures, properties=wanted, method=method)
+                )
+            else:
+                per_frame = [
+                    component.evaluate(a, properties=wanted, method=method)
+                    for a in structures
+                ]
+                merged: dict[str, Any] = {}
+                if "energy" in wanted:
+                    merged["energy"] = np.array(
+                        [float(r["energy"]) for r in per_frame], dtype=float
+                    )
+                if "forces" in wanted:
+                    merged["forces"] = np.concatenate(
+                        [
+                            np.asarray(r["forces"], dtype=float)
+                            for r in per_frame
+                        ],
+                        axis=0,
+                    )
+                if "stress" in wanted:
+                    merged["stress"] = np.stack(
+                        [
+                            np.asarray(r["stress"], dtype=float)
+                            for r in per_frame
+                        ],
+                        axis=0,
+                    )
+                if "energies" in wanted:
+                    merged["energies"] = np.concatenate(
+                        [
+                            np.asarray(r["energies"], dtype=float)
+                            for r in per_frame
+                        ],
+                        axis=0,
+                    )
+                if "charges" in wanted:
+                    merged["charges"] = np.concatenate(
+                        [
+                            np.asarray(r["charges"], dtype=float)
+                            for r in per_frame
+                        ],
+                        axis=0,
+                    )
+                results.append(merged)
+
+        out: dict[str, np.ndarray] = {}
+        for name in ("energy", "forces", "stress", "energies"):
+            if name in props:
+                out[name] = np.sum(
+                    [np.asarray(r[name], dtype=float) for r in results],
+                    axis=0,
+                )
+        if "charges" in props:
+            if self._charge_component is None:
+                raise ScopeError("This composite has no charge model")
+            index = self.components.index(self._charge_component)
+            out["charges"] = np.asarray(results[index]["charges"], dtype=float)
+        return out
+
     def charges(self, atoms: Atoms) -> np.ndarray:
         if self._charge_component is None:
             raise ScopeError("This composite has no charge model")
@@ -277,13 +369,24 @@ class CompositePotential(PotentialBase):
         self._views_reach[key] = reach
         return view
 
-    def clear_cache(self) -> None:
+    def clear_neighbor_cache(self) -> None:
         if self._shared is not None:
             self._shared.clear()
         self._views.clear()
         self._views_reach.clear()
         for component in self.components:
-            component.clear_cache()
+            component.clear_neighbor_cache()
+
+    def clear_cache(self, *, keep_compiled: bool = False) -> None:
+        if self._shared is not None:
+            self._shared.clear()
+        self._views.clear()
+        self._views_reach.clear()
+        for component in self.components:
+            try:
+                component.clear_cache(keep_compiled=keep_compiled)
+            except TypeError:
+                component.clear_cache()
 
 
 def _shares_neighbor_table(component: PotentialBase) -> bool:

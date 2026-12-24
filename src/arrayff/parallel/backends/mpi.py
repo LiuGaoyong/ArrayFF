@@ -1330,8 +1330,10 @@ class MPIWorkerPool:
         *args: Any,
         meta: Any = None,
         cache_keys: Mapping[int | str, Any] | None = None,
+        timeout: float | None = None,
         **kwargs: Any,
     ) -> int:
+        del timeout
         if self._closed or not self._is_driver or self._comm is None:
             raise RuntimeError(
                 "MPIWorkerPool is closed or called from a non-driver rank."
@@ -1411,6 +1413,15 @@ class MPIWorkerPool:
         call_id, ok, payload = pickle.loads(raw)
         entry = self._pending.pop(call_id, None)
         if entry is None:
+            ignored = getattr(self, "_ignored", None)
+            if ignored is not None and call_id in ignored:
+                i_slot, i_updates = ignored.pop(call_id)
+                self._sched.release(i_slot)
+                if i_updates:
+                    if ok:
+                        self._sched.commit_updates(i_slot, i_updates)
+                    else:
+                        self._sched.discard_updates(i_slot, i_updates)
             return None
         slot, meta, updates = entry
         self._sched.release(slot)
@@ -1541,13 +1552,32 @@ class MPIWorkerPool:
             out.extend(self.wait_batch(max_returns=n_rem, timeout=None))
         return out
 
+    def cancel_pending(self) -> int:
+        """Discard pending and buffered MPI tasks (replies drained safely)."""
+        return self.cancel_all(kill_running=False)
+
+    def cancel_all(self, *, kill_running: bool = False) -> int:
+        """Mark pending MPI tasks as discarded; MPI ranks stay alive."""
+        del kill_running
+        count = len(self._pending) + len(self._buffered)
+        self._buffered.clear()
+        if self._pending:
+            if not hasattr(self, "_ignored"):
+                self._ignored: dict[int, tuple[int, list[_CacheUpdate]]] = {}
+            for cid, (slot, _, updates) in list(self._pending.items()):
+                self._ignored[cid] = (slot, updates)
+            self._pending.clear()
+        return count
+
     def run_one(
         self,
         method: str,
         *args: Any,
         cache_keys: Mapping[int | str, Any] | None = None,
+        timeout: float | None = None,
         **kwargs: Any,
     ) -> Any:
+        del timeout
         target = object()
         self.submit(
             method, *args, meta=target, cache_keys=cache_keys, **kwargs

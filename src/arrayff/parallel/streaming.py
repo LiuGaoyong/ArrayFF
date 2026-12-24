@@ -20,6 +20,8 @@ __all__ = [
     "iter_ordered_joblib",
     "iter_ordered_pool",
     "iter_ordered_ray_pool",
+    "iter_unordered",
+    "iter_unordered_pool",
 ]
 
 _SCALAR_PASSTHROUGH = (int, float, bool, str, bytes, type(None))
@@ -227,6 +229,117 @@ def iter_ordered[T](
             handle.release()
 
 
+def iter_unordered[T](
+    executor: ParallelExecutor,
+    fn: Callable[..., T],
+    items: Iterable[Any],
+    *,
+    inflight_limit: int | None = None,
+    shared_args: tuple[Any, ...] = (),
+    shared_kwargs: Mapping[str, Any] | None = None,
+    batch_returns: int | None = None,
+) -> Iterator[tuple[int, T]]:
+    """Stream ``(ordinal, result)`` as tasks complete across any executor."""
+    n_workers = max(1, int(executor.nworkers))
+    window = (
+        max(1, 2 * n_workers)
+        if inflight_limit is None
+        else max(1, int(inflight_limit))
+    )
+    max_ret = (
+        max(1, min(max(16, n_workers), window))
+        if batch_returns is None
+        else max(1, int(batch_returns))
+    )
+
+    kw = dict(shared_kwargs or {})
+    caps = executor.capabilities
+    use_scatter = (
+        bool(shared_args or kw)
+        and caps.supports_dynamic_scatter
+        and (caps.is_distributed or caps.supports_shared_memory)
+    )
+    owned_handles: list[BroadcastHandle[Any]] = []
+    scatter_cache: dict[int, BroadcastHandle[Any]] = {}
+    keepalive: list[Any] = []
+
+    def _stage(val: Any) -> Any:
+        if not use_scatter or isinstance(val, _SCALAR_PASSTHROUGH):
+            return val
+        if isinstance(val, BroadcastHandle):
+            return val
+        vid = id(val)
+        handle = scatter_cache.get(vid)
+        if handle is None:
+            handle = executor.scatter(val, broadcast=True)
+            scatter_cache[vid] = handle
+            keepalive.append(val)
+            owned_handles.append(handle)
+        return handle
+
+    try:
+        staged_args = tuple(_stage(a) for a in shared_args)
+        staged_kwargs = {k: _stage(v) for k, v in kw.items()}
+    except Exception:
+        keepalive.clear()
+        for handle in owned_handles:
+            handle.release()
+        raise
+
+    it = enumerate(items)
+    exhausted = False
+    pending_map: dict[Any, int] = {}
+
+    def _refill() -> None:
+        nonlocal exhausted
+        while not exhausted and len(pending_map) < window:
+            try:
+                ordinal, item = next(it)
+            except StopIteration:
+                exhausted = True
+                break
+            if not staged_args and not staged_kwargs:
+                fut = executor.submit(fn, item)
+            elif use_scatter and not caps.is_distributed:
+                fut = executor.submit(
+                    _call_with_shared_broadcasts,
+                    fn,
+                    item,
+                    staged_args,
+                    staged_kwargs,
+                )
+            else:
+                fut = executor.submit(
+                    fn, item, *staged_args, **staged_kwargs
+                )
+            pending_map[fut] = ordinal
+
+    _refill()
+    try:
+        while pending_map:
+            done, _ = executor.wait_batch(
+                list(pending_map.keys()),
+                max_returns=min(max_ret, len(pending_map)),
+            )
+            if not done:
+                continue
+            for fut in done:
+                ordinal = pending_map.pop(fut)
+                value = executor.get(fut)
+                yield ordinal, value
+            _refill()
+    finally:
+        for fut in list(pending_map):
+            try:
+                executor.cancel(fut)
+            except Exception:
+                pass
+        pending_map.clear()
+        keepalive.clear()
+        for handle in owned_handles:
+            handle.release()
+
+
 def iter_ordered_pool[T](
     pool: WorkerPoolProtocol,
     method: str,
@@ -240,6 +353,7 @@ def iter_ordered_pool[T](
     buffer_limit: int | None = None,
     batch_returns: int | None = None,
     on_error: str = "raise",
+    cancel_on_exit: bool = False,
 ) -> Iterator[T]:
     """Stream unordered execution across a :class:`WorkerPoolProtocol`.
 
@@ -377,7 +491,144 @@ def iter_ordered_pool[T](
             _refill()
         yield from reorder.drain_remaining()
     finally:
+        if cancel_on_exit and pending > 0:
+            cancel_fn = getattr(pool, "cancel_pending", None)
+            if callable(cancel_fn):
+                try:
+                    cancelled = int(cancel_fn())
+                    pending = max(0, pending - cancelled)
+                except Exception:
+                    pass
         # Drain any tasks still in flight so shared pools remain clean.
+        while pending > 0:
+            try:
+                drained = pool.wait_batch(max_returns=pending, timeout=None)
+                if not drained:
+                    break
+                pending -= len(drained)
+            except Exception:
+                break
+
+
+def iter_unordered_pool[T](
+    pool: WorkerPoolProtocol,
+    method: str,
+    items: Iterable[Any],
+    *,
+    args_fn: Callable[[Any], tuple[Any, ...]] | None = None,
+    kwargs_fn: Callable[[Any], Mapping[str, Any]] | None = None,
+    cache_keys_fn: Callable[[Any], Mapping[int | str, Any] | None]
+    | None = None,
+    inflight_limit: int | None = None,
+    batch_returns: int | None = None,
+    on_error: str = "raise",
+    cancel_on_exit: bool = False,
+) -> Iterator[tuple[int, T]]:
+    """Stream ``(ordinal, value)`` as completed across a worker pool."""
+    if on_error not in ("raise", "return"):
+        raise ValueError(
+            f"on_error must be 'raise' or 'return', got {on_error!r}."
+        )
+    pool_size = max(1, int(pool.size))
+    window = (
+        max(1, 2 * pool_size)
+        if inflight_limit is None
+        else max(1, int(inflight_limit))
+    )
+    max_ret = (
+        max(1, min(max(16, pool_size), window))
+        if batch_returns is None
+        else max(1, int(batch_returns))
+    )
+
+    it = enumerate(items)
+    exhausted = False
+    pending = 0
+    submit_many_fn = getattr(pool, "submit_many", None)
+
+    def _refill() -> None:
+        nonlocal exhausted, pending
+        if callable(submit_many_fn) and kwargs_fn is None:
+            budget = window - pending
+            if budget <= 0 or exhausted or not pool.has_idle:
+                return
+            idle_cap = getattr(pool, "idle_capacity", None)
+            if isinstance(idle_cap, int):
+                if idle_cap <= 0:
+                    return
+                cap_wave = min(budget, idle_cap)
+                batch_args: list[tuple[Any, ...]] = []
+                batch_metas: list[int] = []
+                batch_ckeys: list[Mapping[int | str, Any] | None] = []
+                for _ in range(cap_wave):
+                    try:
+                        ordinal, item = next(it)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    batch_args.append(
+                        (item,) if args_fn is None else tuple(args_fn(item))
+                    )
+                    batch_metas.append(ordinal)
+                    if cache_keys_fn is not None:
+                        batch_ckeys.append(cache_keys_fn(item))
+                if batch_args:
+                    submit_many_fn(
+                        method,
+                        batch_args,
+                        metas=batch_metas,
+                        cache_keys_iter=(
+                            batch_ckeys if cache_keys_fn is not None else None
+                        ),
+                    )
+                    pending += len(batch_args)
+                return
+
+        while not exhausted and pending < window and pool.has_idle:
+            try:
+                ordinal, item = next(it)
+            except StopIteration:
+                exhausted = True
+                break
+            call_args = (item,) if args_fn is None else tuple(args_fn(item))
+            call_kw = {} if kwargs_fn is None else dict(kwargs_fn(item))
+            ckeys = None if cache_keys_fn is None else cache_keys_fn(item)
+            pool.submit(
+                method,
+                *call_args,
+                meta=ordinal,
+                cache_keys=ckeys,
+                **call_kw,
+            )
+            pending += 1
+
+    _refill()
+    try:
+        while pending > 0:
+            batch = pool.wait_batch(
+                max_returns=min(max_ret, pending),
+                timeout=None,
+            )
+            if not batch:
+                continue
+            pending -= len(batch)
+            for value, ordinal, exc in batch:
+                if exc is not None:
+                    if on_error == "raise":
+                        raise exc
+                    yield int(ordinal), exc  # type: ignore[misc]
+                else:
+                    yield int(ordinal), value
+            _refill()
+    finally:
+        if cancel_on_exit and pending > 0:
+            cancel_fn = getattr(pool, "cancel_pending", None)
+            if callable(cancel_fn):
+                try:
+                    cancelled = int(cancel_fn())
+                    pending = max(0, pending - cancelled)
+                except Exception:
+                    pass
         while pending > 0:
             try:
                 drained = pool.wait_batch(max_returns=pending, timeout=None)

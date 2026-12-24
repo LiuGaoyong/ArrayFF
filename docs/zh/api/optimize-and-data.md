@@ -7,6 +7,11 @@
       members:
         - make_calculator
         - call_optimization
+        - BatchedNEB
+        - BatchedDimer
+        - LanczosSaddleSearch
+        - compute_vibrations
+        - harmonic_tst_rate
         - call_neb
         - call_dimer
         - call_dimer_displace
@@ -24,6 +29,19 @@
         - list_potentials
         - resolve_potential
         - data_dir
+
+## 预训练 MLIP 权重中心（`arrayff.data.remote`）
+
+::: arrayff.data.remote
+    options:
+      members:
+        - REMOTE_POTENTIALS
+        - RemotePotential
+        - list_remote_potentials
+        - get_remote_potential
+        - fetch_potential
+        - cache_dir
+        - extra_model_dirs
 
 ## LAMMPS 与势参数文件读写器（`arrayff.io`）
 

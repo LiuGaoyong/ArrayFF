@@ -101,6 +101,41 @@ class EnergyShiftPotential(PotentialBase):
             out["stress"] = np.zeros((3, 3), dtype=float)
         return out
 
+    def evaluate_batch(
+        self,
+        atoms_list: Sequence[Atoms],
+        *,
+        properties: tuple[str, ...] = ("energy",),
+        method: str | None = None,
+    ) -> dict[str, np.ndarray]:
+        del method
+        structures = list(atoms_list)
+        if not structures:
+            raise ValueError("evaluate_batch requires at least one structure")
+        per_frame = [
+            np.array(
+                [self.shifts.get(int(z), 0.0) for z in a.numbers], dtype=float
+            )
+            for a in structures
+        ]
+        n_total = sum(len(a) for a in structures)
+        out: dict[str, np.ndarray] = {}
+        if "energy" in properties:
+            out["energy"] = np.array(
+                [float(arr.sum()) for arr in per_frame], dtype=float
+            )
+        if "energies" in properties:
+            out["energies"] = (
+                np.concatenate(per_frame, axis=0)
+                if per_frame
+                else np.zeros(0, dtype=float)
+            )
+        if "forces" in properties:
+            out["forces"] = np.zeros((n_total, 3), dtype=float)
+        if "stress" in properties:
+            out["stress"] = np.zeros((len(structures), 3, 3), dtype=float)
+        return out
+
 
 class TorchCompileWarning(UserWarning):
     """``torch.compile`` failed; the kernel named in the message runs

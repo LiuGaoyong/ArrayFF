@@ -95,6 +95,8 @@ def evaluate_model(
                 loss_total += loss * len(batch)
                 count += len(batch)
             for name, values in residuals.items():
+                if name == "_weights":
+                    continue
                 collected.setdefault(name, []).append(
                     values.detach().cpu().numpy()
                 )

@@ -27,11 +27,19 @@ class Reference:
         energy: float | None,
         forces: np.ndarray | None,
         stress: np.ndarray | None,
+        *,
+        weight: float = 1.0,
     ) -> None:
+        w = float(weight)
+        if not np.isfinite(w) or w < 0.0:
+            raise ValueError(
+                f"Reference weight must be finite >= 0, got {weight}"
+            )
         self.atoms = atoms
         self.energy = energy
         self.forces = forces
         self.stress = stress
+        self.weight = w
         self._tensors: dict[tuple[str, str, str], Any] = {}
 
     def tensor(self, name: str, device: Any, dtype: Any = None) -> Any:
@@ -91,12 +99,15 @@ def load_structures(
             stress = _calculator_value(atoms, "stress")
         bare = atoms.copy()
         bare.calc = None
+        weight_key = data.get("weight_key", "weight")
+        raw_weight = atoms.info.get(weight_key, 1.0)
         out.append(
             Reference(
                 bare,
                 None if energy is None else float(energy),
                 None if forces is None else np.asarray(forces, dtype=float),
                 None if stress is None else _stress_3x3(stress),
+                weight=float(raw_weight),
             )
         )
     return out

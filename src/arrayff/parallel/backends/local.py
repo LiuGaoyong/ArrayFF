@@ -725,8 +725,10 @@ class SerialWorkerPool:
         *args: Any,
         meta: Any = None,
         cache_keys: Mapping[int | str, Any] | None = None,
+        timeout: float | None = None,
         **kwargs: Any,
     ) -> int:
+        del timeout
         if self._closed:
             raise RuntimeError("SerialWorkerPool is closed.")
         spec = self._cache_specs.get(method)
@@ -817,13 +819,29 @@ class SerialWorkerPool:
             out.extend(self.wait_batch(max_returns=len(self._queue)))
         return out
 
+    def cancel_pending(self) -> int:
+        """Cancel all queued but not yet executed calls; return count."""
+        n = len(self._queue)
+        for _, _, _, _, _, _, updates in self._queue:
+            if updates:
+                self._mirror.discard_updates(updates)
+        self._queue.clear()
+        return n
+
+    def cancel_all(self, *, kill_running: bool = False) -> int:
+        """Cancel all pending calls (no background process to kill)."""
+        del kill_running
+        return self.cancel_pending()
+
     def run_one(
         self,
         method: str,
         *args: Any,
         cache_keys: Mapping[int | str, Any] | None = None,
+        timeout: float | None = None,
         **kwargs: Any,
     ) -> Any:
+        del timeout
         if self._closed:
             raise RuntimeError("SerialWorkerPool is closed.")
         spec = self._cache_specs.get(method)
@@ -1148,6 +1166,8 @@ class LocalWorkerPool:
             self._selector = selectors.DefaultSelector()
         # call_id -> (slot, gen, meta, cache_updates)
         self._pending: dict[int, tuple[int, int, Any, list[_CacheUpdate]]] = {}
+        self._deadlines: dict[int, float] = {}
+        self._ignored: dict[int, tuple[int, int, list[_CacheUpdate]]] = {}
         self._buffered: list[tuple[Any, Any, BaseException | None]] = []
         self._next_id = 0
         self._closed = False
@@ -1403,7 +1423,14 @@ class LocalWorkerPool:
         failed: list[tuple[Any, Any, BaseException | None]] = []
         for cid in crashed_ids:
             _, _, meta, _ = self._pending.pop(cid)
+            self._deadlines.pop(cid, None)
             failed.append((None, meta, RuntimeError(reason)))
+        for cid in [
+            k
+            for k, (s, g, _) in self._ignored.items()
+            if s == slot and g == gen
+        ]:
+            self._ignored.pop(cid, None)
         self._teardown_slot(slot, graceful=False)
         self._generations[slot] += 1
         self._sched.reset_slot(slot)
@@ -1457,8 +1484,19 @@ class LocalWorkerPool:
         limit: int,
     ) -> None:
         call_id, ok, payload = pickle.loads(raw)
+        self._deadlines.pop(call_id, None)
         entry = self._pending.pop(call_id, None)
         if entry is None:
+            ign = self._ignored.pop(call_id, None)
+            if ign is not None:
+                i_slot, i_gen, i_updates = ign
+                if i_gen == self._generations[i_slot]:
+                    self._sched.release(i_slot)
+                    if i_updates:
+                        if ok:
+                            self._sched.commit_updates(i_slot, i_updates)
+                        else:
+                            self._sched.discard_updates(i_slot, i_updates)
             return
         e_slot, e_gen, meta, updates = entry
         if e_gen == self._generations[e_slot]:
@@ -1542,10 +1580,13 @@ class LocalWorkerPool:
         *args: Any,
         meta: Any = None,
         cache_keys: Mapping[int | str, Any] | None = None,
+        timeout: float | None = None,
         **kwargs: Any,
     ) -> int:
         if self._closed:
             raise RuntimeError("LocalWorkerPool is closed.")
+        if timeout is not None and float(timeout) <= 0.0:
+            raise ValueError(f"timeout must be positive, got {timeout}")
         spec = self._cache_specs.get(method)
         eff_preview = (
             self._sched.mirrors[0].derive_effective_keys(
@@ -1634,6 +1675,8 @@ class LocalWorkerPool:
                 self._conns[slot].send_bytes(frame)
         self._sched.acquire(slot, updates)
         self._pending[cid] = (slot, self._generations[slot], meta, updates)
+        if timeout is not None:
+            self._deadlines[cid] = time.monotonic() + float(timeout)
         return cid
 
     def submit_many(
@@ -1758,15 +1801,66 @@ class LocalWorkerPool:
                     else:
                         self._buffered.append(item)
 
+    def _expire_timed_out_tasks(
+        self,
+        out: list[tuple[Any, Any, BaseException | None]],
+        limit: int,
+    ) -> None:
+        if not self._deadlines:
+            return
+        now = time.monotonic()
+        expired_ids = [
+            cid for cid, dl in self._deadlines.items() if now >= dl
+        ]
+        if not expired_ids:
+            return
+        expired_slots: set[int] = set()
+        for cid in expired_ids:
+            self._deadlines.pop(cid, None)
+            entry = self._pending.pop(cid, None)
+            if entry is None:
+                continue
+            slot, gen, meta, _ = entry
+            if gen == self._generations[slot]:
+                expired_slots.add(slot)
+            item: tuple[Any, Any, BaseException | None] = (
+                None,
+                meta,
+                TimeoutError(
+                    f"LocalWorkerPool task {cid} on slot {slot} timed out."
+                ),
+            )
+            if len(out) < limit:
+                out.append(item)
+            else:
+                self._buffered.append(item)
+        for slot in sorted(expired_slots):
+            failed = self._handle_slot_crash(
+                slot,
+                f"LocalWorkerPool slot {slot} respawned after task timeout.",
+            )
+            for item in failed:
+                if len(out) < limit:
+                    out.append(item)
+                else:
+                    self._buffered.append(item)
+
+    def _next_task_deadline(self) -> float | None:
+        if not self._deadlines:
+            return None
+        return min(self._deadlines.values())
+
     def wait_batch(
         self, *, max_returns: int = 16, timeout: float | None = None
     ) -> list[tuple[Any, Any, BaseException | None]]:
         limit = max(1, int(max_returns))
         out: list[tuple[Any, Any, BaseException | None]] = []
+        self._expire_timed_out_tasks(out, limit)
         if self._buffered:
-            take = min(limit, len(self._buffered))
-            out.extend(self._buffered[:take])
-            del self._buffered[:take]
+            take = min(limit - len(out), len(self._buffered))
+            if take > 0:
+                out.extend(self._buffered[:take])
+                del self._buffered[:take]
             if len(out) >= limit or not self._pending:
                 return out
         if not self._pending:
@@ -1774,22 +1868,42 @@ class LocalWorkerPool:
 
         sel = self._selector
         if sel is not None:
-            deadline = (
+            user_deadline = (
                 None
                 if timeout is None
                 else time.monotonic() + max(0.0, float(timeout))
             )
             while not out and self._pending:
-                if deadline is not None:
-                    rem = deadline - time.monotonic()
+                self._expire_timed_out_tasks(out, limit)
+                if out or not self._pending:
+                    break
+                task_dl = self._next_task_deadline()
+                deadlines = [
+                    d for d in (user_deadline, task_dl) if d is not None
+                ]
+                eff_dl = min(deadlines) if deadlines else None
+                if eff_dl is not None:
+                    rem = eff_dl - time.monotonic()
                     if rem <= 0.0:
-                        return out
+                        self._expire_timed_out_tasks(out, limit)
+                        if (
+                            user_deadline is not None
+                            and time.monotonic() >= user_deadline
+                        ):
+                            return out
+                        continue
                     eff_timeout: float | None = rem
                 else:
                     eff_timeout = None
                 events = sel.select(timeout=eff_timeout)
                 if not events:
-                    return out
+                    self._expire_timed_out_tasks(out, limit)
+                    if (
+                        user_deadline is not None
+                        and time.monotonic() >= user_deadline
+                    ):
+                        return out
+                    continue
                 self._dispatch_posix_events(events, out, limit)
             while len(out) < limit and self._pending:
                 extra = sel.select(timeout=0.0)
@@ -1839,16 +1953,49 @@ class LocalWorkerPool:
             out.extend(self.wait_batch(max_returns=n_rem, timeout=None))
         return out
 
+    def cancel_pending(self) -> int:
+        """Discard pending and buffered tasks without killing running slots."""
+        return self.cancel_all(kill_running=False)
+
+    def cancel_all(self, *, kill_running: bool = False) -> int:
+        """Cancel all pending tasks; optionally terminate and respawn slots."""
+        cancelled = len(self._pending) + len(self._buffered)
+        self._buffered.clear()
+        self._deadlines.clear()
+        if not self._pending:
+            return cancelled
+        if kill_running:
+            busy_slots = sorted({s for s, _, _, _ in self._pending.values()})
+            self._pending.clear()
+            self._ignored.clear()
+            for slot in busy_slots:
+                self._teardown_slot(slot, graceful=False)
+                self._generations[slot] += 1
+                self._sched.reset_slot(slot)
+                if not self._closed:
+                    self._spawn_slot(slot)
+            return cancelled
+        for cid, (slot, gen, _, updates) in list(self._pending.items()):
+            self._ignored[cid] = (slot, gen, updates)
+        self._pending.clear()
+        return cancelled
+
     def run_one(
         self,
         method: str,
         *args: Any,
         cache_keys: Mapping[int | str, Any] | None = None,
+        timeout: float | None = None,
         **kwargs: Any,
     ) -> Any:
         target = object()
         self.submit(
-            method, *args, meta=target, cache_keys=cache_keys, **kwargs
+            method,
+            *args,
+            meta=target,
+            cache_keys=cache_keys,
+            timeout=timeout,
+            **kwargs,
         )
         other: list[tuple[Any, Any, BaseException | None]] = []
         try:
@@ -1875,6 +2022,8 @@ class LocalWorkerPool:
             return
         self._closed = True
         self._pending.clear()
+        self._deadlines.clear()
+        self._ignored.clear()
         self._buffered.clear()
         # Two-phase parallel shutdown: signal graceful EOF and close pipes on
         # all slots first so every worker tears down concurrently, then join

@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import os
+import sys
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -28,6 +29,7 @@ __all__ = [
     "joblib_available",
     "mark_worker_process",
     "mpi_available",
+    "mpi_world_size_hint",
     "normalize_backend",
     "ray_available",
     "require_dask",
@@ -163,6 +165,58 @@ def mpi_available() -> bool:
     return _is_available("mpi4py")
 
 
+_MPI_SIZE_ENV_VARS: tuple[str, ...] = (
+    "OMPI_COMM_WORLD_SIZE",
+    "PMI_SIZE",
+    "PMIX_SIZE",
+    "MV2_COMM_WORLD_SIZE",
+    "MPI_LOCALNRANKS",
+    "SLURM_STEP_NUM_TASKS",
+    "SLURM_NTASKS",
+)
+
+
+def mpi_world_size_hint() -> int:
+    """Estimate active MPI world size without calling ``MPI_Init()`` locally.
+
+    Returns:
+        * ``0`` if ``mpi4py`` is not installed;
+        * ``COMM_WORLD.Get_size()`` if ``mpi4py.MPI`` is already imported, or
+          if standard MPI/Slurm multi-rank launch environment variables report
+          size ``>= 2`` (in which case ``mpi4py.MPI`` is safely verified);
+        * ``1`` if ``mpi4py`` is installed but the process was NOT launched
+          under a multi-rank MPI runner (avoiding triggering ``MPI_Init()``
+          before ``multiprocessing`` ``fork()``).
+    """
+    if not mpi_available():
+        return 0
+    mpi_mod = sys.modules.get("mpi4py.MPI")
+    if mpi_mod is not None:
+        try:
+            return int(mpi_mod.COMM_WORLD.Get_size())
+        except Exception:
+            return 1
+    env_size = 1
+    for var in _MPI_SIZE_ENV_VARS:
+        raw = os.environ.get(var, "").strip()
+        if not raw:
+            continue
+        try:
+            val = int(raw.split("(", 1)[0].split(",", 1)[0].strip())
+            if val > env_size:
+                env_size = val
+        except ValueError:
+            continue
+    if env_size < 2:
+        return 1
+    try:
+        from mpi4py import MPI  # type: ignore[import]
+
+        return int(MPI.COMM_WORLD.Get_size())
+    except Exception:
+        return env_size
+
+
 def dask_mpi_available() -> bool:
     """Return True when ``dask_mpi``, ``distributed`` and ``mpi4py`` exist."""
     return _is_available("dask_mpi") and dask_available() and mpi_available()
@@ -255,6 +309,8 @@ def resolve_engine(
     dask_mpi_install_hint: str = "pip install 'arrayff[dask-mpi]'",
     mpi_install_hint: str = "pip install 'arrayff[mpi]'",
     prefer_ray_in_auto: bool = False,
+    prefer_mpi_in_auto: bool = False,
+    mpi_world_size_fn: Callable[[], int] | None = None,
     nested_policy: str = "allow",
 ) -> str:
     """Resolve an execution engine name from user request and worker count.
@@ -346,6 +402,14 @@ def resolve_engine(
     if workers == 1 and "serial" in norm_allowed:
         return "serial"
     if choice == "auto":
+        if prefer_mpi_in_auto and "mpi" in norm_allowed and check_mpi():
+            size_fn = (
+                mpi_world_size_hint
+                if mpi_world_size_fn is None
+                else mpi_world_size_fn
+            )
+            if int(size_fn()) >= 2:
+                return "mpi"
         if prefer_ray_in_auto and "ray" in norm_allowed and check_ray():
             return "ray"
         fallback = normalize_backend(default_backend)
@@ -448,6 +512,7 @@ def get_executor(
     """
     choice = normalize_backend(backend)
     prefer_ray = bool(kwargs.pop("prefer_ray_in_auto", False))
+    prefer_mpi = bool(kwargs.pop("prefer_mpi_in_auto", False))
     if choice == "auto":
         eff_w = 0 if nworkers is None else int(nworkers)
         choice = resolve_engine(
@@ -455,6 +520,7 @@ def get_executor(
             eff_w,
             default_backend="multiprocessing",
             prefer_ray_in_auto=prefer_ray,
+            prefer_mpi_in_auto=prefer_mpi,
         )
     if choice not in EXECUTOR_BACKENDS:
         raise ValueError(
@@ -516,9 +582,12 @@ def get_worker_pool(
     """
     choice = normalize_backend(backend)
     prefer_ray = bool(kwargs.pop("prefer_ray_in_auto", False))
+    prefer_mpi = bool(kwargs.pop("prefer_mpi_in_auto", False))
     if choice == "auto":
         if kwargs.get("client") is not None or kwargs.get("scheduler_file"):
             choice = "dask"
+        elif prefer_mpi and mpi_available() and mpi_world_size_hint() >= 2:
+            choice = "mpi"
         elif size == 1:
             choice = "serial"
         elif prefer_ray and ray_available():

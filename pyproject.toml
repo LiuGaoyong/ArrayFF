@@ -10,7 +10,7 @@ Issues = "https://github.com/LiuGaoyong/ArrayFF/issues/"
 Changelog = "https://github.com/LiuGaoyong/ArrayFF/blob/main/CHANGELOG.md"
 [project]
 name = "arrayff"
-version = "0.4.1"
+version = "0.4.2"
 readme = "README.md"
 description = "The Force Field Library Based on Multiple Array Backends like NumPy, PyTorch and JAX."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]
@@ -50,6 +50,7 @@ builders = ["vesin", "matscipy", "pymatgen", "scikit-learn>=1.5"]
 uf3 = ["autograd>=1.6", "autoray>=0.6"]
 reaxff = ["autograd>=1.6", "autoray>=0.6"]
 nequip = ["nequip>=0.6", "torch>=2.3"]
+deepmd = ["deepmd-kit>=3.2", "torch>=2.3"]
 yaml = ["pyyaml>=6.0"]
 parallel = ["joblib>=1.3", "threadpoolctl>=3.2"]
 ray = ["ray>=2.50"]

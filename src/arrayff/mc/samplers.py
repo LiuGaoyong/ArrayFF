@@ -18,10 +18,23 @@ from ase.optimize.optimize import Dynamics
 from ase.units import kB
 
 from arrayff.mc.local import LocalEnergy
-from arrayff.mc.moves import DisplacementMove, InsertDeleteMove, VolumeMove
+from arrayff.mc.moves import (
+    DisplacementMove,
+    InsertDeleteMove,
+    TransmutationMove,
+    VolumeMove,
+    _parse_z,
+)
 from arrayff.mc.observables import MCRunResult
 
-__all__ = ["GrandCanonical", "MonteCarlo", "NPT", "NVE", "NVT"]
+__all__ = [
+    "GrandCanonical",
+    "MonteCarlo",
+    "NPT",
+    "NVE",
+    "NVT",
+    "SemiGrandCanonical",
+]
 
 
 def _cell_volume(atoms: Atoms) -> float:
@@ -93,7 +106,6 @@ class MonteCarlo(Dynamics):
             loginterval=loginterval,
         )
         self._potential = _resolve_potential(potential)
-        self.energy = float(self._potential.energy(self.atoms))
         self.rng = np.random.default_rng(rng)
         self.moves = list(moves)
         weights = np.array([move.weight for move in self.moves], dtype=float)
@@ -103,6 +115,14 @@ class MonteCarlo(Dynamics):
         self._local = LocalEnergy(self._potential)
         self._used_local = False
         self._current_forces: np.ndarray | None = None
+        if any(getattr(move, "needs_forces", False) for move in self.moves):
+            init_res = self._potential.evaluate(
+                self.atoms, properties=("energy", "forces")
+            )
+            self.energy = float(init_res["energy"])
+            self._current_forces = np.asarray(init_res["forces"], dtype=float)
+        else:
+            self.energy = float(self._potential.energy(self.atoms))
         self._pending_forces: np.ndarray | None = None
         self.time = 0.0
         self._last_move = "-"
@@ -493,3 +513,71 @@ class NVE(MonteCarlo):
             self.demon_energy -= de
             return True
         return False
+
+
+class SemiGrandCanonical(MonteCarlo):
+    """Fixed-N semi-grand-canonical (N, Δμ, V, T) Metropolis sampling.
+
+    Ideal for alloy surface segregation and redox stoichiometry equilibration
+    at constant total atom count ``N`` using :class:`TransmutationMove`
+    (with optional :class:`DisplacementMove` and :class:`LocalEnergy` updates).
+    """
+
+    def __init__(
+        self,
+        atoms: Atoms,
+        potential: Any,
+        temperature: float,
+        chemical_potentials: Mapping[int | str, float],
+        *,
+        elements: Any = None,
+        max_step: float = 0.1,
+        transmute_weight: float = 1.0,
+        disp_weight: float = 1.0,
+        allowed_indices: Any = None,
+        moves: Any = None,
+        rng: Any = None,
+        logfile: Any = None,
+        trajectory: Any = None,
+    ) -> None:
+        if temperature <= 0.0:
+            raise ValueError("temperature must be positive")
+        mu_map = {_parse_z(k): float(v) for k, v in chemical_potentials.items()}
+        if len(mu_map) < 2:
+            raise ValueError(
+                "SemiGrandCanonical requires at least two species in "
+                "chemical_potentials"
+            )
+        self.temperature = float(temperature)
+        self.beta = 1.0 / (kB * self.temperature)
+        self.chemical_potentials: dict[int, float] = mu_map
+        elems = (
+            tuple(mu_map.keys())
+            if elements is None
+            else tuple(dict.fromkeys(_parse_z(e) for e in elements))
+        )
+        if moves is None:
+            moves = []
+            if disp_weight > 0.0 and max_step > 0.0:
+                moves.append(
+                    DisplacementMove(max_step, weight=float(disp_weight))
+                )
+            moves.append(
+                TransmutationMove(
+                    elems,
+                    chemical_potentials=mu_map,
+                    allowed_indices=allowed_indices,
+                    weight=float(transmute_weight),
+                )
+            )
+        super().__init__(
+            atoms,
+            potential,
+            moves=moves,
+            rng=rng,
+            logfile=logfile,
+            trajectory=trajectory,
+        )
+
+    def _log_acceptance(self, move: Any, trial: Any, de: float) -> float:
+        return -self.beta * de + move.log_bias(trial, self)

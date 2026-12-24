@@ -1,11 +1,12 @@
 # Command Line Interface (CLI)
 
-ArrayFF installs the `arrayff` CLI with four subcommands:
+ArrayFF installs the `arrayff` CLI with five subcommands:
 
 - `arrayff train` — fit a `TorchModel` to ASE-readable trajectories (requires `arrayff[torch]`).
 - `arrayff eval` — evaluate energy, force, and stress metrics on a test set.
 - `arrayff export` — export a trained checkpoint to native LAMMPS or JSON parameter files.
 - `arrayff mc` — run Metropolis Monte Carlo sampling with NumPy alone (no PyTorch required).
+- `arrayff fetch` — list and download curated foundation MLIP weights (with CN mirror and offline cache resolution).
 
 ## Training (`arrayff train`)
 
@@ -146,3 +147,19 @@ arrayff mc \
 ```
 
 Run `arrayff <subcommand> --help` for the complete list of flags.
+
+## Pretrained MLIP Fetch (`arrayff fetch`)
+
+`arrayff fetch` manages downloads and offline cache discovery across 18 curated
+foundation MLIP models (`NequIP-OAM-0.1`/`0.2` and `DPA4-OMat24`/`OMol25`):
+
+```bash
+# List all registered models, licenses, and local cache status
+arrayff fetch --list
+
+# Fetch a model (supports --mirror auto|official|cn and ARRAYFF_MODEL_DIRS)
+arrayff fetch NequIP-OAM-S-0.1 --mirror cn
+```
+
+> Upstream model licenses apply to downloaded weights (for example, DPA-4
+> checkpoints carry the `CC-BY-NC-4.0` non-commercial license).
