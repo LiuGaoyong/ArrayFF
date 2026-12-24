@@ -63,6 +63,9 @@ hands them to the `Evaluator`; it differentiates `total_energy` for whatever
   `float()` on a tensor that requires grad.
 - Every new model needs an external reference (LAMMPS or ASE) or a
   finite-difference test of forces and stress.
+- Name test files and test functions after the module or behavior under test;
+  do not include specific version numbers (e.g. `v042`) or words like
+  `regression`/`regressions` in test file or function names.
 - Tests that need LAMMPS (`lmp_serial`, potentials under
   `/opt/homebrew/share/lammps/potentials`) skip when it is missing and are
   listed in `_LAMMPS` in `src/tests/conftest.py` so they are marked `slow`.
