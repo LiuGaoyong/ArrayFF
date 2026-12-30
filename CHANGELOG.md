@@ -43,6 +43,7 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 ### Fixed
 - **Numerical stability & physics invariants**:
+  - Fixed `NequIP` loading of `.nequip.zip` packages via `nequip.model.ModelFromPackage` (unwrap the returned `torch.nn.ModuleDict`) so `r_max`, `type_names`, and `model_dtype` come from the packaged `GraphModel` metadata instead of falling back to `5.0` Å / `float64`.
   - Stabilized ReaxFF `f1` over-coordination term against `float32` `exp` overflow in forward and backward passes.
   - Fixed `BatchedDimer._rotate` to use the exact Fourier curvature fit and guard stationary eigenmodes while evaluating the base frame once per rotation call.
   - Fixed `BatchedNEB` lazy endpoint initialization and `_trajectory_record` to store cached `energies`/`real_forces` when using a shared calculator.

@@ -381,36 +381,46 @@ def test_nequip_force_output_stress_fallback_and_eval_metrics():
     assert metrics_s["stress_mae"] == pytest.approx(0.0, abs=1e-10)
 
 
-def test_nequip_pth_extra_files_and_zip_metadata():
-    import pathlib
+@pytest.mark.slow
+def test_nequip_oam_auto_download_zip_metadata_and_inference(monkeypatch):
+    pytest.importorskip("nequip")
     import warnings
 
+    from arrayff.data.remote import fetch_potential
     from arrayff.models.external.nequip import _read_package_metadata
 
-    local_dir = pathlib.Path.home() / ".local" / "nequip-oam-0.1"
-    pth_path = local_dir / "NequIP-OAM-S-0.1.nequip.pth"
-    zip_path = local_dir / "NequIP-OAM-S-0.1.nequip.zip"
+    monkeypatch.delenv("ARRAYFF_MODEL_DIRS", raising=False)
+    try:
+        zip_path = fetch_potential(
+            "NequIP-OAM-S-0.1", kind="nequip", retries=2, progress=False
+        )
+    except OSError as exc:
+        pytest.skip(f"NequIP-OAM-S-0.1 download unavailable: {exc}")
 
-    if zip_path.is_file():
-        meta = _read_package_metadata(zip_path)
-        assert "atom_types" in meta
-        assert meta["atom_types"][0] == "H"
+    meta = _read_package_metadata(zip_path)
+    assert "atom_types" in meta
+    assert meta["atom_types"][0] == "H"
 
-    if pth_path.is_file():
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            pot = NequIP(pth_path)
-        assert pot.r_max == pytest.approx(4.5, rel=1e-4)
-        assert 29 in pot.type_map and 8 in pot.type_map
-        assert pot._torch_dtype == torch.float32
-        future_warns = [
-            w for w in caught if issubclass(w.category, FutureWarning)
-        ]
-        assert not future_warns
-        cu = bulk("Cu", "fcc", a=3.6, cubic=True)
-        res = pot.evaluate(cu, properties=("energy", "forces"))
-        assert np.isfinite(res["energy"])
-        assert res["forces"].shape == (4, 3)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        pot = NequIP("NequIP-OAM-S-0.1", download=True)
+    assert pot.r_max == pytest.approx(4.5, rel=1e-4)
+    assert 29 in pot.type_map and 8 in pot.type_map
+    assert pot._torch_dtype == torch.float32
+    # PyTorch 2.14 emits a torch.jit.script deprecation warning from inside
+    # nequip's package loader; still guard against any other FutureWarning
+    # (such as torch.load weights_only changes).
+    future_warns = [
+        w
+        for w in caught
+        if issubclass(w.category, FutureWarning)
+        and "torch.jit.script" not in str(w.message)
+    ]
+    assert not future_warns
+    cu = bulk("Cu", "fcc", a=3.6, cubic=True)
+    res = pot.evaluate(cu, properties=("energy", "forces"))
+    assert np.isfinite(res["energy"])
+    assert res["forces"].shape == (4, 3)
 
 
 def test_nequip_type_map_priority_and_single_registration() -> None:

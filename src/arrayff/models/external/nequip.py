@@ -405,7 +405,7 @@ def _load_nequip_package(
                 loaded = loader(
                     package_path=str(path), compile_mode=compile_mode
                 )
-                if isinstance(loaded, Mapping):
+                if isinstance(loaded, (Mapping, torch.nn.ModuleDict)):
                     net = next(iter(loaded.values()))
                 else:
                     net = loaded
