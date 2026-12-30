@@ -34,6 +34,7 @@ DEFAULTS: dict[str, Any] = {
         "energy_key": "energy",
         "forces_key": "forces",
         "stress_key": "stress",
+        "weight_key": "weight",
         "energy_shift": None,
     },
     "loss": {

@@ -399,6 +399,16 @@ class NPT(MonteCarlo):
         return -self.beta * de + move.log_bias(trial, self)
 
 
+class _DefaultDeBroglieType:
+    """Sentinel distinguishing omitted ``de_broglie`` from explicit ``1.0``."""
+
+    def __repr__(self) -> str:
+        return "1.0"
+
+
+_DEFAULT_DE_BROGLIE = _DefaultDeBroglieType()
+
+
 class GrandCanonical(MonteCarlo):
     """Grand-canonical (μVT) Metropolis sampling.
 
@@ -414,7 +424,9 @@ class GrandCanonical(MonteCarlo):
         chemical_potential: float | Mapping[int, float],
         *,
         elements,
-        de_broglie: float | Mapping[int, float] | None = 1.0,
+        de_broglie: (
+            float | Mapping[int, float] | None | _DefaultDeBroglieType
+        ) = _DEFAULT_DE_BROGLIE,
         max_step: float = 0.1,
         min_n: int = 0,
         max_n: int | None = None,
@@ -428,20 +440,10 @@ class GrandCanonical(MonteCarlo):
             raise ValueError("grand-canonical sampling requires a 3D cell")
         if temperature <= 0.0:
             raise ValueError("temperature must be positive")
-        if isinstance(de_broglie, Mapping):
-            parsed_lam: dict[int, float] = {}
-            for k, v in de_broglie.items():
-                fv = float(v)
-                if fv <= 0.0:
-                    raise ValueError("de_broglie must be positive")
-                parsed_lam[int(k)] = fv
-            self.de_broglie: float | dict[int, float] | None = parsed_lam
-        elif de_broglie is None:
-            self.de_broglie = None
-        else:
-            if float(de_broglie) <= 0.0:
-                raise ValueError("de_broglie must be positive")
-            self.de_broglie = float(de_broglie)
+        self._de_broglie: float | dict[int, float] | None = 1.0
+        self._de_broglie_explicit = False
+        if not isinstance(de_broglie, _DefaultDeBroglieType):
+            self.de_broglie = de_broglie
         self.temperature = float(temperature)
         self.beta = 1.0 / (kB * self.temperature)
         if isinstance(chemical_potential, Mapping):
@@ -465,6 +467,33 @@ class GrandCanonical(MonteCarlo):
             logfile=logfile,
             trajectory=trajectory,
         )
+
+    @property
+    def de_broglie(self) -> float | dict[int, float] | None:
+        return self._de_broglie
+
+    @de_broglie.setter
+    def de_broglie(
+        self, value: float | Mapping[int, float] | None
+    ) -> None:
+        if isinstance(value, Mapping):
+            parsed_lam: dict[int, float] = {}
+            for k, v in value.items():
+                fv = float(v)
+                if fv <= 0.0:
+                    raise ValueError("de_broglie must be positive")
+                parsed_lam[int(k)] = fv
+            self._de_broglie = parsed_lam
+            self._de_broglie_explicit = True
+        elif value is None:
+            self._de_broglie = None
+            self._de_broglie_explicit = False
+        else:
+            fv = float(value)
+            if fv <= 0.0:
+                raise ValueError("de_broglie must be positive")
+            self._de_broglie = fv
+            self._de_broglie_explicit = True
 
     def _log_acceptance(self, move: Any, trial: Any, de: float) -> float:
         return -self.beta * de + move.log_bias(trial, self)

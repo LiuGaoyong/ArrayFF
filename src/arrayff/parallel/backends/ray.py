@@ -27,7 +27,11 @@ from arrayff.parallel.registry import (
     mark_worker_process,
     require_ray,
 )
-from arrayff.parallel.threads import DEFAULT_THREAD_ENV, limit_threads
+from arrayff.parallel.threads import (
+    DEFAULT_THREAD_ENV,
+    apply_thread_budget,
+    limit_threads,
+)
 
 __all__ = [
     "RayActorPool",
@@ -453,6 +457,7 @@ class _RayHostedWorkerImpl:
         mark_worker_process(True)
         limit_threads(worker_threads, overwrite=True)
         self._worker = worker_factory(slot)
+        apply_thread_budget(worker_threads)
         self._cache_specs = dict(cache_specs)
 
     def _invoke(
@@ -473,11 +478,13 @@ class _RayHostedWorkerImpl:
             )
         }
         spec = self._cache_specs.get(method)
-        if (
-            spec is not None
-            and cache_keys
-            and isinstance(self._worker, WorkerCacheMixin)
-        ):
+        if spec is not None and cache_keys:
+            if not isinstance(self._worker, WorkerCacheMixin):
+                raise TypeError(
+                    f"Worker {type(self._worker).__name__} must inherit from "
+                    "WorkerCacheMixin when method_cache_specs is configured "
+                    f"for method {method!r}."
+                )
             pos_args, kw_args = self._worker._resolve_cached_call(
                 pos_args, kw_args, spec, cache_keys
             )
@@ -954,8 +961,17 @@ class RayWorkerPool:
         except actor_err_cls:
             self._respawn(slot, expected_gen=gen)
             raise
-        except BaseException:
-            if updates and gen == self._generations[slot]:
+        except BaseException as exc:
+            is_timeout = isinstance(exc, TimeoutError) or (
+                type(exc).__name__ == "GetTimeoutError"
+            )
+            if is_timeout:
+                try:
+                    ray.cancel(ref, force=True)
+                except Exception:
+                    pass
+                self._respawn(slot, expected_gen=gen)
+            elif updates and gen == self._generations[slot]:
                 self._sched.discard_updates(slot, updates)
             raise
         finally:
@@ -1172,8 +1188,17 @@ class RayActorPool:
         except actor_err_cls:
             self._respawn(slot, expected_gen=gen)
             raise
-        except BaseException:
-            if updates and gen == self._generations[slot]:
+        except BaseException as exc:
+            is_timeout = isinstance(exc, TimeoutError) or (
+                type(exc).__name__ == "GetTimeoutError"
+            )
+            if is_timeout:
+                try:
+                    ray.cancel(ref, force=True)
+                except Exception:
+                    pass
+                self._respawn(slot, expected_gen=gen)
+            elif updates and gen == self._generations[slot]:
                 self._sched.discard_updates(slot, updates)
             raise
         finally:

@@ -483,8 +483,8 @@ class PQEqTorch(PQEq, TorchPotential):
         }
         self._installed = snapshot
 
-    def clear_cache(self) -> None:
-        super().clear_cache()
+    def clear_cache(self, *, keep_compiled: bool = False) -> None:
+        super().clear_cache(keep_compiled=keep_compiled)
         self._installed = None
 
     def as_potential(

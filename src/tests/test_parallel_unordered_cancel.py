@@ -180,3 +180,55 @@ def test_mpi_world_size_hint_and_auto_resolution(monkeypatch):
         )
         == "serial"
     )
+
+
+class _SlowCancelWorker:
+    def __init__(self, slot: int) -> None:
+        self.slot = slot
+
+    def slow(self, delay: float, value: int) -> int:
+        time.sleep(delay)
+        return value * 2
+
+
+def _make_slow_cancel_worker(slot: int) -> _SlowCancelWorker:
+    return _SlowCancelWorker(slot)
+
+
+def test_local_pool_cancel_pending_drain_and_streaming_progress() -> None:
+    from arrayff.parallel import iter_ordered_pool, iter_unordered_pool
+
+    with LocalWorkerPool(_make_slow_cancel_worker, size=2) as pool:
+        pool.submit("slow", 0.08, 10, meta="a")
+        pool.submit("slow", 0.08, 20, meta="b")
+        assert pool.cancel_pending() == 2
+        assert pool.inflight_count == 2
+        assert not pool.has_idle
+
+        # iter_ordered_pool must wait for cancelled slots to free up instead of
+        # silently returning [].
+        out_ord = list(
+            iter_ordered_pool(
+                pool,
+                "slow",
+                [(0.0, i) for i in range(4)],
+                args_fn=lambda x: x,
+            )
+        )
+        assert out_ord == [0, 2, 4, 6]
+
+        # Same for iter_unordered_pool.
+        pool.submit("slow", 0.05, 1)
+        pool.submit("slow", 0.05, 2)
+        pool.cancel_pending()
+        out_unord = dict(
+            iter_unordered_pool(
+                pool,
+                "slow",
+                [(0.0, i) for i in range(3)],
+                args_fn=lambda x: x,
+            )
+        )
+        assert out_unord == {0: 0, 1: 2, 2: 4}
+        assert pool.drain() == []
+        assert pool.inflight_count == 0

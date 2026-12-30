@@ -74,6 +74,8 @@ class BatchedNEB(NEB):
         )
 
     def get_forces(self) -> np.ndarray:
+        if self.images[0].calc is None or self.images[-1].calc is None:
+            self._populate_endpoints()
         interior = self.images[1:-1]
         if interior:
             res = self._potential.evaluate_batch(
@@ -191,8 +193,10 @@ def call_neb_raw(
                 at.calc = make_calculator(calc)
             at.calc.reset()  # type: ignore[union-attr]
         for endpoint in (images[0], images[-1]):
-            endpoint.get_potential_energy()
-            endpoint.get_forces()
+            e_ep = float(endpoint.get_potential_energy())
+            f_ep = np.asarray(endpoint.get_forces(), dtype=float).copy()
+            if shared_inst is not None:
+                endpoint.calc = SPC(endpoint, energy=e_ep, forces=f_ep)
 
     if climb and pre_steps > 0:
         # Two-stage CI-NEB: relax elastic band first without climbing image.
@@ -223,6 +227,7 @@ def call_neb_raw(
         lst=result.lst,
         converged=result.converged,
         nimages=len(images),
+        nsteps=result.nsteps,
     )
 
 

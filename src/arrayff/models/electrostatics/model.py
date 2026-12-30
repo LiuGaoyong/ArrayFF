@@ -104,22 +104,90 @@ def _hardness_inplace_or_new(
     return ke * coulomb + do("diag", hardness)
 
 
-def _numpy_projected_pcg(
+def _check_krylov_residual_numpy(
+    matvec: Any,
+    chi: np.ndarray,
+    q: np.ndarray,
+    g_est: np.ndarray,
+    rtol: float,
+    solver_name: str,
+) -> tuple[float, bool]:
+    """Verify projected residual of a Krylov solve and warn if unconverged."""
+    chi_p = chi - float(chi.mean())
+    scale = max(1.0, float(np.linalg.norm(chi_p)))
+    tol_warn = max(1e-6, 100.0 * float(rtol))
+    r_est = g_est - float(g_est.mean())
+    if float(np.linalg.norm(r_est)) <= tol_warn * scale:
+        return float(g_est.mean()), True
+    g_true = -chi - matvec(q)
+    r_true = g_true - float(g_true.mean())
+    rel = float(np.linalg.norm(r_true)) / scale
+    if rel > tol_warn:
+        warnings.warn(
+            f"Electrostatics {solver_name} solver did not converge "
+            f"(relative projected residual {rel:.3e} > {tol_warn:.3e}); "
+            "falling back to quadratic energy evaluation.",
+            AccuracyWarning,
+            stacklevel=5,
+        )
+        return float(g_true.mean()), False
+    return float(g_true.mean()), True
+
+
+def _check_krylov_residual_generic(
+    matvec: Any,
+    chi: Any,
+    q: Any,
+    g_est: Any,
+    rtol: float,
+    solver_name: str,
+) -> tuple[Any, bool]:
+    """Verify projected residual on eager non-NumPy Krylov solves."""
+    n = int(chi.shape[0])
+    if n <= 1:
+        return do("sum", g_est) / float(max(n, 1)), True
+    chi_np = np.asarray(to_numpy(chi), dtype=float)
+    g_np = np.asarray(to_numpy(g_est), dtype=float)
+    chi_p = chi_np - float(chi_np.mean())
+    scale = max(1.0, float(np.linalg.norm(chi_p)))
+    tol_warn = max(1e-6, 100.0 * float(rtol))
+    r_np = g_np - float(g_np.mean())
+    if float(np.linalg.norm(r_np)) <= tol_warn * scale:
+        return do("sum", g_est) / float(n), True
+    g_true = -chi - matvec(q)
+    g_true_np = np.asarray(to_numpy(g_true), dtype=float)
+    r_true_np = g_true_np - float(g_true_np.mean())
+    rel = float(np.linalg.norm(r_true_np)) / scale
+    if rel > tol_warn:
+        warnings.warn(
+            f"Electrostatics {solver_name} solver did not converge "
+            f"(relative projected residual {rel:.3e} > {tol_warn:.3e}); "
+            "falling back to quadratic energy evaluation.",
+            AccuracyWarning,
+            stacklevel=5,
+        )
+        return do("sum", g_true) / float(n), False
+    return do("sum", g_true) / float(n), True
+
+
+def _numpy_projected_pcg_checked(
     matvec: Any,
     diag: np.ndarray,
     chi: np.ndarray,
     q_total: float,
     q0: np.ndarray | None = None,
     rtol: float = 1e-12,
-) -> tuple[np.ndarray, float]:
+    *,
+    warn: bool = True,
+) -> tuple[np.ndarray, float, bool]:
     """Projected Jacobi-PCG on ``sum(q) = q_total`` (NumPy fast path)."""
     n = int(chi.shape[0])
     if n == 0:
-        return np.zeros(0, dtype=float), 0.0
+        return np.zeros(0, dtype=float), 0.0, True
     if n == 1:
         q = np.array([q_total], dtype=float)
         mu = float(-chi[0] - matvec(q)[0])
-        return q, mu
+        return q, mu, True
     inv_d = 1.0 / np.maximum(np.abs(np.asarray(diag, dtype=float)), 1.0)
     inv_d_sum = float(inv_d.sum())
     if q0 is None:
@@ -132,7 +200,7 @@ def _numpy_projected_pcg(
     chi_p = chi - float(chi.mean())
     tol2 = (rtol * max(1.0, float(np.linalg.norm(chi_p)))) ** 2
     if float(np.dot(r, r)) <= tol2:
-        return q, float(g.mean())
+        return q, float(g.mean()), True
     z = inv_d * r
     z -= (float(z.sum()) / inv_d_sum) * inv_d
     p = z.copy()
@@ -145,8 +213,8 @@ def _numpy_projected_pcg(
         php = float(np.dot(p, hp))
         if php <= 1e-30:
             # Indefinite on the zero-sum subspace: fall back to PMINRES.
-            return _numpy_projected_pminres(
-                matvec, diag, chi, q_total, q0=q, rtol=rtol
+            return _numpy_projected_pminres_checked(
+                matvec, diag, chi, q_total, q0=q, rtol=rtol, warn=warn
             )
         alpha = rz / php
         q += alpha * p
@@ -157,25 +225,47 @@ def _numpy_projected_pcg(
         rz_next = float(np.dot(r, z))
         p = z + (rz_next / rz) * p
         rz = rz_next
-    return q, float(g.mean())
+    if warn:
+        mu, converged = _check_krylov_residual_numpy(
+            matvec, chi, q, g, rtol, "cg"
+        )
+        return q, mu, converged
+    return q, float(g.mean()), True
 
 
-def _numpy_projected_pminres(
+def _numpy_projected_pcg(
+    matvec: Any,
+    diag: np.ndarray,
+    chi: np.ndarray,
+    q_total: float,
+    q0: np.ndarray | None = None,
+    rtol: float = 1e-12,
+) -> tuple[np.ndarray, float]:
+    """Projected Jacobi-PCG on ``sum(q) = q_total`` (NumPy fast path)."""
+    q, mu, _ = _numpy_projected_pcg_checked(
+        matvec, diag, chi, q_total, q0=q0, rtol=rtol, warn=False
+    )
+    return q, mu
+
+
+def _numpy_projected_pminres_checked(
     matvec: Any,
     diag: np.ndarray | None,
     chi: np.ndarray,
     q_total: float,
     q0: np.ndarray | None = None,
     rtol: float = 1e-12,
-) -> tuple[np.ndarray, float]:
+    *,
+    warn: bool = True,
+) -> tuple[np.ndarray, float, bool]:
     """Projected Jacobi-preconditioned MINRES on ``sum(q) = q_total``."""
     n = int(chi.shape[0])
     if n == 0:
-        return np.zeros(0, dtype=float), 0.0
+        return np.zeros(0, dtype=float), 0.0, True
     if n == 1:
         q = np.array([q_total], dtype=float)
         mu = float(-chi[0] - matvec(q)[0])
-        return q, mu
+        return q, mu, True
     if diag is None:
         inv_d = np.ones(n, dtype=float)
     else:
@@ -203,7 +293,7 @@ def _numpy_projected_pminres(
     )
     tol = rtol * rhs_norm
     if beta1 <= tol:
-        return q, float(g.mean())
+        return q, float(g.mean()), True
     v_prev = np.zeros(n, dtype=float)
     v = r / beta1
     z_v = z / beta1
@@ -247,7 +337,27 @@ def _numpy_projected_pminres(
         c_old, s_old = c, s
         c, s = c_new, s_new
         beta_prev = beta_next
-    return q, float((-chi - hq).mean())
+    if warn:
+        mu, converged = _check_krylov_residual_numpy(
+            matvec, chi, q, -chi - hq, rtol, "minres"
+        )
+        return q, mu, converged
+    return q, float((-chi - hq).mean()), True
+
+
+def _numpy_projected_pminres(
+    matvec: Any,
+    diag: np.ndarray | None,
+    chi: np.ndarray,
+    q_total: float,
+    q0: np.ndarray | None = None,
+    rtol: float = 1e-12,
+) -> tuple[np.ndarray, float]:
+    """Projected Jacobi-preconditioned MINRES on ``sum(q) = q_total``."""
+    q, mu, _ = _numpy_projected_pminres_checked(
+        matvec, diag, chi, q_total, q0=q0, rtol=rtol, warn=False
+    )
+    return q, mu
 
 
 def _jax_solve_krylov_with_mu(
@@ -561,6 +671,13 @@ class Electrostatics(Potential[dict[str, Any]]):
             element_map=element_map,
         )
         self.charge_model = charges
+        self.capabilities = Capabilities(
+            analytic_forces=True,
+            analytic_stress=True,
+            produces_charges=True,
+            batched=False,
+            exact_second_derivatives=(charges.response != "frozen"),
+        )
         self.kernel = kernel
         self.solver = solver
         self.ke = float(ke)
@@ -570,6 +687,7 @@ class Electrostatics(Potential[dict[str, Any]]):
         self._minres_warm: tuple[int, np.ndarray] | None = None
         self._cg_warm_torch: tuple[int, Any] | None = None
         self._minres_warm_torch: tuple[int, Any] | None = None
+        self._last_krylov_converged: bool = True
         self._ewald = EwaldSolver(ewald_accuracy, ewald_cutoff)
         self._pme = PMESolver(
             ewald_accuracy, ewald_cutoff, grid_spacing=pme_grid_spacing
@@ -644,8 +762,8 @@ class Electrostatics(Potential[dict[str, Any]]):
             on_inexact=self._warn_inexact,
         )
 
-    def clear_cache(self) -> None:
-        super().clear_cache()
+    def clear_cache(self, *, keep_compiled: bool = False) -> None:
+        super().clear_cache(keep_compiled=keep_compiled)
         self._cg_warm = None
         self._minres_warm = None
         self._cg_warm_torch = None
@@ -779,6 +897,7 @@ class Electrostatics(Potential[dict[str, Any]]):
     ) -> tuple[Any, Any]:
         """Projected Jacobi-PCG on ``sum(q) = q_total``."""
         if self.backend == "jax":
+            self._last_krylov_converged = True
             return _jax_solve_krylov_with_mu(
                 matvec, diag, chi, self.charge_model.q_total, kind="cg"
             )
@@ -797,10 +916,11 @@ class Electrostatics(Potential[dict[str, Any]]):
                 else None
             )
             rtol = _krylov_rtol(chi)
-            q, mu = _numpy_projected_pcg(
+            q, mu, converged = _numpy_projected_pcg_checked(
                 matvec, diag, chi, self.charge_model.q_total, q0=q0, rtol=rtol
             )
-            if use_warm:
+            self._last_krylov_converged = converged
+            if use_warm and converged:
                 self._cg_warm = (n, q.copy())
             return q.astype(out_dtype, copy=False), out_dtype.type(mu)
 
@@ -870,14 +990,22 @@ class Electrostatics(Potential[dict[str, Any]]):
             rz_next = do("sum", r * z)
             p = z + (rz_next / rz) * p
             rz = rz_next
+        if not self._compiles and not _is_autograd_tracing():
+            mu_out, converged = _check_krylov_residual_generic(
+                matvec, chi, q, g, rtol, "cg"
+            )
+        else:
+            mu_out, converged = do("sum", g) / float(n), True
+        self._last_krylov_converged = converged
         if (
             use_warm
+            and converged
             and self.backend == "torch"
             and not self._compiles
             and hasattr(q, "detach")
         ):
             self._cg_warm_torch = (n, q.detach().clone())
-        return q, do("sum", g) / float(n)
+        return q, mu_out
 
     def _solve_cg_operator(
         self, matvec: Any, diag: Any, chi: Any
@@ -889,6 +1017,7 @@ class Electrostatics(Potential[dict[str, Any]]):
     ) -> tuple[Any, Any]:
         """Projected Jacobi-preconditioned MINRES on ``sum(q) = q_total``."""
         if self.backend == "jax":
+            self._last_krylov_converged = True
             return _jax_solve_krylov_with_mu(
                 matvec, diag, chi, self.charge_model.q_total, kind="minres"
             )
@@ -908,7 +1037,7 @@ class Electrostatics(Potential[dict[str, Any]]):
                 else None
             )
             rtol = _krylov_rtol(chi)
-            q, mu = _numpy_projected_pminres(
+            q, mu, converged = _numpy_projected_pminres_checked(
                 matvec,
                 diag_np,
                 chi,
@@ -916,7 +1045,9 @@ class Electrostatics(Potential[dict[str, Any]]):
                 q0=q0,
                 rtol=rtol,
             )
-            self._minres_warm = (n, q.copy())
+            self._last_krylov_converged = converged
+            if converged:
+                self._minres_warm = (n, q.copy())
             return q.astype(out_dtype, copy=False), out_dtype.type(mu)
 
         n = int(chi.shape[0])
@@ -1042,13 +1173,21 @@ class Electrostatics(Potential[dict[str, Any]]):
             c_old, s_old = c, s
             c, s = c_new, s_new
             beta_prev = beta_next
+        if not self._compiles and not _is_autograd_tracing():
+            mu_out, converged = _check_krylov_residual_generic(
+                matvec, chi, q, -chi - hq, rtol, "minres"
+            )
+        else:
+            mu_out, converged = do("sum", -chi - hq) / float(n), True
+        self._last_krylov_converged = converged
         if (
-            self.backend == "torch"
+            converged
+            and self.backend == "torch"
             and not self._compiles
             and hasattr(q, "detach")
         ):
             self._minres_warm_torch = (n, q.detach().clone())
-        return q, do("sum", -chi - hq) / float(n)
+        return q, mu_out
 
     def _solve_minres_operator(
         self, matvec: Any, chi: Any, diag: Any = None
@@ -1252,9 +1391,15 @@ class Electrostatics(Potential[dict[str, Any]]):
             if "energy" in want:
                 # At equilibrium H q* + mu 1 = -chi, so
                 # E(q*) = 0.5 * (chi^T q* - mu * q_total) without an extra h_mv.
-                energy = 0.5 * (
-                    do("sum", chi * charges) - mu * self.charge_model.q_total
-                )
+                # If Krylov did not converge, evaluate the quadratic form
+                # directly so energy remains consistent with total_energy().
+                if self._last_krylov_converged:
+                    energy = 0.5 * (
+                        do("sum", chi * charges)
+                        - mu * self.charge_model.q_total
+                    )
+                else:
+                    energy = self._energy_from_hq(charges, chi, h_mv(charges))
                 out["energy"] = do("reshape", energy, (1,))
         else:
             coulomb, structure = solver.assemble_with_structure(

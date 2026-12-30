@@ -404,6 +404,10 @@ See [`tutorial/README.md`](tutorial/README.md) or the [Tutorials Guide](https://
 
 ## Limitations
 
+- **Pairwise potentials (coincident atoms)**: overlapping atoms (`r == 0`)
+  within the cutoff return `+inf` energy for diverging forms (LJ, Buckingham,
+  ZBL, power repulsion) with zero force (avoiding `0/0` `NaN` forces); Monte
+  Carlo energy differences between two overlapping states are `NaN`.
 - **ReaxFF**: the triple-bond switch (integer), masses, hydrogen-bond types, and
   which interactions exist stay as in the initial force field during training.
   ReaxFF does not expose per-atom energies, and the ReaxFF-LG format

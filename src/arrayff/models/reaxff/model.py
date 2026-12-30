@@ -715,6 +715,7 @@ class ReaxFF(Potential[dict[str, Any]]):
         analytic_stress=True,
         produces_charges=True,
         batched=False,
+        exact_second_derivatives=False,
     )
 
     def __init__(
@@ -779,6 +780,9 @@ class ReaxFF(Potential[dict[str, Any]]):
             analytic_stress=True,
             produces_charges=self.supports_charges,
             batched=False,
+            exact_second_derivatives=(
+                not self.supports_charges or self.charge_response != "frozen"
+            ),
         )
         super().__init__(
             max(self.swb, self.hbond_cut, self.bond_cut),

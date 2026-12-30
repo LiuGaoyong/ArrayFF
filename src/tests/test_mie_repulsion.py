@@ -157,3 +157,24 @@ def test_mie_and_repulsion_torch_gradients():
             assert torch.isfinite(p.grad).all()
         exported = model.to_potential()
         assert np.isfinite(exported.energy(atoms))
+
+
+def test_adsorbate_strain_energy_mic_unwrap() -> None:
+    from arrayff.models import LennardJones
+
+    # CO straddling a 10 A periodic x boundary vs unwrapped CO.
+    lj = LennardJones(sigma=1.1, epsilon=0.1, cutoff=4.0, shift=True)
+    co_wrap = Atoms(
+        "CO",
+        positions=[[9.9, 5.0, 5.0], [1.05, 5.0, 5.0]],
+        cell=[10.0, 10.0, 10.0],
+        pbc=True,
+    )
+    co_iso = Atoms(
+        "CO",
+        positions=[[0.0, 0.0, 0.0], [1.15, 0.0, 0.0]],
+        pbc=False,
+    )
+    e_wrap = adsorbate_strain_energy(co_wrap, [0, 1], lj)
+    e_iso = adsorbate_strain_energy(co_iso, [0, 1], lj)
+    assert e_wrap == pytest.approx(e_iso, abs=1e-10)

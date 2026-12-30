@@ -285,6 +285,14 @@ class CommitteePotential(PotentialBase):
                         ],
                         axis=0,
                     )
+                if "charges" in base_props:
+                    merged["charges"] = np.concatenate(
+                        [
+                            np.asarray(r["charges"], dtype=float)
+                            for r in per_frame
+                        ],
+                        axis=0,
+                    )
                 member_batches.append(merged)
 
         out: dict[str, np.ndarray] = {}
@@ -344,6 +352,9 @@ class CommitteePotential(PotentialBase):
             if "energies" in props:
                 out["energies"] = np.mean(ea_stack, axis=0)
             out["energies_std"] = self._std(ea_stack)
+        if "charges" in base_props:
+            q_stack = np.stack([b["charges"] for b in member_batches], axis=0)
+            out["charges"] = np.mean(q_stack, axis=0)
         return out
 
     def clear_neighbor_cache(self) -> None:

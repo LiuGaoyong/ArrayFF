@@ -1016,3 +1016,74 @@ def test_pqeq_periodic_single_species_rank1_and_empty_atoms() -> None:
     mod_e = PQEqTorch([1, 8], **_OH, implicit=True)
     e_empty = mod_e.energy_tensor(empty)
     assert float(e_empty.detach()) == 0.0
+
+
+def test_pqeq_warm_start_and_cached_core_neighbors_match_cold_eval() -> None:
+    mol = Atoms(
+        "OH2",
+        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
+        cell=[10.0, 10.0, 10.0],
+        pbc=True,
+    )
+    kw = dict(**_OH, site_skin=0.5, tol=1e-9)
+    warm_model = PQEq(**kw)
+    warm_model.energy_and_forces(mol)
+    step2 = mol.copy()
+    step2.positions[1, 0] += 0.02
+    e_warm, f_warm = warm_model.energy_and_forces(step2)
+    s_warm = warm_model.stress(step2)
+
+    cold_model = PQEq(**kw)
+    e_cold, f_cold = cold_model.energy_and_forces(step2)
+    s_cold = cold_model.stress(step2)
+    assert e_warm == pytest.approx(e_cold, abs=1e-9)
+    np.testing.assert_allclose(f_warm, f_cold, atol=1e-7)
+    np.testing.assert_allclose(s_warm, s_cold, atol=1e-7)
+
+
+def test_pqeq_pair_terms_numpy_matches_solver() -> None:
+    from arrayff.models.electrostatics._pqeq_relax import _pqeq_pair_terms_numpy
+    from arrayff.neighbors.container import Neighbors
+
+    rng = np.random.default_rng(7)
+    r = rng.uniform(0.5, 8.0, size=64)
+    si = rng.integers(0, 2, size=64)
+    sj = rng.integers(0, 2, size=64)
+
+    for atoms in (
+        Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0]], pbc=False),
+        Atoms(
+            "OH",
+            positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0]],
+            cell=[10.0, 10.0, 10.0],
+            pbc=True,
+        ),
+    ):
+        model = PQEq(**_OH)
+        kernel, solver, kparams, _, reciprocal = model._coulomb_setup(atoms)
+        context = Neighbors(
+            pairs=None,  # type: ignore[arg-type]
+            reciprocal=reciprocal,
+        )
+        alpha_el = np.asarray(kparams["alpha"], dtype=np.float64)
+        beta_ss = np.sqrt(
+            (alpha_el[:, None] * alpha_el[None, :])
+            / (alpha_el[:, None] + alpha_el[None, :])
+        )
+        ewald_alpha = (
+            float(reciprocal.alpha) if reciprocal is not None else None
+        )
+        ewald_rc = (
+            getattr(reciprocal, "cutoff", None)
+            if reciprocal is not None
+            else None
+        )
+        phi_ref, dphi_ref = solver.pair_terms(
+            r, si, sj, kernel, kparams, context, with_derivative=True
+        )
+        phi_np, dphi_np = _pqeq_pair_terms_numpy(
+            r, si, sj, beta_ss, ewald_alpha, ewald_rc, with_derivative=True
+        )
+        assert dphi_np is not None
+        np.testing.assert_allclose(phi_np, phi_ref, rtol=1e-12, atol=1e-13)
+        np.testing.assert_allclose(dphi_np, dphi_ref, rtol=1e-12, atol=1e-13)

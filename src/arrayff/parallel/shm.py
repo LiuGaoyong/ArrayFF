@@ -274,6 +274,11 @@ def resolve_shared_arrays(
             if hit is not None:
                 _WORKER_CACHE.move_to_end(cache_key)
                 arrays_c, meta_c, _ = hit
+                if not readonly:
+                    return (
+                        {k: v.copy() for k, v in arrays_c.items()},
+                        dict(meta_c),
+                    )
                 return dict(arrays_c), dict(meta_c)
 
     shm = _open_shm_readonly(ref.shm_name)
@@ -335,6 +340,11 @@ def resolve_shared_arrays(
             cap = max(1, int(max_cache))
             while len(_WORKER_CACHE) > cap:
                 _WORKER_CACHE.popitem(last=False)
+        if not readonly:
+            return (
+                {k: v.copy() for k, v in arrays.items()},
+                dict(meta_out),
+            )
     return dict(arrays), dict(meta_out)
 
 

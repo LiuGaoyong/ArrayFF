@@ -339,12 +339,14 @@ def parallel_map(
     """
     choice = normalize_backend(backend)
     prefer_ray = bool(kwargs.pop("prefer_ray_in_auto", False))
+    prefer_mpi = bool(kwargs.pop("prefer_mpi_in_auto", False))
     if choice == "auto":
         choice = resolve_engine(
             "auto",
             workers,
             default_backend="multiprocessing",
             prefer_ray_in_auto=prefer_ray,
+            prefer_mpi_in_auto=prefer_mpi,
         )
     if choice not in EXECUTOR_BACKENDS:
         raise ValueError(

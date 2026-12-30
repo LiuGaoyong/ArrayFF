@@ -33,7 +33,7 @@ from arrayff.parallel.registry import (
     require_dask_mpi,
 )
 from arrayff.parallel.threads import (
-    DEFAULT_THREAD_ENV,
+    apply_thread_budget,
     isolate_ase_mpi,
     limit_threads,
 )
@@ -316,13 +316,14 @@ class DaskMPISession:
                 f"1 driver/client + >=1 worker), got size={size}."
             )
 
-        # Pre-pin BLAS/OMP threads and isolate ASE from MPI.COMM_WORLD before
-        # initialize() so scheduler, driver, and worker ranks never issue
-        # unintended ASE MPI collectives across independent tasks.
+        # Pre-pin BLAS/OMP/Torch threads and isolate ASE from MPI.COMM_WORLD
+        # before initialize(). Rank 1 becomes the driver (keep its full thread
+        # budget); rank 0 (scheduler) and ranks >= 2 (workers) are pinned via
+        # limit_threads() so already-loaded threadpools never oversubscribe.
         isolate_ase_mpi()
-        val = str(self._worker_threads)
-        for name in DEFAULT_THREAD_ENV:
-            os.environ[name] = val
+        if int(comm.Get_rank()) != 1:
+            mark_worker_process(True)
+            limit_threads(self._worker_threads, overwrite=True)
 
         kw: dict[str, Any] = dict(self._init_kwargs)
         kw.setdefault("nthreads", 1)
@@ -688,6 +689,7 @@ def _dask_pool_init_slot(
     limit_threads(worker_threads, overwrite=True)
     worker_factory, cache_specs = init_bundle
     worker = worker_factory(slot)
+    apply_thread_budget(worker_threads)
     _DASK_POOL_REGISTRY[(pool_id, slot)] = (worker, dict(cache_specs))
     return True
 
@@ -725,6 +727,7 @@ class _DaskActorWorker:
         limit_threads(worker_threads, overwrite=True)
         worker_factory, cache_specs = init_bundle
         self._worker = worker_factory(slot)
+        apply_thread_budget(worker_threads)
         self._cache_specs = dict(cache_specs)
         self._method_cache: dict[str, Callable[..., Any]] = {}
         self._broadcasts: dict[str, Any] = {}
@@ -769,11 +772,13 @@ class _DaskActorWorker:
                 )
             }
             spec = self._cache_specs.get(method)
-            if (
-                spec is not None
-                and cache_keys
-                and isinstance(self._worker, WorkerCacheMixin)
-            ):
+            if spec is not None and cache_keys:
+                if not isinstance(self._worker, WorkerCacheMixin):
+                    raise TypeError(
+                        f"Worker {type(self._worker).__name__} must inherit "
+                        "from WorkerCacheMixin when method_cache_specs is "
+                        f"configured for method {method!r}."
+                    )
                 pos_args, kw_args = self._worker._resolve_cached_call(
                     pos_args, kw_args, spec, cache_keys
                 )
@@ -816,11 +821,13 @@ def _dask_pool_invoke(
         for name, val in zip(kw_names, flat_values[n_pos:], strict=True)
     }
     spec = cache_specs.get(method)
-    if (
-        spec is not None
-        and cache_keys
-        and isinstance(worker, WorkerCacheMixin)
-    ):
+    if spec is not None and cache_keys:
+        if not isinstance(worker, WorkerCacheMixin):
+            raise TypeError(
+                f"Worker {type(worker).__name__} must inherit from "
+                f"WorkerCacheMixin when method_cache_specs is configured "
+                f"for method {method!r}."
+            )
         pos_args, kw_args = worker._resolve_cached_call(
             pos_args, kw_args, spec, cache_keys
         )
@@ -1362,8 +1369,8 @@ class DaskWorkerPool:
             # an inner _future: poll with short backoff (50us -> 500us).
             deadline = (
                 None
-                if timeout is None
-                else time.monotonic() + max(0.0, float(timeout))
+                if eff_timeout is None
+                else time.monotonic() + max(0.0, float(eff_timeout))
             )
             done = []
             sleep_s = 0.00005
@@ -1387,9 +1394,41 @@ class DaskWorkerPool:
                 distributed,
                 list(self._pending.keys()),
                 max_returns=limit,
-                timeout=timeout,
+                timeout=eff_timeout,
             )
         if not done:
+            if deadlines:
+                now2 = time.monotonic()
+                expired2 = [
+                    f for f, dl in list(deadlines.items()) if now2 >= dl
+                ]
+                if expired2:
+                    out_exp2: list[tuple[Any, Any, BaseException | None]] = []
+                    for fut in expired2[:limit]:
+                        deadlines.pop(fut, None)
+                        self._no_callback_futs.discard(fut)
+                        entry = self._pending.pop(fut, None)
+                        if entry is None:
+                            continue
+                        slot, gen, meta, updates = entry
+                        if not self._use_actors:
+                            try:
+                                self._client.cancel(fut, force=True)
+                            except Exception:
+                                pass
+                        if gen == self._generations[slot]:
+                            self._sched.release(slot)
+                            if updates:
+                                self._sched.discard_updates(slot, updates)
+                        out_exp2.append(
+                            (
+                                None,
+                                meta,
+                                TimeoutError("DaskWorkerPool task timed out."),
+                            )
+                        )
+                    if out_exp2:
+                        return out_exp2
             return []
         entries = []
         for fut in done:

@@ -411,3 +411,39 @@ def test_nequip_pth_extra_files_and_zip_metadata():
         res = pot.evaluate(cu, properties=("energy", "forces"))
         assert np.isfinite(res["energy"])
         assert res["forces"].shape == (4, 3)
+
+
+def test_nequip_type_map_priority_and_single_registration() -> None:
+    from typing import Any
+
+    torch = pytest.importorskip("torch")
+    from arrayff.models.external.nequip import (
+        ATOM_TYPE_KEY,
+        BATCH_KEY,
+        TOTAL_ENERGY_KEY,
+    )
+
+    class _StubNequIP(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.type_names = ["O", "H"]
+            self.r_max = 4.0
+            self.w = torch.nn.Parameter(torch.tensor([10.0, 1.0]))
+
+        def forward(self, data: dict[str, Any]) -> dict[str, Any]:
+            e_atom = self.w[data[ATOM_TYPE_KEY]]
+            n_g = int(data[BATCH_KEY].max().item()) + 1
+            e = torch.zeros(n_g, dtype=e_atom.dtype).scatter_add(
+                0, data[BATCH_KEY], e_atom
+            )
+            return {TOTAL_ENERGY_KEY: e}
+
+    # Dataset species=[1, 8] must NOT overwrite pretrained ["O", "H"] map.
+    nq = NequIP(_StubNequIP(), species=[1, 8])
+    assert nq.type_map == {8: 0, 1: 1}
+    nq_override = NequIP(_StubNequIP(), type_names=["H", "O"])
+    assert nq_override.type_map == {1: 0, 8: 1}
+
+    nq_t = NequIPTorch(_StubNequIP(), species=[1, 8])
+    assert nq_t.type_map == {8: 0, 1: 1}
+    assert list(nq_t.state_dict().keys()) == ["net.w"]

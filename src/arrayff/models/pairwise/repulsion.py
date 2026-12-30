@@ -176,12 +176,40 @@ def adsorbate_strain_energy(
         return total_e
 
     self_e = 0.0
+    pbc_mask = np.asarray(atoms.pbc, dtype=bool).reshape(3)
+    has_pbc = bool(np.any(pbc_mask))
+    cell_arr = np.asarray(atoms.cell.array, dtype=float)
     for grp in adsorbate_groups:
         idx = np.asarray(grp, dtype=int).reshape(-1)
         if idx.size == 0:
             continue
         mol = atoms[idx]
         mol.calc = None
+        if has_pbc and len(mol) > 1:
+            from arrayff.neighbors._mic import displacements_mic
+
+            raw_pos = np.asarray(mol.positions, dtype=float)
+            n_m = len(raw_pos)
+            # Prim MST unwrap so both compact molecules and extended chains
+            # straddling periodic boundaries keep exact intramolecular bonds.
+            unwrapped = raw_pos.copy()
+            visited = np.zeros(n_m, dtype=bool)
+            visited[0] = True
+            for _ in range(n_m - 1):
+                vis_idx = np.flatnonzero(visited)
+                rem_idx = np.flatnonzero(~visited)
+                diffs = raw_pos[rem_idx, None, :] - raw_pos[None, vis_idx, :]
+                mic_d = displacements_mic(
+                    diffs.reshape(-1, 3), cell_arr, pbc_mask
+                ).reshape(len(rem_idx), len(vis_idx), 3)
+                d2 = np.sum(mic_d * mic_d, axis=2)
+                flat_min = int(np.argmin(d2))
+                r_i, v_i = divmod(flat_min, len(vis_idx))
+                child = int(rem_idx[r_i])
+                parent = int(vis_idx[v_i])
+                unwrapped[child] = unwrapped[parent] + mic_d[r_i, v_i]
+                visited[child] = True
+            mol.set_positions(unwrapped)
         mol.set_pbc(False)
         self_e += float(pot.energy(mol))
     return total_e - self_e

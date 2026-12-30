@@ -42,7 +42,11 @@ from arrayff.parallel.protocol import (
     _validate_return_when,
 )
 from arrayff.parallel.registry import mark_worker_process, require_mpi
-from arrayff.parallel.threads import isolate_ase_mpi, limit_threads
+from arrayff.parallel.threads import (
+    apply_thread_budget,
+    isolate_ase_mpi,
+    limit_threads,
+)
 
 __all__ = [
     "MPIExecutor",
@@ -990,6 +994,7 @@ class MPIWorkerPool:
                 self._pending: dict[
                     int, tuple[int, Any, list[_CacheUpdate]]
                 ] = {}
+                self._ignored: dict[int, tuple[int, list[_CacheUpdate]]] = {}
                 self._buffered: list[
                     tuple[Any, Any, BaseException | None]
                 ] = []
@@ -1027,8 +1032,10 @@ class MPIWorkerPool:
         self._sched = _SlotScheduler(self._size, self._max_per_worker)
         # call_id -> (slot, meta, cache_updates)
         self._pending = {}
+        self._ignored = {}
         self._buffered = []
         self._inflight_sends = []
+        self._pending_evicts: list[str] = []
         self._next_id = 0
         self._closed = False
         (
@@ -1067,6 +1074,7 @@ class MPIWorkerPool:
             slot_idx = self._slot_ranks.index(active_rank)
             try:
                 worker_obj = factory_b(slot_idx)
+                apply_thread_budget(self._worker_threads)
             except BaseException as exc:
                 init_status = (False, f"{type(exc).__name__}: {exc}")
 
@@ -1108,6 +1116,7 @@ class MPIWorkerPool:
             finally:
                 self._free_comm()
                 self._closed = True
+                mark_worker_process(False)
 
     def _free_comm(self) -> None:
         for attr in ("_leaders_comm", "_node_comm"):
@@ -1171,7 +1180,7 @@ class MPIWorkerPool:
 
     @property
     def inflight_count(self) -> int:
-        return len(self._pending) + len(self._buffered)
+        return len(self._pending) + len(self._buffered) + len(self._ignored)
 
     @property
     def has_idle(self) -> bool:
@@ -1188,6 +1197,34 @@ class MPIWorkerPool:
     @property
     def capabilities(self) -> ExecutorCapabilities:
         return _MPI_WORKER_POOL_CAPS
+
+    def _flush_pending_evicts(self) -> None:
+        """Send deferred broadcast evictions once all tasks are idle."""
+        if (
+            not self._pending_evicts
+            or self._closed
+            or not self._is_driver
+            or self._comm is None
+            or self.inflight_count > 0
+        ):
+            return
+        keys = self._pending_evicts
+        self._pending_evicts = []
+        for bcast_key in keys:
+            evict_msg = pickle.dumps(
+                ("evict", bcast_key), protocol=pickle.HIGHEST_PROTOCOL
+            )
+            for rank in self._slot_ranks:
+                req, buf = _mpi_isend_bytes(
+                    self._comm,
+                    self._mpi,
+                    evict_msg,
+                    dest=rank,
+                    tag=_TAG_BCAST_CTRL,
+                )
+                self._inflight_sends.append((req, buf))
+        if len(self._inflight_sends) >= 32:
+            self._prune_sends()
 
     def scatter(
         self, value: Any, *, broadcast: bool = True
@@ -1210,6 +1247,7 @@ class MPIWorkerPool:
             or self._comm is None
         ):
             return BroadcastHandle.inline(value)
+        self._flush_pending_evicts()
 
         key = f"mpi_bcast:{uuid.uuid4().hex}"
         ctrl = pickle.dumps(("put", key), protocol=pickle.HIGHEST_PROTOCOL)
@@ -1245,8 +1283,10 @@ class MPIWorkerPool:
                 or pool._closed
                 or not pool._is_driver
                 or pool._comm is None
-                or pool.inflight_count > 0
             ):
+                return
+            if pool.inflight_count > 0:
+                pool._pending_evicts.append(bcast_key)
                 return
             evict_msg = pickle.dumps(
                 ("evict", bcast_key), protocol=pickle.HIGHEST_PROTOCOL
@@ -1269,7 +1309,7 @@ class MPIWorkerPool:
 
     def _drain_incoming_nonblocking(self) -> None:
         """Pull ready results into ``_buffered`` so workers never stall."""
-        if self._comm is None or not self._pending:
+        if self._comm is None or not (self._pending or self._ignored):
             return
         any_src = getattr(self._mpi, "ANY_SOURCE", -2)
         status_cls = getattr(self._mpi, "Status", None)
@@ -1281,7 +1321,7 @@ class MPIWorkerPool:
         )
         if not use_mprobe and not hasattr(self._comm, "Iprobe"):
             return
-        while self._pending:
+        while self._pending or self._ignored:
             st = status_cls()
             if use_mprobe:
                 msg = self._comm.Improbe(
@@ -1321,8 +1361,32 @@ class MPIWorkerPool:
                 break
             self._prune_sends()
             self._drain_incoming_nonblocking()
-            if self._inflight_sends:
-                time.sleep(0.00005)
+            if not self._inflight_sends:
+                break
+            req_cls = getattr(self._mpi, "Request", None)
+            waitany = getattr(req_cls, "Waitany", None)
+            native_idx = [
+                i
+                for i, (r, _) in enumerate(self._inflight_sends)
+                if not isinstance(r, _ChunkedRequest)
+                and (
+                    req_cls is None
+                    or not isinstance(req_cls, type)
+                    or isinstance(r, req_cls)
+                )
+            ]
+            if (
+                callable(waitany)
+                and native_idx
+                and not (self._pending or self._ignored)
+            ):
+                done_pos = int(
+                    waitany([self._inflight_sends[i][0] for i in native_idx])
+                )
+                if 0 <= done_pos < len(native_idx):
+                    del self._inflight_sends[native_idx[done_pos]]
+                    continue
+            time.sleep(0.00005)
 
     def submit(
         self,
@@ -1442,9 +1506,13 @@ class MPIWorkerPool:
             take = min(limit, len(self._buffered))
             out.extend(self._buffered[:take])
             del self._buffered[:take]
-            if len(out) >= limit or not self._pending:
+            if len(out) >= limit or not (self._pending or self._ignored):
                 return out
-        if not self._pending or self._comm is None or not self._is_driver:
+        if (
+            not (self._pending or self._ignored)
+            or self._comm is None
+            or not self._is_driver
+        ):
             return out
 
         self._prune_sends()
@@ -1473,8 +1541,33 @@ class MPIWorkerPool:
                     return (st, None)
             return None
 
+        def _recv_mock_result() -> tuple[Any, Any, BaseException | None] | None:
+            raw = self._comm.recv(source=any_src, tag=_TAG_RESULT)
+            call_id, ok, payload = pickle.loads(raw)
+            entry = self._pending.pop(call_id, None)
+            if entry is None:
+                if call_id in self._ignored:
+                    i_slot, i_updates = self._ignored.pop(call_id)
+                    self._sched.release(i_slot)
+                    if i_updates:
+                        if ok:
+                            self._sched.commit_updates(i_slot, i_updates)
+                        else:
+                            self._sched.discard_updates(i_slot, i_updates)
+                return None
+            slot, meta, updates = entry
+            self._sched.release(slot)
+            if ok:
+                if updates:
+                    self._sched.commit_updates(slot, updates)
+                return (payload, meta, None)
+            if updates:
+                self._sched.discard_updates(slot, updates)
+            return (None, meta, payload)
+
         # First drain any already-arrived messages without blocking.
-        while len(out) < limit and self._pending:
+        prev_ignored = len(self._ignored)
+        while len(out) < limit and (self._pending or self._ignored):
             probed = _try_iprobe()
             if probed is None:
                 break
@@ -1483,51 +1576,47 @@ class MPIWorkerPool:
             if item is not None:
                 out.append(item)
 
-        if out or not self._pending:
+        if (
+            out
+            or not (self._pending or self._ignored)
+            or (not self._pending and len(self._ignored) < prev_ignored)
+        ):
             return out
 
         # Wait for the first arrival (blocking Mprobe/Probe when timeout=None).
         if timeout is None:
-            st = status_cls() if callable(status_cls) else None
-            if use_mprobe and st is not None:
-                msg = self._comm.Mprobe(
-                    source=any_src, tag=_TAG_RESULT, status=st
-                )
-                item = self._recv_one_result(st, msg=msg)
+            while not out and (self._pending or self._ignored):
+                st = status_cls() if callable(status_cls) else None
+                if use_mprobe and st is not None:
+                    msg = self._comm.Mprobe(
+                        source=any_src, tag=_TAG_RESULT, status=st
+                    )
+                    item = self._recv_one_result(st, msg=msg)
+                elif st is not None and hasattr(self._comm, "Probe"):
+                    self._comm.Probe(
+                        source=any_src, tag=_TAG_RESULT, status=st
+                    )
+                    item = self._recv_one_result(st)
+                else:
+                    item = _recv_mock_result()
                 if item is not None:
                     out.append(item)
-            elif st is not None and hasattr(self._comm, "Probe"):
-                self._comm.Probe(source=any_src, tag=_TAG_RESULT, status=st)
-                item = self._recv_one_result(st)
-                if item is not None:
-                    out.append(item)
-            else:
-                # Fallback for minimal mock communicators.
-                raw = self._comm.recv(source=any_src, tag=_TAG_RESULT)
-                call_id, ok, payload = pickle.loads(raw)
-                entry = self._pending.pop(call_id, None)
-                if entry is not None:
-                    slot, meta, updates = entry
-                    self._sched.release(slot)
-                    if ok:
-                        if updates:
-                            self._sched.commit_updates(slot, updates)
-                        out.append((payload, meta, None))
-                    else:
-                        if updates:
-                            self._sched.discard_updates(slot, updates)
-                        out.append((None, meta, payload))
+                elif not self._pending and len(self._ignored) < prev_ignored:
+                    break
         else:
             deadline = time.monotonic() + max(0.0, float(timeout))
             sleep_s = 0.00005
-            while True:
+            while not out and (self._pending or self._ignored):
                 probed = _try_iprobe()
                 if probed is not None:
                     st, msg = probed
                     item = self._recv_one_result(st, msg=msg)
                     if item is not None:
                         out.append(item)
-                    break
+                        break
+                    if not self._pending and len(self._ignored) < prev_ignored:
+                        break
+                    continue
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
                     return out
@@ -1535,7 +1624,7 @@ class MPIWorkerPool:
                 sleep_s = min(0.0005, sleep_s * 2.0)
 
         # Drain any additional results that arrived while receiving the first.
-        while len(out) < limit and self._pending:
+        while len(out) < limit and (self._pending or self._ignored):
             probed = _try_iprobe()
             if probed is None:
                 break
@@ -1543,12 +1632,17 @@ class MPIWorkerPool:
             item = self._recv_one_result(st, msg=msg)
             if item is not None:
                 out.append(item)
+        if self.inflight_count == 0 and self._pending_evicts:
+            self._flush_pending_evicts()
         return out
 
     def drain(self) -> list[tuple[Any, Any, BaseException | None]]:
         out: list[tuple[Any, Any, BaseException | None]] = []
-        while self._pending or self._buffered:
-            n_rem = max(1, len(self._pending) + len(self._buffered))
+        while self._pending or self._buffered or self._ignored:
+            n_rem = max(
+                1,
+                len(self._pending) + len(self._buffered) + len(self._ignored),
+            )
             out.extend(self.wait_batch(max_returns=n_rem, timeout=None))
         return out
 
@@ -1602,12 +1696,14 @@ class MPIWorkerPool:
             return
         self._closed = True
         if self._is_driver and self._comm is not None:
-            # Drain pending responses so workers are clean at Probe().
-            if self._pending:
+            # Drain pending and ignored responses so workers are at Probe().
+            if self._pending or self._ignored:
                 try:
                     self.drain()
                 except Exception:
                     pass
+            # Clear pending evictions cleanly before sending STOP.
+            self._pending_evicts.clear()
             stop_reqs = [
                 _mpi_isend_bytes(
                     self._comm, self._mpi, b"", dest=rank, tag=_TAG_STOP
@@ -1628,6 +1724,7 @@ class MPIWorkerPool:
                         pass
             self._inflight_sends.clear()
         self._pending.clear()
+        self._ignored.clear()
         self._buffered.clear()
         self._sched.reset_all()
         self._free_comm()

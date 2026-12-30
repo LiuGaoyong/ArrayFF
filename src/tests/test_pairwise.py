@@ -261,3 +261,31 @@ def test_morse_matches_lammps():
     )
     assert np.isclose(float(e), e_lmp, atol=1e-12, rtol=1e-12)
     np.testing.assert_allclose(f, f_lmp, atol=1e-12)
+
+
+def test_pairwise_zero_distance_guard_avoids_nan_and_silent_zero() -> None:
+    overlap = Atoms("Ar2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    for layout in ("edges", "padded"):
+        lj = LennardJones(
+            sigma=3.4, epsilon=0.01, cutoff=6.0, backend="numpy", layout=layout
+        )
+        res = lj.evaluate(overlap, properties=("energy", "energies", "forces"))
+        assert np.isposinf(res["energy"])
+        assert np.all(np.isposinf(res["energies"]))
+        assert np.all(np.isfinite(res["forces"]))
+        assert np.all(res["forces"] == 0.0)
+
+        morse = Morse(
+            r0=2.5,
+            depth=0.5,
+            a=1.5,
+            cutoff=6.0,
+            shift=False,
+            backend="numpy",
+            layout=layout,
+        )
+        mres = morse.evaluate(overlap, properties=("energy", "forces"))
+        expected_e = 0.5 * (np.exp(2.0 * 1.5 * 2.5) - 2.0 * np.exp(1.5 * 2.5))
+        assert float(mres["energy"]) == pytest.approx(expected_e, rel=1e-12)
+        assert np.all(np.isfinite(mres["forces"]))
+        assert np.all(mres["forces"] == 0.0)

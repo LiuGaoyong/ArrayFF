@@ -299,3 +299,38 @@ def test_real_deepmd_integration():
     from arrayff.data import list_remote_potentials
 
     assert len(list_remote_potentials("deepmd")) >= 10
+
+
+def test_deepmd_type_map_priority_single_registration_and_stress_pbc() -> None:
+    from typing import Any
+
+    torch = pytest.importorskip("torch")
+
+    class _StubDeepMD(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.type_map = ["O", "H"]
+            self.w = torch.nn.Parameter(torch.tensor([10.0, 1.0]))
+
+        def forward(
+            self, coord: Any, atype: Any, box: Any, **_kw: Any
+        ) -> dict[str, Any]:
+            del coord, box
+            e_atom = self.w[atype]
+            return {"energy": e_atom.sum(dim=1), "atom_energy": e_atom}
+
+    dm = DeepMD(_StubDeepMD(), species=[1, 8])
+    assert dm.type_map == ["O", "H"]
+    dm_t = DeepMDTorch(_StubDeepMD(), species=[1, 8])
+    assert dm_t.type_map == ["O", "H"]
+    assert list(dm_t.state_dict().keys()) == ["net.w"]
+
+    # Non-periodic 3D cell with stress=True raises ValueError (not Assertion).
+    non_pbc = Atoms(
+        "OH",
+        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0]],
+        cell=[10.0, 10.0, 10.0],
+        pbc=False,
+    )
+    with pytest.raises(ValueError, match="periodic"):
+        dm.evaluate(non_pbc, properties=("energy", "stress"))

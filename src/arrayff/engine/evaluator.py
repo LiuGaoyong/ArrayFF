@@ -56,6 +56,8 @@ class Capabilities:
     static_shapes: bool = True
     #: Whether several structures can be evaluated in one kernel call.
     batched: bool = True
+    #: Whether second derivatives of ``total_energy`` match the relaxed PES.
+    exact_second_derivatives: bool = True
 
     def analytic_properties(self) -> set[str]:
         props = {"energy"}

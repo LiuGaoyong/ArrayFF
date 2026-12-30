@@ -73,12 +73,26 @@ PQEQ_PARAMETERS: dict[int, tuple[float, float, float, float, float]] = {
 }
 
 
-def _cached_energy_array(params: Any, system: System) -> Any | None:
-    """Return cached relaxed energy as a 1-element NumPy array when valid."""
+def _has_active_grad_or_tracer(value: Any) -> bool:
+    """Return True if ``value`` requires grad or is a JAX/autograd tracer."""
+    if getattr(value, "requires_grad", False):
+        return True
+    tname = type(value).__name__
+    return "Tracer" in tname or "ArrayBox" in tname
+
+
+def _cached_energy_array(
+    model: Any, params: Any, system: System
+) -> Any | None:
+    """Return cached relaxed energy on backend when no grad/tracer active."""
     cached_e = params.get("_relaxed_energy")
-    if cached_e is not None and type(system.positions) is np.ndarray:
-        return np.array([float(cached_e)], dtype=system.positions.dtype)
-    return None
+    if cached_e is None:
+        return None
+    if _has_active_grad_or_tracer(system.positions):
+        return None
+    if any(_has_active_grad_or_tracer(v) for v in params.values()):
+        return None
+    return model._to_backend(np.array([float(cached_e)], dtype=np.float64))
 
 
 class PQEq(Potential[dict[str, Any]]):
@@ -106,6 +120,7 @@ class PQEq(Potential[dict[str, Any]]):
         analytic_stress=True,
         produces_charges=True,
         batched=False,
+        exact_second_derivatives=False,
     )
     _auto_jit = False
 
@@ -182,16 +197,20 @@ class PQEq(Potential[dict[str, Any]]):
         self._ewald = EwaldSolver(ewald_accuracy, ewald_cutoff)
         self._direct = DirectSolver()
         self._warm: np.ndarray | None = None
+        self._warm_cores: np.ndarray | None = None
+        self._warm_numbers: np.ndarray | None = None
+        self._warm_cell: np.ndarray | None = None
+        self._warm_pbc: np.ndarray | None = None
         self._last_relaxed_energy: float | None = None
         self.shell_displacements = np.zeros((0, 3))
         self.site_skin = float(site_skin)
-        # Cache of the 2N core/shell pair table (Verlet skin).  The table is
-        # built to cutoff + site_skin and reused while no site moved more
-        # than site_skin / 2, so a whole relax() usually builds it once;
-        # _build_ghost drops the pairs beyond the cutoff, so the energy does
-        # not depend on when the table was built.  ``site_skin=0`` reuses a
-        # bitwise-identical geometry only.
+        # Cache of the N-site core pair table and 2N core/shell pair table
+        # (Verlet skin).  The table is built to cutoff + site_skin and reused
+        # while no site moved more than site_skin / 2, so a whole relax() or
+        # optimization trajectory builds each table once.
+        self._core_neighbors = NeighborCache(self.site_skin)
         self._site_neighbors = NeighborCache(self.site_skin)
+        self._shell_rows_cache: dict[bool, tuple[Any, ...]] = {}
 
     def _invalidate(self) -> None:
         """Forget the per-element tables (call after changing parameters)."""
@@ -715,11 +734,26 @@ class PQEq(Potential[dict[str, Any]]):
         """Central-difference strain derivative (reference for the tests)."""
         return strain_difference(self, atoms, charges, displacement)
 
-    def clear_cache(self) -> None:
-        """Drop the base model's cache and the 2N-site pair-table cache."""
-        super().clear_cache()
+    def clear_neighbor_cache(self) -> None:
+        """Drop cached neighbour tables while preserving compiled kernels."""
+        super().clear_neighbor_cache()
+        self._core_neighbors.clear()
         self._site_neighbors.clear()
+        self._shell_rows_cache.clear()
         self._ghost_memo = None
+
+    def clear_cache(self, *, keep_compiled: bool = False) -> None:
+        """Drop the base model's cache and the 2N-site pair-table cache."""
+        super().clear_cache(keep_compiled=keep_compiled)
+        self._core_neighbors.clear()
+        self._site_neighbors.clear()
+        self._shell_rows_cache.clear()
+        self._ghost_memo = None
+        self._warm = None
+        self._warm_cores = None
+        self._warm_numbers = None
+        self._warm_cell = None
+        self._warm_pbc = None
         self._invalidate()
 
     # -- backend pipeline ------------------------------------------------------
@@ -747,10 +781,7 @@ class PQEq(Potential[dict[str, Any]]):
         params["displacement"] = ad.stop_gradient(
             self._to_backend(displacement)
         )
-        if (
-            self.backend == "numpy"
-            and self._last_relaxed_energy is not None
-        ):
+        if self._last_relaxed_energy is not None:
             params["_relaxed_energy"] = self._last_relaxed_energy
         return system, self._site_table(atoms, displacement), params
 
@@ -842,11 +873,7 @@ class PQEq(Potential[dict[str, Any]]):
         """
         out: dict[str, Any] = {}
         if "energy" in want:
-            cached_e = (
-                _cached_energy_array(params, system)
-                if self.backend == "numpy"
-                else None
-            )
+            cached_e = _cached_energy_array(self, params, system)
             out["energy"] = (
                 cached_e
                 if cached_e is not None

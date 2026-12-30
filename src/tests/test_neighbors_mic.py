@@ -405,3 +405,47 @@ def test_mic_edge_cases_empty_tree_negative_cutoff_and_tilted_shifts():
     assert len(aabb_mic_candidates(pts, pts[:1], cell, pbc_2d, -1.0)) == 0
     with pytest.raises(ValueError, match="finite"):
         aabb_mic_candidates(pts, pts[:1], cell, pbc_2d, float("inf"))
+
+
+def test_mickdtree_adaptive_kprobe_and_exact_cutoff_boundary() -> None:
+    # 2 atoms in a small 2.0 A cubic cell with cutoff=6.0 A: atom 0 has >20
+    # self-images within 6 A, so fixed k_probe=8 previously missed atom 1.
+    cell = np.diag([2.0, 2.0, 2.0])
+    pos = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], dtype=float)
+    tree = MICKDTree(pos, cell=cell, pbc=True, cutoff=6.0)
+    dists, idx = tree.query_nearest(np.array([0.0, 0.0, 0.0]), k=2)
+    assert set(idx.tolist()) == {0, 1}
+    assert dists[0] == pytest.approx(0.0, abs=1e-12)
+    assert dists[1] == pytest.approx(np.sqrt(3.0), abs=1e-12)
+
+    # Exact distance == cutoff must be detected when strict=False.
+    pos_b = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]], dtype=float)
+    tree_b = MICKDTree(
+        pos_b, cell=np.diag([10.0, 10.0, 10.0]), pbc=True, cutoff=3.0
+    )
+    assert tree_b.has_any_within(
+        np.array([0.0, 0.0, 0.0]),
+        3.0,
+        exclude_indices={0},
+        strict=False,
+    )
+    d1, i1 = tree_b.query_nearest(np.array([0.0, 0.0, 0.0]), k=2)
+    assert i1[1] == 1
+    assert d1[1] == pytest.approx(3.0, abs=1e-12)
+
+
+def test_mickdtree_slab_cell_matches_work_and_tilted_nonperiodic() -> None:
+    slab = fcc111("Cu", size=(3, 3, 2), vacuum=10.0)
+    slab.pbc = (True, True, False)
+    tree_ortho = MICKDTree(
+        slab.positions, cell=slab.cell.array, pbc=slab.pbc, cutoff=5.0
+    )
+    assert tree_ortho._cell_matches_work is True
+
+    # Tilted non-periodic axis must NOT claim _cell_matches_work=True.
+    tilted_cell = slab.cell.array.copy()
+    tilted_cell[2, 0] = 2.0
+    tree_tilted = MICKDTree(
+        slab.positions, cell=tilted_cell, pbc=slab.pbc, cutoff=5.0
+    )
+    assert tree_tilted._cell_matches_work is False

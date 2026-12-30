@@ -348,10 +348,69 @@ def _dftd3_terms(
     r_ang = pv.r
     in_disp = pv.valid((r_ang > 0.0) & (r_ang < cutoff))
     in_cn = pv.valid((r_ang > 0.0) & (r_ang < cn_cutoff))
+    cn_subset_of_disp = cn_cutoff <= cutoff
 
-    # -- 1. Coordination numbers CN_i (compacted to r < cn_cutoff when eager)
-    cn_idx = None if pv.padded else active_indices(in_cn, keep_empty=True)
-    if cn_idx is not None:
+    # -- 1. Dispersion edges (compacted to r < cutoff when eager)
+    disp_idx = None if pv.padded else active_indices(in_disp, keep_empty=True)
+    if disp_idx is not None:
+        r_d = r_ang[disp_idx]
+        src_d = pv.centre[disp_idx]
+        tgt_d = pv.neighbour[disp_idx]
+        si_d = None if single_species else species[src_d]
+        sj_d = None if single_species else species[tgt_d]
+        r_d_bohr = r_d * _INV_BOHR
+        if smoothing and cuton < cutoff:
+            s_disp, ds_disp = quintic_switch(r_d, cuton, cutoff)
+        else:
+            s_disp = do("ones_like", r_d)
+            ds_disp = do("zeros_like", r_d)
+    else:
+        r_d = do("where", in_disp, r_ang, 1.0)
+        src_d = pv.centre
+        tgt_d = pv.neighbour
+        si_d = None if single_species else pv.gather_i(species)
+        sj_d = None if single_species else pv.gather_j(species)
+        r_d_bohr = r_d * _INV_BOHR
+        if smoothing and cuton < cutoff:
+            s_disp, ds_disp = quintic_switch(r_d, cuton, cutoff)
+        else:
+            s_disp = do("ones_like", r_d)
+            ds_disp = do("zeros_like", r_d)
+        s_disp = do("where", in_disp, s_disp, 0.0)
+        ds_disp = do("where", in_disp, ds_disp, 0.0)
+
+    # -- 2. Coordination numbers CN_i (reuse disp_idx subset when cn <= cutoff)
+    sub_cn_idx = None
+    if disp_idx is not None and cn_subset_of_disp:
+        sub_cn_idx = active_indices(r_d < cn_cutoff, keep_empty=True)
+        cn_idx = disp_idx[sub_cn_idx] if sub_cn_idx is not None else None
+    else:
+        cn_idx = None if pv.padded else active_indices(in_cn, keep_empty=True)
+
+    if sub_cn_idx is not None:
+        r_cn = r_d[sub_cn_idx]
+        src_cn = src_d[sub_cn_idx]
+        tgt_cn = tgt_d[sub_cn_idx]
+        r_cn_bohr = r_cn * _INV_BOHR
+        if single_species:
+            rcov_cn = rcov_ss[0, 0]
+        else:
+            rcov_cn = rcov_ss[species[src_cn], species[tgt_cn]]
+        if smoothing and cn_cuton < cn_cutoff:
+            s_cn, ds_cn = quintic_switch(r_cn, cn_cuton, cn_cutoff)
+        else:
+            s_cn = do("ones_like", r_cn)
+            ds_cn = do("zeros_like", r_cn)
+        u_cn = do("clip", _D3_K1 * (rcov_cn / r_cn_bohr - 1.0), -60.0, 60.0)
+        sig_cn = 1.0 / (1.0 + do("exp", -u_cn))
+        cn_pair = sig_cn * s_cn
+        if is_half:
+            cn = segment_sum(cn_pair, src_cn, n_atoms) + segment_sum(
+                cn_pair, tgt_cn, n_atoms
+            )
+        else:
+            cn = segment_sum(cn_pair, src_cn, n_atoms)
+    elif cn_idx is not None:
         r_cn = r_ang[cn_idx]
         src_cn = pv.centre[cn_idx]
         tgt_cn = pv.neighbour[cn_idx]
@@ -395,35 +454,6 @@ def _dftd3_terms(
         r_cn = r_safe_cn
         src_cn = pv.centre
         tgt_cn = pv.neighbour
-
-    # -- 2. Dispersion edges (compacted to r < cutoff when eager)
-    disp_idx = None if pv.padded else active_indices(in_disp, keep_empty=True)
-    if disp_idx is not None:
-        r_d = r_ang[disp_idx]
-        src_d = pv.centre[disp_idx]
-        tgt_d = pv.neighbour[disp_idx]
-        si_d = None if single_species else species[src_d]
-        sj_d = None if single_species else species[tgt_d]
-        r_d_bohr = r_d * _INV_BOHR
-        if smoothing and cuton < cutoff:
-            s_disp, ds_disp = quintic_switch(r_d, cuton, cutoff)
-        else:
-            s_disp = do("ones_like", r_d)
-            ds_disp = do("zeros_like", r_d)
-    else:
-        r_d = do("where", in_disp, r_ang, 1.0)
-        src_d = pv.centre
-        tgt_d = pv.neighbour
-        si_d = None if single_species else pv.gather_i(species)
-        sj_d = None if single_species else pv.gather_j(species)
-        r_d_bohr = r_d * _INV_BOHR
-        if smoothing and cuton < cutoff:
-            s_disp, ds_disp = quintic_switch(r_d, cuton, cutoff)
-        else:
-            s_disp = do("ones_like", r_d)
-            ds_disp = do("zeros_like", r_d)
-        s_disp = do("where", in_disp, s_disp, 0.0)
-        ds_disp = do("where", in_disp, ds_disp, 0.0)
 
     radial, dradial_drb = _radial_damping(
         r_d_bohr,
@@ -581,6 +611,37 @@ def _dftd3_terms(
         return pv, e_atom, forces, virial
 
     vec_d = pv.vectors if disp_idx is None else pv.vectors[disp_idx]
+    if sub_cn_idx is not None:
+        # Fuse 1D coeff_cn into coeff_disp to halve (E, 3) force scatters and
+        # avoid a duplicate virial contraction.
+        coeff_tot = coeff_disp + segment_sum(
+            coeff_cn, sub_cn_idx, int(r_d.shape[0])
+        )
+        g_tot = coeff_tot[:, None] * vec_d
+        if is_half:
+            forces = segment_sum(g_tot, src_d, n_atoms) - segment_sum(
+                g_tot, tgt_d, n_atoms
+            )
+        else:
+            forces = segment_sum(g_tot, src_d, n_atoms)
+        virial = (
+            _pair_virial(vec_d, coeff_tot, src_d, system, half=is_half)
+            if need_stress
+            else None
+        )
+        return pv, e_atom, forces, virial
+
+    if disp_idx is None and cn_idx is None:
+        coeff_tot = coeff_disp + coeff_cn
+        g_tot = coeff_tot[:, None] * vec_d
+        forces = segment_sum(g_tot, src_d, n_atoms)
+        virial = (
+            _pair_virial(vec_d, coeff_tot, src_d, system, half=is_half)
+            if need_stress
+            else None
+        )
+        return pv, e_atom, forces, virial
+
     vec_c = pv.vectors if cn_idx is None else pv.vectors[cn_idx]
     g_disp = coeff_disp[:, None] * vec_d
     g_cn = coeff_cn[:, None] * vec_c

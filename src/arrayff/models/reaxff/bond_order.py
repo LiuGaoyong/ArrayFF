@@ -227,20 +227,25 @@ def bond_state(
     deltap = total_p - atom["valency"][species]
     deltap_boc = total_p - atom["valency_val"][species]
 
-    # Over-coordination correction f1.
+    # Over-coordination correction f1 (stabilized against exp overflow in f32).
     p_boc1, p_boc2 = gp[GP.p_boc1], gp[GP.p_boc2]
     dpi, dpj = deltap[source], deltap[target]
     val_i, val_j = atom["valency"][si], atom["valency"][sj]
-    e1i, e1j = do("exp", -p_boc1 * dpi), do("exp", -p_boc1 * dpj)
+    b_i, b_j = -p_boc1 * dpi, -p_boc1 * dpj
+    b_max = do("maximum", do("maximum", b_i, b_j), 0.0 * b_i)
+    e0 = do("exp", -b_max)
+    e1i_s, e1j_s = do("exp", b_i - b_max), do("exp", b_j - b_max)
     a_i, a_j = -p_boc2 * dpi, -p_boc2 * dpj
     a_max = do("maximum", a_i, a_j)
     e2i_s = do("exp", a_i - a_max)
     e2j_s = do("exp", a_j - a_max)
-    f2 = e1i + e1j
+    f2_s = e1i_s + e1j_s
     f3 = -1.0 / p_boc2 * (a_max + do("log", 0.5 * (e2i_s + e2j_s)))
-    f1 = 0.5 * (
-        (val_i + f2) / (val_i + f2 + f3) + (val_j + f2) / (val_j + f2 + f3)
-    )
+    num_i = e0 * val_i + f2_s
+    num_j = e0 * val_j + f2_s
+    den_i = num_i + e0 * f3
+    den_j = num_j + e0 * f3
+    f1 = 0.5 * (num_i / den_i + num_j / den_j)
     f1 = do("where", pair["ovc"][si, sj] >= 0.001, f1, 1.0)
 
     # 1-3 bond order corrections f4 f5.
@@ -296,7 +301,18 @@ def bond_state(
             "explp1": explp1,
             "kept": (raw_bo, raw_bo_s, raw_bo_pi, raw_bo_pi2),
             "slopes": slopes,
-            "overcoordination": (e1i, e1j, e2i_s, e2j_s, f2, f3),
+            "overcoordination": (
+                e0,
+                e1i_s,
+                e1j_s,
+                e2i_s,
+                e2j_s,
+                num_i,
+                num_j,
+                den_i,
+                den_j,
+                f3,
+            ),
         }
         if keep
         else {}
@@ -344,7 +360,7 @@ def bond_order_backward(
     through ``f1 f4 f5`` to the bond lengths, and returns the derivative by
     every pair-list vector.
     """
-    atom, pair, gp = params["atom"], params["pair"], params["gp"]
+    pair, gp = params["pair"], params["gp"]
     parts = state.parts
     n = system.n_atoms
     source, target = topology.bond_source, topology.bond_target
@@ -376,20 +392,20 @@ def bond_order_backward(
     g_f1 = g_bo * bo_p * f45 + 2.0 * f1 * f45 * pis
     g_f45 = g_bo * bo_p * f1 + f1 * f1 * pis
 
-    # f1 from deltap of both ends (intermediates of the forward pass).
+    # f1 from deltap of both ends (overflow-safe scaled intermediates).
     p_boc1 = gp[GP.p_boc1]
-    val_i, val_j = atom["valency"][si], atom["valency"][sj]
-    e1i, e1j, e2i, e2j, f2, f3 = parts["overcoordination"]
-    den_i, den_j = val_i + f2 + f3, val_j + f2 + f3
-    df1_df2 = 0.5 * (f3 / (den_i * den_i) + f3 / (den_j * den_j))
-    df1_df3 = -0.5 * ((val_i + f2) / (den_i * den_i) + (val_j + f2) / (
-        den_j * den_j
-    ))
+    e0, e1i_s, e1j_s, e2i, e2j, num_i, num_j, den_i, den_j, f3 = parts[
+        "overcoordination"
+    ]
+    inv_den_i2 = 1.0 / (den_i * den_i)
+    inv_den_j2 = 1.0 / (den_j * den_j)
+    df1_df2s = 0.5 * (e0 * f3) * (inv_den_i2 + inv_den_j2)
+    df1_df3 = -0.5 * e0 * (num_i * inv_den_i2 + num_j * inv_den_j2)
     g_f1 = do("where", pair["ovc"][si, sj] >= 0.001, g_f1, 0.0)
-    g_f2, g_f3 = g_f1 * df1_df2, g_f1 * df1_df3
+    g_f2s, g_f3 = g_f1 * df1_df2s, g_f1 * df1_df3
     share = 1.0 / (e2i + e2j)
-    g_dpi = g_f2 * (-p_boc1 * e1i) + g_f3 * e2i * share
-    g_dpj = g_f2 * (-p_boc1 * e1j) + g_f3 * e2j * share
+    g_dpi = g_f2s * (-p_boc1 * e1i_s) + g_f3 * e2i * share
+    g_dpj = g_f2s * (-p_boc1 * e1j_s) + g_f3 * e2j * share
 
     # f4 f5: logistic in p_boc4 BO'^2 - deltap_boc of either end.
     g_f45 = do("where", pair["v13cor"][si, sj] >= 0.001, g_f45, 0.0)

@@ -565,3 +565,13 @@ def test_cli_fetch_list_info_gate_and_mock_download(
         srv.shutdown()
         srv.server_close()
         th.join(timeout=2.0)
+
+
+def test_config_weight_key_override(tmp_path) -> None:
+    data_file = tmp_path / "train.xyz"
+    data_file.write_text("", encoding="utf-8")
+    cfg = build_config(
+        flags={"model.spec": "lj", "data.train": str(data_file)},
+        overrides=["data.weight_key=sample_weight"],
+    )
+    assert cfg["data"]["weight_key"] == "sample_weight"

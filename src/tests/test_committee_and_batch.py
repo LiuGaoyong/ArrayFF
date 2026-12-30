@@ -192,3 +192,76 @@ def test_trainer_in_memory_and_weighted_references(tmp_path):
     ).fit()
     assert summary["epoch"] == 5
     assert np.isfinite(summary["best"])
+
+
+def test_committee_evaluate_batch_averages_charges() -> None:
+    from typing import Any
+
+    from arrayff.models.base import Capabilities, PotentialBase
+
+    class _ChargedDummyPotential(PotentialBase):
+        supports_charges = True
+        capabilities = Capabilities(
+            analytic_forces=True,
+            analytic_stress=False,
+            produces_charges=True,
+            batched=True,
+        )
+
+        def __init__(self, charge_scale: float) -> None:
+            super().__init__(backend="numpy")
+            self.charge_scale = float(charge_scale)
+
+        def evaluate(
+            self,
+            atoms: Atoms,
+            *,
+            properties: tuple[str, ...] = ("energy",),
+            method: str | None = None,
+        ) -> dict[str, Any]:
+            del method
+            n = len(atoms)
+            out: dict[str, Any] = {}
+            if "energy" in properties:
+                out["energy"] = float(self.charge_scale * n)
+            if "forces" in properties:
+                out["forces"] = np.zeros((n, 3), dtype=float)
+            if "charges" in properties:
+                q = np.full(n, self.charge_scale, dtype=float)
+                q[-1] = -float(np.sum(q[:-1])) if n > 1 else 0.0
+                out["charges"] = q
+            return out
+
+        def evaluate_batch(
+            self,
+            atoms_list: Any,
+            *,
+            properties: tuple[str, ...] = ("energy",),
+            method: str | None = None,
+        ) -> dict[str, np.ndarray]:
+            del method
+            frames = [
+                self.evaluate(a, properties=properties) for a in atoms_list
+            ]
+            out: dict[str, np.ndarray] = {}
+            if "energy" in properties:
+                out["energy"] = np.array(
+                    [r["energy"] for r in frames], dtype=float
+                )
+            if "forces" in properties:
+                out["forces"] = np.concatenate(
+                    [r["forces"] for r in frames], axis=0
+                )
+            if "charges" in properties:
+                out["charges"] = np.concatenate(
+                    [r["charges"] for r in frames], axis=0
+                )
+            return out
+
+    comm = CommitteePotential(
+        [_ChargedDummyPotential(0.2), _ChargedDummyPotential(0.6)]
+    )
+    h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    batch = comm.evaluate_batch([h2, h2], properties=("energy", "charges"))
+    assert "charges" in batch
+    np.testing.assert_allclose(batch["charges"], [0.4, -0.4, 0.4, -0.4])

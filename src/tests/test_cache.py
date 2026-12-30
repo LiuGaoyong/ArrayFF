@@ -138,3 +138,30 @@ def test_skin_with_kim_lj_per_pair_cutoff():
     assert LennardJones(skin=0.7).energy(atoms) == pytest.approx(
         reference, rel=1e-12
     )
+
+
+def test_models_clear_cache_keep_compiled() -> None:
+    from arrayff.models import DFTD3, MEAM
+    from arrayff.models.electrostatics import PQEq, QEq
+
+    pqeq = PQEq(preset="universal")
+    pqeq.clear_neighbor_cache()
+    pqeq.clear_cache(keep_compiled=True)
+
+    meam = MEAM("library.meam", "Cu.meam")
+    meam.clear_neighbor_cache()
+    meam.clear_cache(keep_compiled=True)
+
+    qeq = QEq(chi={1: 4.5, 8: 8.7}, J={1: 12.0, 8: 13.0})
+    qeq.clear_cache(keep_compiled=True)
+
+    d3 = DFTD3()
+    d3.clear_cache(keep_compiled=True)
+
+
+def test_dftd3_torch_clear_cache_keep_compiled() -> None:
+    pytest.importorskip("torch")
+    from arrayff.models.dispersion._torch import DFTD3Torch
+
+    d3_t = DFTD3Torch()
+    d3_t.clear_cache(keep_compiled=True)

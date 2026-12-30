@@ -2807,3 +2807,118 @@ def test_shm_structured_dtype_fork_guard_and_ray_release(
     ray_bh.release()
     with pytest.raises(RuntimeError, match="already been released"):
         ray_bh.resolve()
+
+
+def test_shm_mutable_cache_isolation() -> None:
+    from arrayff.parallel import SharedArrayBundle, resolve_shared_arrays
+
+    arr = np.array([1.0, 2.0, 3.0], dtype=float)
+    with SharedArrayBundle({"x": arr}) as bundle:
+        a1, _ = resolve_shared_arrays(bundle.ref, cache=True, readonly=False)
+        a1["x"][:] = -99.0
+        a2, _ = resolve_shared_arrays(bundle.ref, cache=True, readonly=False)
+        np.testing.assert_allclose(a2["x"], [1.0, 2.0, 3.0])
+
+
+def test_dask_mpi_session_pins_only_non_driver_ranks(monkeypatch) -> None:
+    from arrayff.parallel.backends import dask as dask_mod
+
+    calls: list[tuple[str, Any]] = []
+
+    class _FakeClient:
+        def wait_for_workers(self, n: int, timeout: float = 10.0) -> None:
+            del n, timeout
+
+    class _FakeComm:
+        def __init__(self, rank: int, size: int = 4) -> None:
+            self._rank = rank
+            self._size = size
+
+        def Get_size(self) -> int:
+            return self._size
+
+        def Get_rank(self) -> int:
+            return self._rank
+
+    def _run_for_rank(rank: int) -> list[tuple[str, Any]]:
+        calls.clear()
+        monkeypatch.setattr(dask_mod, "_DASK_MPI_CLIENT", None)
+        fake_mpi = types.SimpleNamespace(COMM_WORLD=_FakeComm(rank))
+        fake_dm = types.SimpleNamespace(initialize=lambda **_kw: None)
+        fake_dist = types.SimpleNamespace(Client=_FakeClient)
+        monkeypatch.setattr(
+            dask_mod, "require_dask_mpi", lambda: (fake_dm, fake_dist, fake_mpi)
+        )
+        monkeypatch.setattr(
+            dask_mod,
+            "limit_threads",
+            lambda n, overwrite=True: calls.append(("limit", (n, overwrite))),
+        )
+        monkeypatch.setattr(
+            dask_mod,
+            "mark_worker_process",
+            lambda flag: calls.append(("mark", flag)),
+        )
+        monkeypatch.setattr(dask_mod, "isolate_ase_mpi", lambda: None)
+        sess = dask_mod.DaskMPISession(worker_threads=2)
+        sess.start()
+        return list(calls)
+
+    # Rank 1 (driver) must NOT be throttled or marked as worker.
+    assert _run_for_rank(1) == []
+    # Rank 2 (worker) and Rank 0 (scheduler) MUST be pinned and marked.
+    assert _run_for_rank(2) == [("mark", True), ("limit", (2, True))]
+    assert _run_for_rank(0) == [("mark", True), ("limit", (2, True))]
+
+
+def test_parallel_prefer_mpi_worker_cache_validation_and_tpctl_sync(
+    monkeypatch,
+) -> None:
+    from arrayff.parallel import dispatch as disp_mod
+    from arrayff.parallel import threads as thr_mod
+    from arrayff.parallel.backends.local import _resolve_worker_args_and_cache
+    from arrayff.parallel.protocol import MethodCacheSpec
+
+    # 1. parallel_map forwards prefer_mpi_in_auto to resolve_engine.
+    captured: dict[str, Any] = {}
+
+    def _fake_resolve(backend: str, workers: int, **kw: Any) -> str:
+        del backend, workers
+        captured.update(kw)
+        return "serial"
+
+    monkeypatch.setattr(disp_mod, "resolve_engine", _fake_resolve)
+    out = disp_mod.parallel_map(
+        lambda x: x + 1,
+        [1, 2, 3],
+        backend="auto",
+        workers=2,
+        prefer_mpi_in_auto=True,
+    )
+    assert out == [2, 3, 4]
+    assert captured.get("prefer_mpi_in_auto") is True
+
+    # 2. Worker without WorkerCacheMixin fails fast when cache_specs configured.
+    class _PlainWorker:
+        def compute(self, x: Any) -> Any:
+            return x
+
+    spec = MethodCacheSpec(latest_slots={0: "slot0"})
+    with pytest.raises(TypeError, match="WorkerCacheMixin"):
+        _resolve_worker_args_and_cache(
+            _PlainWorker(),
+            "compute",
+            ("val",),
+            {},
+            {"compute": spec},
+            {0: "k0"},
+        )
+
+    # 3. _APPLIED_TPCTL_BUDGET stays synchronized across thread_limit_context.
+    thr_mod.limit_threads(1)
+    assert thr_mod._APPLIED_TPCTL_BUDGET == 1
+    with thr_mod.thread_limit_context(4):
+        assert thr_mod._APPLIED_TPCTL_BUDGET == 4
+        thr_mod.limit_threads(1)
+        assert thr_mod._APPLIED_TPCTL_BUDGET == 1
+    assert thr_mod._APPLIED_TPCTL_BUDGET is None

@@ -578,3 +578,36 @@ assert res["charges"].shape == (0,)
             assert res["forces"].shape == (0, 3)
             if "stress" in props:
                 assert res["stress"].shape == (3, 3)
+
+
+def test_krylov_unconverged_warns_and_falls_back_to_quadratic_energy() -> None:
+    from arrayff.core.exceptions import AccuracyWarning
+
+    # Singular system (H == 0, chi_H != chi_O) cannot satisfy stationarity:
+    # must warn cleanly and fall back to quadratic energy matching total_energy.
+    bad_qeq = QEq(
+        chi={1: 1.0, 8: 5.0},
+        J={1: 0.0, 8: 0.0},
+        ke=0.0,
+        solver="direct",
+        solver_method="minres",
+        backend="numpy",
+    )
+    two_atoms = Atoms("HO", positions=[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    with pytest.warns(AccuracyWarning, match="did not converge"):
+        res_a = bad_qeq.evaluate(
+            two_atoms, properties=("energy", "charges"), method="analytic"
+        )
+    with pytest.warns(AccuracyWarning, match="did not converge"):
+        res_e = bad_qeq.evaluate(
+            two_atoms, properties=("energy",), method="autodiff"
+        )
+    assert res_a["energy"] == pytest.approx(res_e["energy"], abs=1e-8)
+
+
+def test_qeq_torch_clear_cache_keep_compiled() -> None:
+    pytest.importorskip("torch")
+    from arrayff.models.electrostatics._torch import QEqTorch
+
+    qeq_t = QEqTorch([1, 8], chi={1: 4.5, 8: 8.7}, J={1: 12.0, 8: 13.0})
+    qeq_t.clear_cache(keep_compiled=True)

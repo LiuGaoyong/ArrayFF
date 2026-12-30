@@ -295,22 +295,21 @@ class BatchedDimer:
         """Minimize curvature along ``mode``; return ``(mode, curv, e, f)``."""
         d_r = self.dimer_separation
         n_vec = mode
+        e_base, f_base_list = _eval_batch_or_loop([base.copy()], self.calc)
+        e0 = float(e_base[0])
+        f0 = f_base_list[0]
         curv = np.inf
-        e0 = 0.0
-        f0 = np.zeros_like(mode)
+        rotated = False
         for _ in range(self.max_rotations):
             a_p, a_m = self._endpoint_frames(base, n_vec)
-            energies, forces_list = _eval_batch_or_loop(
-                [base.copy(), a_p, a_m], self.calc
-            )
-            e0 = float(energies[0])
-            f0 = forces_list[0]
-            f_p = forces_list[1]
-            f_m = forces_list[2]
+            _, forces_list = _eval_batch_or_loop([a_p, a_m], self.calc)
+            f_p = forces_list[0]
+            f_m = forces_list[1]
             f_p[~mask] = 0.0
             f_m[~mask] = 0.0
             f_diff = f_p - f_m
             curv = float(-np.sum(f_diff * n_vec) / (2.0 * d_r))
+            rotated = False
             f_rot = f_diff - np.sum(f_diff * n_vec) * n_vec
             rot_norm = float(np.linalg.norm(f_rot))
             if rot_norm <= 1e-12:
@@ -324,7 +323,6 @@ class BatchedDimer:
             _, tf = _eval_batch_or_loop([tp, tm], self.calc)
             tf_diff = tf[0] - tf[1]
             tf_diff[~mask] = 0.0
-            f_rot_trial = tf_diff - np.sum(tf_diff * n_trial) * n_trial
             d_c_0 = float(-np.sum(f_diff * theta_dir) / d_r)
             d_c_1 = float(
                 -np.sum(
@@ -336,18 +334,38 @@ class BatchedDimer:
                 )
                 / d_r
             )
-            del f_rot_trial
-            b1 = 0.5 * (d_c_0 + d_c_1)
-            a1 = (d_c_0 - d_c_1) / (2.0 * d_theta) if abs(d_theta) > 0 else 0.0
-            theta = -0.5 * math.atan2(b1, max(abs(a1), 1e-12))
-            if a1 < 0.0:
-                theta += 0.5 * math.pi
+            sin_2dt = math.sin(2.0 * d_theta)
+            if abs(sin_2dt) < 1e-12:
+                break
+            # Exact Fourier fit C(theta) = C_avg + a cos(2t) + b sin(2t)
+            # from C'(0) = d_c_0 and C'(d_theta) = d_c_1.
+            b_coeff = 0.5 * d_c_0
+            a_coeff = (
+                d_c_0 * math.cos(2.0 * d_theta) - d_c_1
+            ) / (2.0 * sin_2dt)
+            if math.hypot(a_coeff, b_coeff) <= 1e-15:
+                break
+            theta = 0.5 * math.atan2(-b_coeff, -a_coeff)
             theta = float(np.clip(theta, -0.5 * math.pi, 0.5 * math.pi))
             n_vec = _normalize_masked(
                 math.cos(theta) * n_vec + math.sin(theta) * theta_dir, mask
             )
+            curv = float(
+                curv
+                + a_coeff * (math.cos(2.0 * theta) - 1.0)
+                + b_coeff * math.sin(2.0 * theta)
+            )
+            rotated = True
             if abs(theta) < self.rot_angle_tol:
                 break
+        if rotated:
+            a_p, a_m = self._endpoint_frames(base, n_vec)
+            _, forces_list = _eval_batch_or_loop([a_p, a_m], self.calc)
+            f_p = forces_list[0]
+            f_m = forces_list[1]
+            f_p[~mask] = 0.0
+            f_m[~mask] = 0.0
+            curv = float(-np.sum((f_p - f_m) * n_vec) / (2.0 * d_r))
         return n_vec, curv, e0, f0
 
     def run(
@@ -480,46 +498,16 @@ class LanczosSaddleSearch:
         from arrayff.models.base import Potential
 
         pot = getattr(self.calc, "potential", None)
-        return isinstance(pot, Potential) and pot.backend in ("torch", "jax")
-
-    def _hvp_autodiff(
-        self, atoms: Atoms, vec: np.ndarray, mask: np.ndarray
-    ) -> np.ndarray:
-        pot = getattr(self.calc, "potential", None)
-        assert pot is not None
-        v_masked = vec.copy()
-        v_masked[~mask] = 0.0
-        if pot.backend == "torch":
-            import torch
-
-            system, nbrs, params = pot._context(atoms)
-            pos = system.positions.detach().clone().requires_grad_(True)
-            sys_cur = system.replace(positions=pos)
-            energy = pot.total_energy(sys_cur, nbrs, params).sum()
-            grad = torch.autograd.grad(energy, pos, create_graph=True)[0]
-            v_t = torch.as_tensor(v_masked, dtype=pos.dtype, device=pos.device)
-            hv = torch.autograd.grad((grad * v_t).sum(), pos)[0]
-            out = np.asarray(hv.detach().cpu().numpy(), dtype=float)
-            out[~mask] = 0.0
-            return out
-
-        import jax
-        import jax.numpy as jnp
-
-        system, nbrs, params = pot._context(atoms)
-        pos0 = system.positions
-
-        def _grad_fn(p: Any) -> Any:
-            return jax.grad(
-                lambda x: jnp.sum(
-                    pot.total_energy(system.replace(positions=x), nbrs, params)
-                )
-            )(p)
-
-        _, hv = jax.jvp(_grad_fn, (pos0,), (jnp.asarray(v_masked),))
-        out = np.asarray(hv, dtype=float)
-        out[~mask] = 0.0
-        return out
+        if not (isinstance(pot, Potential) and pot.backend in ("torch", "jax")):
+            return False
+        if not bool(
+            getattr(pot.capabilities, "exact_second_derivatives", True)
+        ):
+            return False
+        if getattr(pot, "charge_response", None) == "frozen":
+            return False
+        charge_model = getattr(pot, "charge_model", None)
+        return getattr(charge_model, "response", None) != "frozen"
 
     def _hvp_fd(
         self, atoms: Atoms, vec: np.ndarray, mask: np.ndarray
@@ -538,6 +526,69 @@ class LanczosSaddleSearch:
         hv[~mask] = 0.0
         return hv
 
+    def _make_autodiff_hvp(
+        self, atoms: Atoms, mask: np.ndarray
+    ) -> Callable[[np.ndarray], np.ndarray]:
+        """Build reusable HVP closure once per position across Krylov steps."""
+        from arrayff.core.exceptions import ScopeError
+
+        if not self._can_autodiff_hvp():
+            raise ScopeError(
+                "hvp_method='autodiff' is unavailable for this potential "
+                "(requires a Torch/JAX Potential with exact second "
+                "derivatives; use hvp_method='fd' or charge_response='relaxed')"
+            )
+        pot = getattr(self.calc, "potential", None)
+        assert pot is not None
+        if pot.backend == "torch":
+            import torch
+
+            system, nbrs, params = pot._context(atoms)
+            pos = system.positions.detach().clone().requires_grad_(True)
+            sys_cur = system.replace(positions=pos)
+            energy = pot.total_energy(sys_cur, nbrs, params).sum()
+            grad = torch.autograd.grad(energy, pos, create_graph=True)[0]
+
+            def _hvp_torch(vec: np.ndarray) -> np.ndarray:
+                v_masked = vec.copy()
+                v_masked[~mask] = 0.0
+                v_t = torch.as_tensor(
+                    v_masked, dtype=pos.dtype, device=pos.device
+                )
+                hv = torch.autograd.grad(
+                    (grad * v_t).sum(), pos, retain_graph=True
+                )[0]
+                out = np.asarray(hv.detach().cpu().numpy(), dtype=float)
+                out[~mask] = 0.0
+                return out
+
+            return _hvp_torch
+
+        import jax
+        import jax.numpy as jnp
+
+        system, nbrs, params = pot._context(atoms)
+        pos0 = system.positions
+
+        def _grad_fn(p: Any) -> Any:
+            return jax.grad(
+                lambda x: jnp.sum(
+                    pot.total_energy(system.replace(positions=x), nbrs, params)
+                )
+            )(p)
+
+        _, jvp_fn = jax.linearize(_grad_fn, pos0)
+
+        def _hvp_jax(vec: np.ndarray) -> np.ndarray:
+            v_masked = vec.copy()
+            v_masked[~mask] = 0.0
+            hv = jvp_fn(jnp.asarray(v_masked))
+            out = np.asarray(hv, dtype=float)
+            out[~mask] = 0.0
+            return out
+
+        return _hvp_jax
+
     def min_eigenmode(
         self,
         atoms: Atoms,
@@ -548,7 +599,11 @@ class LanczosSaddleSearch:
         use_ad = self.hvp_method == "autodiff" or (
             self.hvp_method == "auto" and self._can_autodiff_hvp()
         )
-        hvp = self._hvp_autodiff if use_ad else self._hvp_fd
+        hvp_step = (
+            self._make_autodiff_hvp(atoms, mask)
+            if use_ad
+            else (lambda q: self._hvp_fd(atoms, q, mask))
+        )
 
         n_free_dof = int(np.count_nonzero(mask)) * 3
         max_k = min(self.lanczos_steps, max(1, n_free_dof))
@@ -559,7 +614,7 @@ class LanczosSaddleSearch:
 
         for k in range(max_k):
             q_k = q_list[k]
-            w = hvp(atoms, q_k, mask)
+            w = hvp_step(q_k)
             alpha = float(np.sum(q_k * w))
             alphas.append(alpha)
             w = w - alpha * q_k

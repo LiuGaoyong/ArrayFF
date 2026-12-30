@@ -202,6 +202,22 @@ def _hessian_autodiff(
         raise ScopeError(
             "method='autodiff' requires an ArrayFF Potential subclass"
         )
+    if (
+        not bool(
+            getattr(potential.capabilities, "exact_second_derivatives", True)
+        )
+        or getattr(potential, "charge_response", None) == "frozen"
+        or getattr(
+            getattr(potential, "charge_model", None), "response", None
+        )
+        == "frozen"
+    ):
+        raise ScopeError(
+            f"{type(potential).__name__} detaches internal equilibrated "
+            "degrees of freedom (charges/shells), so autodiff second "
+            "derivatives omit implicit response terms; use method='fd' "
+            "or charge_response='relaxed'."
+        )
     idx = np.asarray(active, dtype=int)
     n_dof = 3 * len(idx)
     if potential.backend == "torch":
@@ -413,7 +429,8 @@ def _vibrational_free_energy_ev(
         return float(np.sum(f_harm))
 
     # Grimme (2012) quasi-RRHO damping on entropy for soft modes below thr.
-    u_vib = 0.5 * hv + hv / np.expm1(np.maximum(x, 1e-12))
+    x_pos = np.maximum(x, 1e-12)
+    u_vib = 0.5 * hv + hv * np.exp(-x_pos) / (-np.expm1(-x_pos))
     s_vib = (u_vib - f_harm) / t_k  # eV / K
     # Free-rotor entropy: S_R = kB * (0.5 + 0.5 * ln(8 pi^3 mu' kT / h^2))
     omega_hz = real_f * (units._c * 100.0)
@@ -482,8 +499,16 @@ def harmonic_tst_rate(
     delta_f = float(barrier) + (f_ts - f_r)
     kbt = kB * t_k
     kbt_over_h = (units._k * t_k) / units._hplanck  # s^-1
-    prefactor = g * kbt_over_h * math.exp(-(f_ts - f_r) / kbt)
-    rate = g * kbt_over_h * math.exp(-delta_f / kbt)
+
+    def _safe_exp(arg: float) -> float:
+        if arg > 709.0:
+            return math.inf
+        if arg < -745.0:
+            return 0.0
+        return math.exp(arg)
+
+    prefactor = g * kbt_over_h * _safe_exp(-(f_ts - f_r) / kbt)
+    rate = g * kbt_over_h * _safe_exp(-delta_f / kbt)
     return float(rate), float(prefactor), float(delta_f)
 
 
@@ -617,12 +642,32 @@ def _trajectory_record(container: list[Atoms], object: Dynamics) -> None:
         container.append(target)
     elif isinstance(object, Dynamics):
         if isinstance(object.atoms, (NEB, DyNEB, BaseNEB)):
-            for atoms in object.atoms.images:
+            neb_obj: Any = object.atoms
+            images = neb_obj.images
+            n_img = len(images)
+            neb_energies = getattr(neb_obj, "energies", None)
+            neb_real_forces = getattr(neb_obj, "real_forces", None)
+            has_cached_band = (
+                neb_energies is not None
+                and neb_real_forces is not None
+                and len(neb_energies) == n_img
+                and len(neb_real_forces) == n_img
+            )
+            for idx, atoms in enumerate(images):
                 target = atoms.copy()
-                assert isinstance(atoms.calc, Calculator)
-                target.calc = SPC(
-                    target, **_filter_spc_results(atoms.calc.results)
-                )
+                if has_cached_band and 0 < idx < n_img - 1:
+                    target.calc = SPC(
+                        target,
+                        energy=float(neb_energies[idx]),
+                        forces=np.array(
+                            neb_real_forces[idx], dtype=float, copy=True
+                        ),
+                    )
+                else:
+                    assert isinstance(atoms.calc, Calculator)
+                    target.calc = SPC(
+                        target, **_filter_spc_results(atoms.calc.results)
+                    )
                 container.append(target)
         else:
             target = object.atoms.copy()

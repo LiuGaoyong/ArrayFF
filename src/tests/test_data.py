@@ -255,3 +255,155 @@ def test_remote_fetch_failover_http_range_resume_and_checksum(
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_fetch_potential_checksum_mirror_failover(
+    tmp_path, monkeypatch
+) -> None:
+    import hashlib
+    import http.server
+    import threading
+
+    from arrayff.data import remote as remote_mod
+
+    payload = b"valid-model-payload-1234567890"
+    sha256 = hashlib.sha256(payload).hexdigest()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            body = (
+                b"corrupt-html-error-page" if self.path == "/bad" else payload
+            )
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args) -> None:
+            del format, args
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        entry = remote_mod.RemotePotential(
+            name="MirrorFailover-1.0",
+            kind="deepmd",
+            filename="MirrorFailover-1.0.pt",
+            urls=(f"{base}/bad", f"{base}/good"),
+            cn_urls=(f"{base}/bad", f"{base}/good"),
+            version="1.0",
+            family="MirrorFailover",
+            sha256=sha256,
+            size_bytes=len(payload),
+            license="CC-BY-4.0",
+        )
+        monkeypatch.setattr(
+            remote_mod,
+            "REMOTE_POTENTIALS",
+            (*remote_mod.REMOTE_POTENTIALS, entry),
+        )
+        monkeypatch.setenv("ARRAYFF_CACHE_DIR", str(tmp_path / "cache"))
+        monkeypatch.delenv("ARRAYFF_MODEL_DIRS", raising=False)
+        out = remote_mod.fetch_potential(
+            "MirrorFailover-1.0", retries=1, progress=False
+        )
+        assert out.read_bytes() == payload
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_fetch_potential_resumes_after_interrupted_download(
+    tmp_path, monkeypatch
+) -> None:
+    import hashlib
+    import http.server
+    import threading
+
+    from arrayff.data import remote as remote_mod
+
+    payload = b"resumable-model-payload-" * 20
+    sha256 = hashlib.sha256(payload).hexdigest()
+    split = len(payload) // 2
+    state = {"calls": 0}
+    saw_range: list[str] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            del format, args
+
+        def do_GET(self) -> None:
+            state["calls"] += 1
+            rng = self.headers.get("Range")
+            if rng:
+                saw_range.append(rng)
+                start = int(rng.removeprefix("bytes=").split("-")[0])
+                chunk = payload[start:]
+                self.send_response(206)
+                self.send_header(
+                    "Content-Range",
+                    f"bytes {start}-{len(payload) - 1}/{len(payload)}",
+                )
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if state["calls"] == 1:
+                self.wfile.write(payload[:split])
+                self.wfile.flush()
+                return
+            self.wfile.write(payload)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        entry = remote_mod.RemotePotential(
+            name="ResumeTest-1.0",
+            kind="deepmd",
+            filename="ResumeTest-1.0.pt",
+            urls=(f"http://127.0.0.1:{port}/file",),
+            cn_urls=(f"http://127.0.0.1:{port}/file",),
+            version="1.0",
+            family="ResumeTest",
+            sha256=sha256,
+            size_bytes=len(payload),
+            license="CC-BY-4.0",
+        )
+        monkeypatch.setattr(
+            remote_mod,
+            "REMOTE_POTENTIALS",
+            (*remote_mod.REMOTE_POTENTIALS, entry),
+        )
+        monkeypatch.setenv("ARRAYFF_CACHE_DIR", str(tmp_path / "cache"))
+        monkeypatch.delenv("ARRAYFF_MODEL_DIRS", raising=False)
+
+        with pytest.raises(OSError):
+            remote_mod.fetch_potential(
+                "ResumeTest-1.0", retries=1, progress=False
+            )
+        part = tmp_path / "cache" / "deepmd" / "ResumeTest-1.0.pt.part"
+        assert part.is_file()
+        assert part.read_bytes() == payload[:split]
+
+        out = remote_mod.fetch_potential(
+            "ResumeTest-1.0", retries=1, progress=False
+        )
+        assert out.read_bytes() == payload
+        assert not part.exists()
+        assert any(f"bytes={split}-" in h for h in saw_range)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

@@ -39,6 +39,7 @@ from arrayff.parallel.registry import (
 from arrayff.parallel.threads import (
     _acquire_process_thread_limit,
     _release_process_thread_limit,
+    apply_thread_budget,
     limit_threads,
 )
 
@@ -648,7 +649,13 @@ def _resolve_worker_args_and_cache(
     r_args = tuple(resolve_broadcast(a) for a in args)
     r_kwargs = {k: resolve_broadcast(v) for k, v in kwargs.items()}
     spec = cache_specs.get(method)
-    if spec is not None and cache_keys and isinstance(worker, WorkerCacheMixin):
+    if spec is not None and cache_keys:
+        if not isinstance(worker, WorkerCacheMixin):
+            raise TypeError(
+                f"Worker {type(worker).__name__} must inherit from "
+                f"WorkerCacheMixin when method_cache_specs is configured "
+                f"for method {method!r}."
+            )
         return worker._resolve_cached_call(r_args, r_kwargs, spec, cache_keys)
     return r_args, r_kwargs
 
@@ -1032,6 +1039,7 @@ def _local_pool_worker_main(
         else:
             worker_factory, cache_specs = pickle.loads(init_msg)
         worker = worker_factory(slot)
+        apply_thread_budget(worker_threads)
     except BaseException as exc:
         try:
             conn.send_bytes(
@@ -1194,7 +1202,7 @@ class LocalWorkerPool:
 
     @property
     def inflight_count(self) -> int:
-        return len(self._pending) + len(self._buffered)
+        return len(self._pending) + len(self._buffered) + len(self._ignored)
 
     @property
     def has_idle(self) -> bool:
@@ -1709,7 +1717,9 @@ class LocalWorkerPool:
     ) -> tuple[list[Any], dict[Any, tuple[str, int]]]:
         handles: list[Any] = []
         mapping: dict[Any, tuple[str, int]] = {}
-        active_slots = {s for s, _, _, _ in self._pending.values()}
+        active_slots = {s for s, _, _, _ in self._pending.values()} | {
+            s for s, _, _ in self._ignored.values()
+        }
         for slot in sorted(active_slots):
             conn = self._conns[slot]
             proc = self._procs[slot]
@@ -1861,9 +1871,9 @@ class LocalWorkerPool:
             if take > 0:
                 out.extend(self._buffered[:take])
                 del self._buffered[:take]
-            if len(out) >= limit or not self._pending:
+            if len(out) >= limit or not (self._pending or self._ignored):
                 return out
-        if not self._pending:
+        if not (self._pending or self._ignored):
             return out
 
         sel = self._selector
@@ -1873,9 +1883,10 @@ class LocalWorkerPool:
                 if timeout is None
                 else time.monotonic() + max(0.0, float(timeout))
             )
-            while not out and self._pending:
+            prev_ignored = len(self._ignored)
+            while not out and (self._pending or self._ignored):
                 self._expire_timed_out_tasks(out, limit)
-                if out or not self._pending:
+                if out or not (self._pending or self._ignored):
                     break
                 task_dl = self._next_task_deadline()
                 deadlines = [
@@ -1905,13 +1916,16 @@ class LocalWorkerPool:
                         return out
                     continue
                 self._dispatch_posix_events(events, out, limit)
-            while len(out) < limit and self._pending:
+                if not self._pending and len(self._ignored) < prev_ignored:
+                    break
+            while len(out) < limit and (self._pending or self._ignored):
                 extra = sel.select(timeout=0.0)
                 if not extra:
                     break
                 before = len(out)
+                before_ign = len(self._ignored)
                 self._dispatch_posix_events(extra, out, limit)
-                if len(out) == before:
+                if len(out) == before and len(self._ignored) == before_ign:
                     break
             return out
 
@@ -1928,7 +1942,7 @@ class LocalWorkerPool:
                 break
             kind, slot = mapping[handle]
             self._consume_event(kind, slot, crashed_w, out)
-        while len(out) < limit and self._pending:
+        while len(out) < limit and (self._pending or self._ignored):
             handles2, mapping2 = self._active_wait_handles()
             if not handles2:
                 break
@@ -1936,20 +1950,24 @@ class LocalWorkerPool:
             if not extra_w:
                 break
             before = len(out)
+            before_ign = len(self._ignored)
             crashed_w2: set[int] = set()
             for handle in extra_w:
                 if len(out) >= limit:
                     break
                 kind, slot = mapping2[handle]
                 self._consume_event(kind, slot, crashed_w2, out)
-            if len(out) == before:
+            if len(out) == before and len(self._ignored) == before_ign:
                 break
         return out
 
     def drain(self) -> list[tuple[Any, Any, BaseException | None]]:
         out: list[tuple[Any, Any, BaseException | None]] = []
-        while self._pending or self._buffered:
-            n_rem = max(1, len(self._pending) + len(self._buffered))
+        while self._pending or self._buffered or self._ignored:
+            n_rem = max(
+                1,
+                len(self._pending) + len(self._buffered) + len(self._ignored),
+            )
             out.extend(self.wait_batch(max_returns=n_rem, timeout=None))
         return out
 

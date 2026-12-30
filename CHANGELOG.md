@@ -29,7 +29,28 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 - **Batched NEB, Dimer & Lanczos saddle search (`arrayff.optimize`)**:
   - Added `BatchedNEB`, `BatchedDimer`, `LanczosSaddleSearch`, `compute_vibrations`, and `harmonic_tst_rate`, plus keyword-only `nsteps` metadata on `OptimizationResult` (100% backward-compatible).
 - **Zero-`MPI_Init` auto-MPI detection (`arrayff.parallel`)**:
-  - Added `mpi_world_size_hint()` inspecting standard MPI launcher environment variables (`OMPI_COMM_WORLD_SIZE`, `PMI_SIZE`, `PMIX_SIZE`, `SLURM_NTASKS`, `MV2_COMM_WORLD_SIZE`, `MPI_LOCALNRANKS`) without triggering `MPI_Init()`, and `prefer_mpi_in_auto` in `resolve_engine()` / `get_worker_pool()`.
+  - Added `mpi_world_size_hint()` inspecting standard MPI launcher environment variables (`OMPI_COMM_WORLD_SIZE`, `PMI_SIZE`, `PMIX_SIZE`, `SLURM_NTASKS`, `MV2_COMM_WORLD_SIZE`, `MPI_LOCALNRANKS`) without triggering `MPI_Init()`, and `prefer_mpi_in_auto` in `resolve_engine()` / `get_worker_pool()` / `parallel_map()`.
+- **`Capabilities.exact_second_derivatives` & `clear_cache(keep_compiled=...)`**:
+  - Added `exact_second_derivatives` on `Capabilities` (marked `False` for `PQEq` and frozen-charge `Electrostatics`/`ReaxFF`), `keep_compiled` keyword forwarding on `clear_cache` across `Electrostatics`, `PQEq`, `PQEqTorch`, `DFTD3`, `DFTD3Torch`, and `MEAM`, and `data.weight_key` in CLI default configuration.
+
+### Changed
+- **External model type-map priority (`DeepMD`, `NequIP`)**: Explicit `type_map` / `type_names` / `chemical_symbol_to_type` takes highest priority, followed by model-inferred mappings, with `species` used only as a fallback (dataset `species` no longer overwrites pretrained model type maps); `DeepMDTorch` and `NequIPTorch` now register the underlying network once as `net`.
+- **Grand-canonical `de_broglie` default (`MoleculeInsertDeleteMove`, `GrandCanonical`)**: `MoleculeInsertDeleteMove` now uses the physical thermal de Broglie wavelength unless `GrandCanonical(de_broglie=...)` is explicitly specified (while keeping `1.0` for atomic `InsertDeleteMove`).
+- **Pairwise coincident-atom semantics (`arrayff.models.pairwise`)**: Pairs with `r == 0` inside the cutoff now return `+inf` energy for diverging forms (`GeneralizedLJ`, `Buckingham`, `ZBL`, `PowerRepulsionForm`) and finite `e(0)` (computed on the `(S, S)` grid in the kernel path) for non-diverging forms such as `Morse`, with zero force instead of `0/0` `NaN` forces.
+- **Autodiff second-derivative guards (`arrayff.optimize`)**: `compute_vibrations(..., method="autodiff")` and `LanczosSaddleSearch(..., hvp_method="autodiff")` now raise `ScopeError` on potentials with `exact_second_derivatives=False` (frozen-charge `QEq`/`ReaxFF` and `PQEq`), and `hvp_method="auto"` falls back to finite differences.
+- **Worker-pool error handling & caching contracts (`arrayff.parallel`)**: Configuring `method_cache_specs` for a worker that does not inherit `WorkerCacheMixin` now raises `TypeError` instead of silently skipping caching; `RayWorkerPool` and `RayActorPool` cancel and respawn actors on task timeout.
+- **Resumable downloads (`fetch_potential`)**: Downloads now use per-process/thread `.part.<pid>.<tid>` staging files, fail over across mirrors on checksum mismatch (deleting corrupt files), and hand off incomplete `.part` files to the shared `<filename>.part` path for HTTP `Range` resume on subsequent calls.
+
+### Fixed
+- **Numerical stability & physics invariants**:
+  - Stabilized ReaxFF `f1` over-coordination term against `float32` `exp` overflow in forward and backward passes.
+  - Fixed `BatchedDimer._rotate` to use the exact Fourier curvature fit and guard stationary eigenmodes while evaluating the base frame once per rotation call.
+  - Fixed `BatchedNEB` lazy endpoint initialization and `_trajectory_record` to store cached `energies`/`real_forces` when using a shared calculator.
+  - Fixed `harmonic_tst_rate` and quasi-RRHO vibrational entropy against `expm1`/`exp` overflow at low temperature.
+  - Fixed `MICKDTree` adaptive `k_probe` doubling for dense periodic cells, exact cutoff boundary inclusion (`<=`), and tilted mixed-PBC `_cell_matches_work` checks.
+  - Fixed `adsorbate_strain_energy` to unwrap molecules across periodic boundaries via Prim MST before isolating them, `MoleculeInsertDeleteMove` `z_bounds`/paired-proposal/`FixCartesian` handling, and `ForceBiasMove` triclinic partial-`FixCartesian` wrap teleportation while preserving non-Cartesian constraints in non-Metropolis mode.
+  - Fixed Krylov solvers to warn with `AccuracyWarning` and fall back to quadratic energy evaluation when unconverged, propagated averaged `charges` in `CommitteePotential.evaluate_batch`, and added `PQEq` shell warm-starting with cached core-core neighbor tables and a NumPy pair-kernel fast path.
+  - Fixed `SharedArrayBundle` mutable cache isolation (`readonly=False` returns copies), `LocalWorkerPool`/`MPIWorkerPool` `cancel_pending()` draining and `iter_*_pool` progress checks, `DaskMPISession` thread pinning to skip the driver rank, `DaskWorkerPool` per-task timeout expiry, `MPIWorkerPool` deferred broadcast evictions, and `_APPLIED_TPCTL_BUDGET` synchronization.
 
 ---
 

@@ -82,7 +82,7 @@ def _acquire_process_thread_limit(threads: int) -> None:
     Avoids per-task ``threadpool_limits`` scanning (which costs ~0.5-1.4 ms
     per call) and eliminates concurrent enter/exit races across threads.
     """
-    global _GUARD_LIMITER, _GUARD_ACTIVE_LIMIT
+    global _GUARD_LIMITER, _GUARD_ACTIVE_LIMIT, _APPLIED_TPCTL_BUDGET
     budget = int(threads)
     if budget < 1:
         raise ValueError(f"threads must be >= 1, got {threads}")
@@ -90,11 +90,13 @@ def _acquire_process_thread_limit(threads: int) -> None:
         _GUARD_REFCOUNTS[budget] = _GUARD_REFCOUNTS.get(budget, 0) + 1
         desired = min(_GUARD_REFCOUNTS)
         if _GUARD_ACTIVE_LIMIT == desired:
+            _APPLIED_TPCTL_BUDGET = desired
             return
         try:
             from threadpoolctl import threadpool_limits  # type: ignore[import]
         except ImportError:
             _GUARD_ACTIVE_LIMIT = desired
+            _APPLIED_TPCTL_BUDGET = desired
             return
         if _GUARD_LIMITER is None:
             try:
@@ -102,6 +104,7 @@ def _acquire_process_thread_limit(threads: int) -> None:
             except Exception:
                 _GUARD_LIMITER = None
             _GUARD_ACTIVE_LIMIT = desired
+            _APPLIED_TPCTL_BUDGET = desired
             return
         # Update active limit while preserving the original restore state.
         try:
@@ -109,6 +112,7 @@ def _acquire_process_thread_limit(threads: int) -> None:
         except Exception:
             pass
         _GUARD_ACTIVE_LIMIT = desired
+        _APPLIED_TPCTL_BUDGET = desired
 
 
 def _release_process_thread_limit(threads: int) -> None:
@@ -143,6 +147,7 @@ def _release_process_thread_limit(threads: int) -> None:
             except Exception:
                 pass
             _GUARD_ACTIVE_LIMIT = desired
+            _APPLIED_TPCTL_BUDGET = desired
 
 
 def limit_threads(

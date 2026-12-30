@@ -20,13 +20,17 @@ def predict_batch(
     model: Any, batch: Sequence[Reference], weights: Mapping[str, float]
 ) -> dict[str, Any]:
     want_forces = float(weights.get("forces", 0.0)) > 0.0
-    want_stress = float(weights.get("stress", 0.0)) > 0.0
+    want_stress = float(weights.get("stress", 0.0)) > 0.0 and any(
+        ref.stress is not None for ref in batch
+    )
     if not want_stress:
         return model(
             [ref.atoms for ref in batch], forces=want_forces, stress=False
         )
     periodic_idx = [
-        i for i, ref in enumerate(batch) if ref.atoms.cell.rank == 3
+        i
+        for i, ref in enumerate(batch)
+        if ref.atoms.cell.rank == 3 and bool(ref.atoms.pbc.any())
     ]
     if len(periodic_idx) == len(batch):
         return model(

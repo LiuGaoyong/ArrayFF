@@ -109,8 +109,8 @@ class DFTD3Torch(DFTD3, TorchPotential):
         self._table_cache: dict[tuple[int, ...], dict[str, Any]] = {}
         self._init_placement(dtype, device)
 
-    def clear_cache(self) -> None:
-        super().clear_cache()
+    def clear_cache(self, *, keep_compiled: bool = False) -> None:
+        super().clear_cache(keep_compiled=keep_compiled)
         self._table_cache.clear()
 
     def element_parameters(self, elements: np.ndarray) -> dict[str, Any]:

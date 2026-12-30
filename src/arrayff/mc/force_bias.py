@@ -300,9 +300,29 @@ class ForceBiasMove(Move):
             displacement[fixed_dof] = 0.0
         previous = atoms.positions.copy()
         prev_time = float(getattr(ensemble, "time", 0.0))
-        atoms.set_positions(previous + displacement)
+        trial_pos = previous + displacement
+        only_cartesian = all(
+            isinstance(c, (FixAtoms, FixCartesian)) for c in atoms.constraints
+        )
+        atoms.set_positions(trial_pos, apply_constraint=False)
         if atoms.pbc.any():
             atoms.wrap()
+            if fixed_dof is not None:
+                # Only retain periodic wrapping for atoms whose wrap shift
+                # leaves all of their fixed Cartesian axes invariant; on
+                # triclinic cells a lattice shift can couple into fixed axes
+                # of partial FixCartesian atoms and would teleport them.
+                shift = atoms.positions - trial_pos
+                bad_wrap = np.any(
+                    fixed_dof & (np.abs(shift) > 1e-12), axis=1
+                )
+                if np.any(bad_wrap):
+                    atoms.positions[bad_wrap] = trial_pos[bad_wrap]
+                atoms.positions[fixed_dof] = previous[fixed_dof]
+        if not only_cartesian:
+            target = atoms.positions.copy()
+            atoms.set_positions(previous, apply_constraint=False)
+            atoms.set_positions(target)
             if fixed_dof is not None:
                 atoms.positions[fixed_dof] = previous[fixed_dof]
         self._advance_time(ensemble, atoms, beta, lightest)

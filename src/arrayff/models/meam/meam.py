@@ -960,8 +960,13 @@ class MEAM(Potential[dict[str, Any]]):
             self._triplets_for = nbrs
         return self._extended
 
-    def clear_cache(self) -> None:
-        super().clear_cache()
+    def clear_neighbor_cache(self) -> None:
+        super().clear_neighbor_cache()
+        self._triplets_for = None
+        self._extended = None
+
+    def clear_cache(self, *, keep_compiled: bool = False) -> None:
+        super().clear_cache(keep_compiled=keep_compiled)
         self._triplets_for = None
         self._extended = None
 

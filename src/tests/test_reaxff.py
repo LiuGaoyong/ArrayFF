@@ -856,3 +856,15 @@ def test_reaxff_explicit_jax_enables_x64() -> None:
     assert bool(jax.config.read("jax_enable_x64"))
     e, f = pot.energy_and_forces(atoms)
     assert np.isfinite(e) and np.all(np.isfinite(f))
+
+
+def test_reaxff_float32_finite_energy_and_forces() -> None:
+    # ReaxFF in float32 produces finite energy and forces (no f1/f2 overflow).
+    h2o = Atoms(
+        "OH2",
+        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
+    )
+    reax32 = ReaxFF("ffield.reax.cho", backend="numpy", dtype=np.float32)
+    res = reax32.evaluate(h2o, properties=("energy", "forces"))
+    assert np.isfinite(res["energy"])
+    assert np.all(np.isfinite(res["forces"]))

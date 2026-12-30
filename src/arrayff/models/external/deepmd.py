@@ -255,6 +255,7 @@ def _load_deepmd_torch_module(
                     "model_def_script suitable for DeepMDTorch fine-tuning."
                 )
             model_cfg = dict(model_def)
+            remap_head: str | None = None
             if head is not None and "fitting_net_dict" in model_cfg:
                 fittings = model_cfg["fitting_net_dict"]
                 if head not in fittings:
@@ -264,11 +265,18 @@ def _load_deepmd_torch_module(
                     )
                 model_cfg["fitting_net"] = fittings[head]
                 model_cfg.pop("fitting_net_dict", None)
+                remap_head = str(head)
             net = get_model(model_cfg).to(dev)
             state = ckpt.get("model", ckpt.get("state_dict"))
             if isinstance(state, Mapping):
-                # Strip optional 'Default.' / 'model.' prefixes safely.
+                # Strip optional 'Default.' / 'model.' prefixes safely and
+                # remap multi-task head weights to single-head fitting_net.
                 cleaned = {}
+                head_token = (
+                    f"fitting_net_dict.{remap_head}."
+                    if remap_head is not None
+                    else None
+                )
                 for k, v in state.items():
                     if not hasattr(v, "shape"):
                         continue
@@ -277,6 +285,11 @@ def _load_deepmd_torch_module(
                         if key.startswith(pref):
                             key = key[len(pref) :]
                             break
+                    if head_token is not None:
+                        if head_token in key:
+                            key = key.replace(head_token, "fitting_net.", 1)
+                        elif "fitting_net_dict." in key:
+                            continue
                     cleaned[key] = v
                 net.load_state_dict(cleaned, strict=False)
             tmap = list(model_cfg.get("type_map", type_map))
@@ -342,9 +355,9 @@ class DeepMD(ExternalPotential):
         self._torch_dtype: Any = None
         self._torch_device: Any = None
 
-        explicit_map = _normalize_type_map(
-            species=species, type_map=type_map
-        )
+        explicit_ordering = _normalize_type_map(type_map=type_map)
+        species_fallback = _normalize_type_map(species=species)
+        init_map = explicit_ordering or species_fallback
         if _is_deeppot_like(model):
             self._deeppot = model
             inferred = (
@@ -352,17 +365,23 @@ class DeepMD(ExternalPotential):
                 if callable(getattr(model, "get_type_map", None))
                 else list(getattr(model, "type_map", ()))
             )
-            self.type_map: list[str] = explicit_map or inferred
+            self.type_map: list[str] = (
+                explicit_ordering or inferred or species_fallback
+            )
         elif _is_torch_module(model):
             self._module = model
             inferred = list(getattr(model, "type_map", ()) or ())
-            self.type_map = explicit_map or inferred
+            self.type_map = (
+                explicit_ordering or inferred or species_fallback
+            )
         elif isinstance(model, Mapping):
             net, inferred = _load_deepmd_torch_module(
-                model, head=head, device=device, type_map=explicit_map
+                model, head=head, device=device, type_map=init_map
             )
             self._module = net
-            self.type_map = explicit_map or inferred
+            self.type_map = (
+                explicit_ordering or inferred or species_fallback
+            )
         else:
             resolved = resolve_potential(
                 model,
@@ -374,10 +393,12 @@ class DeepMD(ExternalPotential):
             )
             if resolved.suffix.lower() == ".json":
                 net, inferred = _load_deepmd_torch_module(
-                    resolved, head=head, device=device, type_map=explicit_map
+                    resolved, head=head, device=device, type_map=init_map
                 )
                 self._module = net
-                self.type_map = explicit_map or inferred
+                self.type_map = (
+                    explicit_ordering or inferred or species_fallback
+                )
             else:
                 require("deepmd", extra="deepmd")
                 from deepmd.infer import (  # type: ignore[import-not-found]
@@ -395,7 +416,9 @@ class DeepMD(ExternalPotential):
                     dp_kwargs.pop("auto_batch_size", None)
                     self._deeppot = DeepPot(str(resolved), **dp_kwargs)
                 inferred = list(self._deeppot.get_type_map())
-                self.type_map = explicit_map or inferred
+                self.type_map = (
+                    explicit_ordering or inferred or species_fallback
+                )
 
         if self._module is not None:
             torch = require("torch", extra="torch")
@@ -489,8 +512,10 @@ class DeepMD(ExternalPotential):
     ) -> dict[str, Any]:
         torch = require("torch", extra="torch")
         assert self._module is not None
-        if stress and any(a.cell.rank != 3 for a in structures):
-            raise ValueError("stress requires a fully periodic cell")
+        if stress and any(
+            a.cell.rank != 3 or not bool(a.pbc.any()) for a in structures
+        ):
+            raise ValueError("stress requires a periodic 3D cell")
         coords_np, atypes_np, box_np, fp_np, ap_np = atoms_to_deepmd_inputs(
             structures,
             type_map=self.type_map,
@@ -662,8 +687,8 @@ class DeepMD(ExternalPotential):
         props = tuple(properties)
         want_s = "stress" in props
         want_e = "energies" in props
-        if want_s and atoms.cell.rank != 3:
-            raise ValueError("stress requires a fully periodic cell")
+        if want_s and (atoms.cell.rank != 3 or not bool(atoms.pbc.any())):
+            raise ValueError("stress requires a periodic 3D cell")
         if self._deeppot is not None:
             raw = self._eval_deeppot_group(
                 [atoms], want_energies=want_e, want_stress=want_s
@@ -731,8 +756,10 @@ class DeepMD(ExternalPotential):
         want_f = "forces" in props
         want_s = "stress" in props
         want_ea = "energies" in props
-        if want_s and any(a.cell.rank != 3 for a in structures):
-            raise ValueError("stress requires a fully periodic cell")
+        if want_s and any(
+            a.cell.rank != 3 or not bool(a.pbc.any()) for a in structures
+        ):
+            raise ValueError("stress requires a periodic 3D cell")
 
         groups: dict[tuple[int, bool], list[int]] = {}
         for idx, atoms in enumerate(structures):
@@ -860,6 +887,15 @@ class DeepMDTorch(DeepMD):
             return object.__new__(concrete)
         return object.__new__(cls)
 
+    @property
+    def _module(self) -> Any:
+        return self._modules.get("net")  # type: ignore[attr-defined]
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "_module":
+            name = "net"
+        super().__setattr__(name, value)
+
     def __init__(
         self,
         model: str | pathlib.Path | Mapping[str, Any] | Any,
@@ -880,9 +916,9 @@ class DeepMDTorch(DeepMD):
         torch = require("torch", extra="torch")
         torch.nn.Module.__init__(self)  # type: ignore[arg-type]
 
-        explicit_map = _normalize_type_map(
-            species=species, type_map=type_map
-        )
+        explicit_ordering = _normalize_type_map(type_map=type_map)
+        species_fallback = _normalize_type_map(species=species)
+        init_map = explicit_ordering or species_fallback
         if isinstance(model, torch.nn.Module):
             net = model
             inferred_map = list(getattr(model, "type_map", ()) or ())
@@ -896,7 +932,7 @@ class DeepMDTorch(DeepMD):
                 model,
                 head=head,
                 device=device,
-                type_map=explicit_map,
+                type_map=init_map,
                 freeze_descriptor=freeze_descriptor,
             )
         elif isinstance(model, (str, pathlib.Path)):
@@ -912,7 +948,7 @@ class DeepMDTorch(DeepMD):
                 resolved,
                 head=head,
                 device=device,
-                type_map=explicit_map,
+                type_map=init_map,
                 freeze_descriptor=freeze_descriptor,
             )
         else:
@@ -925,14 +961,13 @@ class DeepMDTorch(DeepMD):
             self,
             net,
             head=head,
-            type_map=explicit_map or inferred_map,
+            type_map=explicit_ordering or inferred_map or species_fallback,
             fparam=fparam,
             aparam=aparam,
             backend="torch",
             dtype=dtype,
             device=device,
         )
-        self.net = self._module
         self.register_buffer(  # type: ignore[attr-defined]
             "_placement",
             torch.zeros(0, dtype=self._torch_dtype),
@@ -964,7 +999,6 @@ class DeepMDTorch(DeepMD):
         frames = list(structures)
         if not frames:
             raise ValueError("DeepMDTorch.forward_batch needs >= 1 structure")
-        self._module = self.net
         create_graph = bool(getattr(self, "training", False))
 
         groups: dict[tuple[int, bool], list[int]] = {}

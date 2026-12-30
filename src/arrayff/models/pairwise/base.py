@@ -145,7 +145,10 @@ class PairwisePotential(Potential[PairParameters]):
             if params.cutoff is None
             else cutoff_grid[first, second]
         )
-        inside = view.valid(do("logical_and", view.r < cutoff, view.r > 0.0))
+        in_cut = view.valid(view.r < cutoff)
+        inside = do("logical_and", in_cut, view.r > 0.0)
+        overlap = do("logical_and", in_cut, view.r <= 0.0)
+        diverges = bool(getattr(form, "diverges_at_zero", False))
         r_safe = do("where", inside, view.r, cutoff)
 
         if with_derivative:
@@ -168,7 +171,16 @@ class PairwisePotential(Potential[PairParameters]):
                 derivative = derivative * switch + value * d_switch
             value = value * switch
         value = do("where", inside, value, 0.0)
+        if diverges:
+            value = do("where", overlap, float("inf"), value)
+        else:
+            ref_grid = next(iter(mixed_grid.values()))
+            e_zero_grid = form.energy(do("zeros_like", ref_grid), mixed_grid)
+            if shift_grid is not None:
+                e_zero_grid = e_zero_grid - shift_grid
+            value = do("where", overlap, e_zero_grid[first, second], value)
         if with_derivative:
+            # Guard r == 0.0 so coincident pairs never produce 0/0 NaN forces.
             derivative = do("where", inside, derivative / r_safe, 0.0)
         return view, value, derivative
 
@@ -214,7 +226,9 @@ class PairwisePotential(Potential[PairParameters]):
             cutoff_val: Any = (
                 cutoff_grid if params.cutoff is None else cutoff_grid[0, 0]
             )
-            inside = (view.r < cutoff_val) & (view.r > 0.0)
+            in_cut = view.r < cutoff_val
+            inside = in_cut & (view.r > 0.0)
+            overlap = in_cut & (view.r <= 0.0)
         else:
             first_all = species[half.source]
             second_all = species[half.target]
@@ -223,11 +237,14 @@ class PairwisePotential(Potential[PairParameters]):
                 if params.cutoff is None
                 else cutoff_grid[first_all, second_all]
             )
-            inside = (view.r < cutoff_all) & (view.r > 0.0)
+            in_cut = view.r < cutoff_all
+            inside = in_cut & (view.r > 0.0)
+            overlap = in_cut & (view.r <= 0.0)
 
         idx = np.flatnonzero(inside)
+        ov_idx = np.flatnonzero(overlap)
         with_derivative = "forces" in want or "stress" in want
-        if idx.size == 0:
+        if idx.size == 0 and ov_idx.size == 0:
             out_empty: dict[str, Any] = {}
             if "energy" in want:
                 out_empty["energy"] = np.zeros((1,), dtype=dtype)
@@ -239,74 +256,139 @@ class PairwisePotential(Potential[PairParameters]):
                 out_empty["stress"] = np.zeros((1, 3, 3), dtype=dtype)
             return out_empty
 
-        r_in = view.r[idx]
-        src_in = half.source[idx]
-        tgt_in = half.target[idx]
-        if single_species:
-            mixed = {name: val[0, 0] for name, val in mixed_grid.items()}
-            cutoff_in: Any = (
-                cutoff_grid if params.cutoff is None else cutoff_grid[0, 0]
-            )
-            shift_in = None if shift_grid is None else shift_grid[0, 0]
-        else:
-            first = first_all[idx]  # type: ignore[possibly-undefined]
-            second = second_all[idx]  # type: ignore[possibly-undefined]
-            mixed = {
-                name: val[first, second] for name, val in mixed_grid.items()
-            }
-            cutoff_in = (
-                cutoff_grid
-                if params.cutoff is None
-                else cutoff_all[idx]  # type: ignore[possibly-undefined]
-            )
-            shift_in = (
-                None if shift_grid is None else shift_grid[first, second]
-            )
-
         form = self.form
-        if with_derivative:
-            if hasattr(form, "energy_and_derivative"):
-                value, derivative = form.energy_and_derivative(r_in, mixed)
+        out: dict[str, Any] = {}
+        energies_acc = (
+            np.zeros(n_atoms, dtype=dtype)
+            if "energies" in want
+            else None
+        )
+        energy_total = 0.0
+
+        if idx.size > 0:
+            r_in = view.r[idx]
+            src_in = half.source[idx]
+            tgt_in = half.target[idx]
+            if single_species:
+                mixed = {name: val[0, 0] for name, val in mixed_grid.items()}
+                cutoff_in: Any = (
+                    cutoff_grid
+                    if params.cutoff is None
+                    else cutoff_grid[0, 0]
+                )
+                shift_in = None if shift_grid is None else shift_grid[0, 0]
+            else:
+                first = first_all[idx]  # type: ignore[possibly-undefined]
+                second = second_all[idx]  # type: ignore[possibly-undefined]
+                mixed = {
+                    name: val[first, second]
+                    for name, val in mixed_grid.items()
+                }
+                cutoff_in = (
+                    cutoff_grid
+                    if params.cutoff is None
+                    else cutoff_all[idx]  # type: ignore[possibly-undefined]
+                )
+                shift_in = (
+                    None if shift_grid is None else shift_grid[first, second]
+                )
+
+            if with_derivative:
+                if hasattr(form, "energy_and_derivative"):
+                    value, derivative = form.energy_and_derivative(r_in, mixed)
+                else:
+                    value = form.energy(r_in, mixed)
+                    derivative = form.d_energy_dr(r_in, mixed)
             else:
                 value = form.energy(r_in, mixed)
-                derivative = form.d_energy_dr(r_in, mixed)
-        else:
-            value = form.energy(r_in, mixed)
-            derivative = None
-        if shift_in is not None:
-            value = value - shift_in
-        if self.smooth:
-            switch, d_switch = quintic_switch(
-                r_in, _SWITCH_START * cutoff_in, cutoff_in
-            )
-            if with_derivative:
-                derivative = derivative * switch + value * d_switch
-            value = value * switch
-
-        out: dict[str, Any] = {}
-        if "energies" in want:
-            half_val = 0.5 * value
-            energies = (
-                np.bincount(src_in, weights=half_val, minlength=n_atoms)
-                + np.bincount(tgt_in, weights=half_val, minlength=n_atoms)
-            ).astype(dtype, copy=False)
-            out["energies"] = energies
-            if "energy" in want:
-                out["energy"] = np.array([energies.sum()], dtype=dtype)
-        elif "energy" in want:
-            out["energy"] = np.array([value.sum()], dtype=dtype)
-
-        if with_derivative:
-            coeff = derivative / r_in
-            vec_in = view.vectors[idx]
-            g = coeff[:, None] * vec_in
-            if "forces" in want:
-                out["forces"] = segment_sum(g, src_in, n_atoms) - segment_sum(
-                    g, tgt_in, n_atoms
+                derivative = None
+            if shift_in is not None:
+                value = value - shift_in
+            if self.smooth:
+                switch, d_switch = quintic_switch(
+                    r_in, _SWITCH_START * cutoff_in, cutoff_in
                 )
+                if with_derivative:
+                    derivative = derivative * switch + value * d_switch
+                value = value * switch
+
+            if energies_acc is not None:
+                half_val = 0.5 * value
+                energies_acc = energies_acc + (
+                    np.bincount(src_in, weights=half_val, minlength=n_atoms)
+                    + np.bincount(tgt_in, weights=half_val, minlength=n_atoms)
+                ).astype(dtype, copy=False)
+            elif "energy" in want:
+                energy_total = float(value.sum())
+
+            if with_derivative:
+                coeff = derivative / r_in
+                vec_in = view.vectors[idx]
+                g = coeff[:, None] * vec_in
+                if "forces" in want:
+                    out["forces"] = segment_sum(
+                        g, src_in, n_atoms
+                    ) - segment_sum(g, tgt_in, n_atoms)
+                if "stress" in want:
+                    virial = (g.T @ vec_in).reshape(1, 3, 3)
+                    out["stress"] = (
+                        virial / graph_volume(system)[:, None, None]
+                    )
+        elif with_derivative:
+            if "forces" in want:
+                out["forces"] = np.zeros((n_atoms, 3), dtype=dtype)
             if "stress" in want:
-                virial = (g.T @ vec_in).reshape(1, 3, 3)
-                out["stress"] = virial / graph_volume(system)[:, None, None]
+                out["stress"] = np.zeros((1, 3, 3), dtype=dtype)
+
+        if ov_idx.size > 0:
+            ov_src = half.source[ov_idx]
+            ov_tgt = half.target[ov_idx]
+            if bool(getattr(form, "diverges_at_zero", False)):
+                if energies_acc is not None:
+                    energies_acc[ov_src] = np.inf
+                    energies_acc[ov_tgt] = np.inf
+                energy_total = float("inf")
+            else:
+                if single_species:
+                    ov_mixed = {
+                        name: val[0, 0] for name, val in mixed_grid.items()
+                    }
+                    ov_shift = None if shift_grid is None else shift_grid[0, 0]
+                else:
+                    ov_f = first_all[ov_idx]  # type: ignore[possibly-undefined]
+                    ov_s = second_all[ov_idx]  # type: ignore[possibly-undefined]
+                    ov_mixed = {
+                        name: val[ov_f, ov_s]
+                        for name, val in mixed_grid.items()
+                    }
+                    ov_shift = (
+                        None if shift_grid is None else shift_grid[ov_f, ov_s]
+                    )
+                ov_val = np.asarray(
+                    form.energy(
+                        np.zeros(ov_idx.size, dtype=dtype), ov_mixed
+                    ),
+                    dtype=dtype,
+                )
+                if ov_shift is not None:
+                    ov_val = ov_val - ov_shift
+                if energies_acc is not None:
+                    hv_ov = 0.5 * ov_val
+                    energies_acc = energies_acc + (
+                        np.bincount(ov_src, weights=hv_ov, minlength=n_atoms)
+                        + np.bincount(ov_tgt, weights=hv_ov, minlength=n_atoms)
+                    ).astype(dtype, copy=False)
+                elif "energy" in want:
+                    energy_total += float(ov_val.sum())
+
+        if energies_acc is not None:
+            out["energies"] = energies_acc
+            if "energy" in want:
+                out["energy"] = np.array(
+                    [float(energies_acc.sum())], dtype=dtype
+                )
+        elif "energy" in want:
+            out["energy"] = np.array([energy_total], dtype=dtype)
         return out
 
     def per_atom_energy(

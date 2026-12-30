@@ -1302,3 +1302,143 @@ def test_swap_magmoms_rigid_body_molecule_gcmc_and_sgc():
     a_bad.set_constraint(FixBondLength(0, 1))
     with pytest.raises(ValueError, match="FixBondLength"):
         NVT(a_bad, Harmonic(), 300.0, moves=[fb], rng=2).run(1)
+
+
+def test_mc_molecule_detailed_balance_guards_and_triclinic_force_bias() -> None:
+    from typing import Any
+
+    from ase.constraints import FixCartesian
+
+    from arrayff.mc import (
+        ForceBiasMove,
+        GrandCanonical,
+        MoleculeInsertDeleteMove,
+        NVT,
+        thermal_de_broglie,
+    )
+    from arrayff.models.base import Capabilities, PotentialBase
+
+    class _Zero(PotentialBase):
+        capabilities = Capabilities(
+            analytic_forces=True, analytic_stress=False
+        )
+
+        def __init__(self) -> None:
+            super().__init__(backend="numpy")
+
+        def evaluate(
+            self,
+            atoms: Atoms,
+            *,
+            properties: tuple[str, ...] = ("energy",),
+            method: str | None = None,
+        ) -> dict[str, Any]:
+            del method
+            out: dict[str, Any] = {}
+            if "energy" in properties:
+                out["energy"] = 0.0
+            if "forces" in properties:
+                out["forces"] = np.zeros((len(atoms), 3), dtype=float)
+            return out
+
+    co = Atoms("CO", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.15]])
+    with pytest.raises(ValueError, match="both be provided"):
+        MoleculeInsertDeleteMove(co, proposal_sampler=lambda a, r: (co, 0.0))
+
+    # Default GrandCanonical leaves de_broglie=1.0 for InsertDeleteMove, while
+    # MoleculeInsertDeleteMove uses physical thermal_de_broglie unless explicit.
+    box = Atoms(cell=[10.0, 10.0, 10.0], pbc=True)
+    mid = MoleculeInsertDeleteMove(co, chemical_potential=-0.2)
+    gcmc_default = GrandCanonical(
+        box, _Zero(), 300.0, -0.2, elements=[6], moves=[mid], rng=0
+    )
+    assert gcmc_default.de_broglie == 1.0
+    assert mid._resolve_lam(gcmc_default) == pytest.approx(
+        thermal_de_broglie(mid.template_mass, 300.0)
+    )
+    gcmc_default.de_broglie = 0.75
+    assert mid._resolve_lam(gcmc_default) == pytest.approx(0.75)
+
+    # z_bounds filters deletion candidates by unwrapped COM and preserves
+    # FixCartesian constraints on remaining atoms.
+    slab = Atoms(
+        "CuCOCO",
+        positions=[
+            [1.0, 1.0, 1.0],
+            [2.0, 2.0, 2.0],
+            [2.0, 2.0, 3.15],
+            [5.0, 5.0, 6.0],
+            [5.0, 5.0, 7.15],
+        ],
+        cell=[10.0, 10.0, 12.0],
+        pbc=[True, True, False],
+    )
+    slab.new_array("mol-id", np.array([0, 1, 1, 2, 2], dtype=np.int64))
+    slab.set_constraint(FixCartesian(0, mask=[True, True, False]))
+    mid_z = MoleculeInsertDeleteMove(
+        co, z_bounds=(5.0, 9.0), chemical_potential=-0.2
+    )
+    groups = mid_z._molecule_groups(slab)
+    assert [gid for gid, _ in groups] == [2]
+    trial = mid_z._delete(slab, np.random.default_rng(0), groups)
+    assert trial is not None
+    assert len(slab) == 3
+    assert any(isinstance(c, FixCartesian) for c in slab.constraints)
+
+    # ForceBiasMove on a triclinic cell with partial FixCartesian must not
+    # teleport the fixed Cartesian axes when the free axis crosses boundary.
+    triclinic = Atoms(
+        "Ar",
+        positions=[[1.0, 1.0, 9.95]],
+        cell=[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [3.0, 0.0, 10.0]],
+        pbc=True,
+    )
+    triclinic.set_constraint(FixCartesian(0, mask=[True, True, False]))
+    fb = ForceBiasMove(delta=0.2, acceptance="metropolis")
+    nvt = NVT(triclinic, _Zero(), 300.0, moves=[fb], rng=1)
+    nvt.run(50)
+    np.testing.assert_allclose(nvt.atoms.positions[0, :2], [1.0, 1.0])
+    assert abs(float(nvt.atoms.positions[0, 2]) - 9.95) < 5.0
+
+
+def test_force_bias_uniform_preserves_non_cartesian_constraints() -> None:
+    from typing import Any
+
+    from ase.constraints import FixBondLengths
+
+    from arrayff.mc import ForceBiasMove, NVT
+    from arrayff.models.base import Capabilities, PotentialBase
+
+    class _Zero(PotentialBase):
+        capabilities = Capabilities(
+            analytic_forces=True, analytic_stress=False
+        )
+
+        def __init__(self) -> None:
+            super().__init__(backend="numpy")
+
+        def evaluate(
+            self,
+            atoms: Atoms,
+            *,
+            properties: tuple[str, ...] = ("energy",),
+            method: str | None = None,
+        ) -> dict[str, Any]:
+            del method
+            out: dict[str, Any] = {}
+            if "energy" in properties:
+                out["energy"] = 0.0
+            if "forces" in properties:
+                out["forces"] = np.zeros((len(atoms), 3), dtype=float)
+            return out
+
+    mol = Atoms("CO", positions=[[0.0, 0.0, 0.0], [1.15, 0.0, 0.0]])
+    d0 = float(np.linalg.norm(mol.positions[1] - mol.positions[0]))
+    mol.set_constraint(FixBondLengths([[0, 1]]))
+    fb = ForceBiasMove(delta=0.2, acceptance="uniform")
+    nvt = NVT(mol, _Zero(), 300.0, moves=[fb], rng=3)
+    nvt.run(20)
+    d_final = float(
+        np.linalg.norm(nvt.atoms.positions[1] - nvt.atoms.positions[0])
+    )
+    assert d_final == pytest.approx(d0, abs=1e-6)

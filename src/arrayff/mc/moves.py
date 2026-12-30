@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atom, Atoms, units
-from ase.constraints import FixAtoms
+from ase.constraints import FixAtoms, FixCartesian
 from ase.data import (
     atomic_masses,
     atomic_numbers,
@@ -59,14 +59,26 @@ def thermal_de_broglie(mass: float, temperature: float) -> float:
     return float(lam_m * 1e10)
 
 
-def _fixed_mask(atoms: Atoms) -> np.ndarray | None:
-    """Boolean mask of atoms pinned by ASE ``FixAtoms`` constraints."""
+def _any_fixed_mask(atoms: Atoms) -> np.ndarray | None:
+    """Boolean mask of atoms pinned by ASE ``FixAtoms`` or ``FixCartesian``."""
     mask: np.ndarray | None = None
     for constraint in atoms.constraints:
         if isinstance(constraint, FixAtoms):
             if mask is None:
                 mask = np.zeros(len(atoms), dtype=bool)
             mask[constraint.get_indices()] = True
+        elif isinstance(constraint, FixCartesian):
+            c_idx = np.asarray(constraint.index, dtype=int).reshape(-1)
+            c_mask = np.asarray(constraint.mask, dtype=bool).reshape(-1, 3)
+            if c_mask.shape[0] == 1 and len(c_idx) > 1:
+                any_fixed = np.full(len(c_idx), bool(np.any(c_mask[0])))
+            else:
+                any_fixed = np.any(c_mask, axis=1)
+            pinned = c_idx[any_fixed]
+            if pinned.size > 0:
+                if mask is None:
+                    mask = np.zeros(len(atoms), dtype=bool)
+                mask[pinned] = True
     return mask
 
 
@@ -152,7 +164,7 @@ class DisplacementMove(Move):
     ) -> Any:
         if len(atoms) == 0:
             return None
-        fixed = _fixed_mask(atoms)
+        fixed = _any_fixed_mask(atoms)
         if fixed is not None:
             free = np.flatnonzero(~fixed)
             if len(free) == 0:
@@ -256,7 +268,7 @@ class SwapMove(Move):
         ] | None = None
 
     def _free_indices(self, atoms: Atoms) -> np.ndarray:
-        fixed = _fixed_mask(atoms)
+        fixed = _any_fixed_mask(atoms)
         if fixed is None:
             return np.arange(len(atoms), dtype=int)
         return np.flatnonzero(~fixed)
@@ -583,7 +595,7 @@ class VolumeMove(Move):
         cell_old = atoms.cell.array.copy()
         pos_old = atoms.positions.copy()
         scale = (volume_new / volume_old) ** (1.0 / 3.0)
-        fixed = _fixed_mask(atoms)
+        fixed = _any_fixed_mask(atoms)
         atoms.set_cell(atoms.cell * scale, scale_atoms=True)
         if fixed is not None:
             atoms.positions[fixed] = pos_old[fixed]
@@ -718,7 +730,7 @@ class InsertDeleteMove(Move):
 
     def _candidates(self, atoms: Atoms, z: int) -> np.ndarray:
         mask = atoms.numbers == z
-        fixed = _fixed_mask(atoms)
+        fixed = _any_fixed_mask(atoms)
         if fixed is not None:
             mask = mask & (~fixed)
         if self.z_bounds is not None:
@@ -762,7 +774,7 @@ class InsertDeleteMove(Move):
         # Count total non-fixed exchangeable species in the cell so min_n/max_n
         # stay invariant under DisplacementMove across z_bounds.
         mask = np.isin(atoms.numbers, self.elements)
-        fixed = _fixed_mask(atoms)
+        fixed = _any_fixed_mask(atoms)
         if fixed is not None:
             mask = mask & (~fixed)
         return int(np.count_nonzero(mask))
@@ -935,15 +947,47 @@ def _random_so3(rng: np.random.Generator) -> np.ndarray:
 def _unwrap_group_positions(
     atoms: Atoms, indices: np.ndarray
 ) -> np.ndarray:
-    """Unwrap molecule positions relative to its first atom under MIC."""
+    """Unwrap molecule positions under MIC via a minimum spanning tree."""
     pos = np.asarray(atoms.positions[indices], dtype=float).copy()
-    if len(pos) <= 1 or not atoms.pbc.any():
+    n = len(pos)
+    if n <= 1 or not atoms.pbc.any():
         return pos
     from arrayff.neighbors._mic import displacements_mic
 
-    anchor = pos[0]
-    deltas = displacements_mic(pos - anchor, atoms.cell.array, atoms.pbc)
-    return anchor + deltas
+    cell = np.asarray(atoms.cell.array, dtype=float)
+    pbc = np.asarray(atoms.pbc, dtype=bool)
+    if n == 2:
+        delta = displacements_mic(pos[1:2] - pos[0:1], cell, pbc)
+        pos[1] = pos[0] + delta[0]
+        return pos
+    unwrapped = np.empty_like(pos)
+    visited = np.zeros(n, dtype=bool)
+    visited[0] = True
+    unwrapped[0] = pos[0]
+    best_dist = np.full(n, np.inf, dtype=float)
+    best_parent = np.zeros(n, dtype=int)
+    best_vec = np.zeros((n, 3), dtype=float)
+    vecs0 = displacements_mic(pos - pos[0], cell, pbc)
+    dists0 = np.linalg.norm(vecs0, axis=1)
+    best_dist[1:] = dists0[1:]
+    best_vec[1:] = vecs0[1:]
+    for _ in range(n - 1):
+        cand = np.where(visited, np.inf, best_dist)
+        nxt = int(np.argmin(cand))
+        visited[nxt] = True
+        unwrapped[nxt] = unwrapped[best_parent[nxt]] + best_vec[nxt]
+        rem = np.flatnonzero(~visited)
+        if rem.size == 0:
+            break
+        v_nxt = displacements_mic(pos[rem] - pos[nxt], cell, pbc)
+        d_nxt = np.linalg.norm(v_nxt, axis=1)
+        better = d_nxt < best_dist[rem]
+        if np.any(better):
+            upd = rem[better]
+            best_dist[upd] = d_nxt[better]
+            best_parent[upd] = nxt
+            best_vec[upd] = v_nxt[better]
+    return unwrapped
 
 
 class RigidBodyMove(Move):
@@ -979,7 +1023,7 @@ class RigidBodyMove(Move):
         self.mol_id_key = str(mol_id_key)
 
     def _active_groups(self, atoms: Atoms) -> list[np.ndarray]:
-        fixed = _fixed_mask(atoms)
+        fixed = _any_fixed_mask(atoms)
         raw: list[np.ndarray] = []
         if self.groups is not None:
             for g in self.groups:
@@ -1097,24 +1141,59 @@ class MoleculeInsertDeleteMove(Move):
             raise ValueError("de_broglie must be positive")
         self.de_broglie = None if de_broglie is None else float(de_broglie)
         self.mol_id_key = str(mol_id_key)
+        if (proposal_sampler is None) != (reverse_log_q is None):
+            raise ValueError(
+                "proposal_sampler and reverse_log_q must both be provided "
+                "or both be None to preserve detailed balance."
+            )
         self.proposal_sampler = proposal_sampler
         self.reverse_log_q = reverse_log_q
+
+    def _validate_z_bounds_cell(
+        self, atoms: Atoms
+    ) -> tuple[np.ndarray, float]:
+        assert self.z_bounds is not None
+        cell = np.asarray(atoms.cell.array, dtype=float)
+        if abs(float(cell[0, 2])) > 1e-12 or abs(float(cell[1, 2])) > 1e-12:
+            raise ValueError(
+                "z_bounds requires cell[0] and cell[1] to lie in the xy plane "
+                "(zero z components)"
+            )
+        area_xy = abs(
+            float(cell[0, 0] * cell[1, 1] - cell[0, 1] * cell[1, 0])
+        )
+        if area_xy <= 0.0:
+            raise ValueError(
+                "z_bounds requires cell[0] and cell[1] to have non-zero "
+                "xy projection area"
+            )
+        dz = self.z_bounds[1] - self.z_bounds[0]
+        if bool(atoms.pbc[2]):
+            lz = abs(float(cell[2, 2]))
+            if lz <= 0.0:
+                raise ValueError(
+                    "z_bounds with pbc[2]=True requires nonzero cell[2, 2]"
+                )
+            if dz > lz + 1e-12:
+                raise ValueError(
+                    "z_bounds span exceeds periodic cell z length"
+                )
+        return cell, area_xy
 
     def _exchange_volume(self, atoms: Atoms) -> float:
         if self.z_bounds is None:
             return float(atoms.get_volume())
-        cell = np.asarray(atoms.cell.array, dtype=float)
-        area_xy = abs(
-            float(cell[0, 0] * cell[1, 1] - cell[0, 1] * cell[1, 0])
-        )
+        _, area_xy = self._validate_z_bounds_cell(atoms)
         return area_xy * (self.z_bounds[1] - self.z_bounds[0])
 
-    def _molecule_groups(self, atoms: Atoms) -> list[tuple[int, np.ndarray]]:
+    def _all_molecule_groups(
+        self, atoms: Atoms
+    ) -> list[tuple[int, np.ndarray]]:
         arr = atoms.arrays.get(self.mol_id_key)
         if arr is None:
             return []
         ids = np.asarray(arr, dtype=int)
-        fixed = _fixed_mask(atoms)
+        fixed = _any_fixed_mask(atoms)
         out: list[tuple[int, np.ndarray]] = []
         for mid in np.unique(ids):
             if int(mid) <= 0:
@@ -1125,6 +1204,73 @@ class MoleculeInsertDeleteMove(Move):
             nums = tuple(int(z) for z in atoms.numbers[idx])
             if nums == self.template_numbers:
                 out.append((int(mid), idx))
+        return out
+
+    def _com_in_exchange_region(
+        self,
+        atoms: Atoms,
+        com: np.ndarray,
+        cell: np.ndarray | None,
+    ) -> bool:
+        pbc = np.asarray(atoms.pbc, dtype=bool)
+        if self.z_bounds is not None:
+            assert cell is not None
+            z_lo, z_hi = self.z_bounds
+            com_eff = com.copy()
+            if bool(pbc[2]):
+                cz = float(cell[2, 2])
+                lz = abs(cz)
+                k = np.floor((com_eff[2] - z_lo) / lz)
+                sign_cz = 1.0 if cz > 0.0 else -1.0
+                com_eff = com_eff - (k * sign_cz) * cell[2]
+            if not (z_lo <= float(com_eff[2]) <= z_hi):
+                return False
+            if not bool(pbc[0]) or not bool(pbc[1]):
+                mat_xy = np.array(
+                    [[cell[0, 0], cell[1, 0]], [cell[0, 1], cell[1, 1]]],
+                    dtype=float,
+                )
+                uv = np.linalg.solve(mat_xy, com_eff[:2])
+                if not bool(pbc[0]) and not (0.0 <= float(uv[0]) < 1.0):
+                    return False
+                if not bool(pbc[1]) and not (0.0 <= float(uv[1]) < 1.0):
+                    return False
+            return True
+        if not bool(pbc.all()):
+            cell_arr = np.asarray(atoms.cell.array, dtype=float)
+            scaled = np.linalg.solve(cell_arr.T, com)
+            for axis in range(3):
+                if not bool(pbc[axis]) and not (
+                    0.0 <= float(scaled[axis]) < 1.0
+                ):
+                    return False
+        return True
+
+    def _molecule_groups(self, atoms: Atoms) -> list[tuple[int, np.ndarray]]:
+        all_groups = self._all_molecule_groups(atoms)
+        if not all_groups:
+            return []
+        need_region = self.z_bounds is not None or not bool(atoms.pbc.all())
+        if not need_region:
+            return all_groups
+        cell = (
+            self._validate_z_bounds_cell(atoms)[0]
+            if self.z_bounds is not None
+            else None
+        )
+        masses_all = np.asarray(atoms.get_masses(), dtype=float)
+        out: list[tuple[int, np.ndarray]] = []
+        for mid, idx in all_groups:
+            unwrapped = _unwrap_group_positions(atoms, idx)
+            m = masses_all[idx]
+            m_sum = float(m.sum())
+            com = (
+                (m[:, None] * unwrapped).sum(axis=0) / m_sum
+                if m_sum > 0.0
+                else unwrapped.mean(axis=0)
+            )
+            if self._com_in_exchange_region(atoms, com, cell):
+                out.append((mid, idx))
         return out
 
     def _next_mol_id(self, atoms: Atoms) -> int:
@@ -1143,13 +1289,14 @@ class MoleculeInsertDeleteMove(Move):
         self, atoms: Atoms, rng: np.random.Generator, ensemble: Any = None
     ) -> Any:
         del ensemble
+        n_total = len(self._all_molecule_groups(atoms))
         groups = self._molecule_groups(atoms)
-        n_mol = len(groups)
+        n_region = len(groups)
         if rng.random() < 0.5:
-            if self.max_n is not None and n_mol >= self.max_n:
+            if self.max_n is not None and n_total >= self.max_n:
                 return None
-            return self._insert(atoms, rng, n_mol)
-        if n_mol <= self.min_n or n_mol == 0:
+            return self._insert(atoms, rng, n_region)
+        if n_total <= self.min_n or n_region == 0:
             return None
         return self._delete(atoms, rng, groups)
 
@@ -1165,6 +1312,13 @@ class MoleculeInsertDeleteMove(Move):
                 return None
             mol, log_q = sampled
             mol = mol.copy()
+            if tuple(int(z) for z in mol.numbers) != self.template_numbers:
+                raise ValueError(
+                    "proposal_sampler returned atomic numbers "
+                    f"{tuple(int(z) for z in mol.numbers)} matching neither "
+                    f"order nor stoichiometry of template "
+                    f"{self.template_numbers}."
+                )
             # Proposal density q(pose) replaces uniform (1 / V):
             # acceptance ratio picks up -log(V * q(pose)) = -log(V) - log_q.
             log_q_extra = -float(np.log(max(volume, 1e-300))) - float(log_q)
@@ -1176,7 +1330,7 @@ class MoleculeInsertDeleteMove(Move):
             if self.z_bounds is None:
                 origin = rng.random(3) @ atoms.cell.array
             else:
-                cell = np.asarray(atoms.cell.array, dtype=float)
+                cell, _ = self._validate_z_bounds_cell(atoms)
                 uv = rng.random(2)
                 xy = uv[0] * cell[0] + uv[1] * cell[1]
                 z_pos = float(rng.uniform(self.z_bounds[0], self.z_bounds[1]))
@@ -1209,7 +1363,7 @@ class MoleculeInsertDeleteMove(Move):
         new_arrays = {k: v[keep] for k, v in atoms.arrays.items()}
         atoms.constraints = []
         atoms.arrays = new_arrays
-        # Re-index FixAtoms constraints if present
+        # Re-index FixAtoms and FixCartesian constraints if present.
         kept_indices = np.flatnonzero(keep)
         old_to_new = {int(o): i for i, o in enumerate(kept_indices)}
         rebuilt_c = []
@@ -1222,6 +1376,31 @@ class MoleculeInsertDeleteMove(Move):
                 ]
                 if new_fix:
                     rebuilt_c.append(FixAtoms(indices=new_fix))
+            elif isinstance(c, FixCartesian):
+                c_idx = np.asarray(c.index, dtype=int).reshape(-1)
+                c_mask = np.asarray(c.mask, dtype=bool)
+                if c_mask.ndim == 1:
+                    new_fc = [
+                        old_to_new[int(i)]
+                        for i in c_idx
+                        if int(i) in old_to_new
+                    ]
+                    if new_fc:
+                        arg: Any = new_fc[0] if len(new_fc) == 1 else new_fc
+                        rebuilt_c.append(
+                            FixCartesian(arg, mask=c_mask.copy())
+                        )
+                else:
+                    for old_i, m_row in zip(
+                        c_idx, c_mask.reshape(-1, 3), strict=True
+                    ):
+                        if int(old_i) in old_to_new:
+                            rebuilt_c.append(
+                                FixCartesian(
+                                    old_to_new[int(old_i)],
+                                    mask=m_row.copy(),
+                                )
+                            )
             else:
                 rebuilt_c.append(c.copy())
         atoms.constraints = rebuilt_c
@@ -1267,7 +1446,8 @@ class MoleculeInsertDeleteMove(Move):
         if self.de_broglie is not None:
             return self.de_broglie
         src = getattr(ensemble, "de_broglie", None)
-        if isinstance(src, (int, float)):
+        explicit = getattr(ensemble, "_de_broglie_explicit", True)
+        if explicit and isinstance(src, (int, float)):
             return float(src)
         return thermal_de_broglie(self.template_mass, ensemble.temperature)
 
@@ -1341,7 +1521,7 @@ class TransmutationMove(Move):
 
     def _eligible(self, atoms: Atoms) -> np.ndarray:
         mask = np.isin(atoms.numbers, self.elements)
-        fixed = _fixed_mask(atoms)
+        fixed = _any_fixed_mask(atoms)
         if fixed is not None:
             mask &= ~fixed
         if self.allowed_indices is not None:

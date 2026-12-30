@@ -47,6 +47,7 @@ class PairForm(abc.ABC):
     name: str = "pair"
     param_names: tuple[str, ...] = ()
     default_mixing: ClassVar[dict[str, str]] = {}
+    diverges_at_zero: ClassVar[bool] = False
 
     def mix(
         self,
@@ -102,6 +103,7 @@ class GeneralizedLJ(PairForm):
     """
 
     param_names = ("r0", "depth")
+    diverges_at_zero: ClassVar[bool] = True
     default_mixing: ClassVar[dict[str, str]] = {
         "r0": "arithmetic",
         "depth": "geometric",
@@ -190,6 +192,7 @@ class Buckingham(PairForm):
 
     name = "buck"
     param_names = ("A", "rho", "C")
+    diverges_at_zero: ClassVar[bool] = True
     default_mixing: ClassVar[dict[str, str]] = {
         "A": "geometric",
         "rho": "arithmetic",
@@ -240,6 +243,7 @@ class ZBL(PairForm):
 
     name = "zbl"
     param_names = ("pref", "inv_a")
+    diverges_at_zero: ClassVar[bool] = True
     default_mixing: ClassVar[dict[str, str]] = {}
 
     def __init__(self, inner: float, outer: float) -> None:
@@ -336,6 +340,7 @@ class PowerRepulsionForm(PairForm):
     """
 
     param_names = ("r0", "strength")
+    diverges_at_zero: ClassVar[bool] = True
     default_mixing: ClassVar[dict[str, str]] = {
         "r0": "arithmetic",
         "strength": "geometric",

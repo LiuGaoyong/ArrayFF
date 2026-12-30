@@ -25,6 +25,7 @@ import hashlib
 import os
 import pathlib
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -678,44 +679,71 @@ def fetch_potential(
             if cand.is_file() and verify_checksum(cand, entry):
                 return cand
 
-    part_path = target_dir / f"{entry.filename}.part"
+    shared_part = target_dir / f"{entry.filename}.part"
+    part_path = (
+        target_dir
+        / f"{entry.filename}.part.{os.getpid()}.{threading.get_ident()}"
+    )
     if force:
+        shared_part.unlink(missing_ok=True)
         part_path.unlink(missing_ok=True)
+    elif shared_part.is_file() and not part_path.is_file():
+        try:
+            os.replace(shared_part, part_path)
+        except OSError:
+            pass
 
     urls = _resolve_urls(entry, mirror=mirror, custom_url=url)
     out_stream = sys.stderr if stream is None else stream
     errors: list[str] = []
-    for candidate_url in urls:
-        try:
-            _download_one_url(
-                candidate_url,
-                part_path,
-                expected_size=entry.size_bytes,
-                retries=retries,
-                timeout=timeout,
-                progress=progress,
-                stream=out_stream,
-                label=entry.name,
-            )
-            if not verify_checksum(part_path, entry):
-                actual = (
-                    _file_digest(part_path, "sha256")
-                    if entry.sha256
-                    else _file_digest(part_path, "md5")
-                )
-                expected = entry.sha256 or entry.md5
+    checksum_errors: list[str] = []
+    def _handoff_part() -> None:
+        if part_path.is_file():
+            try:
+                os.replace(part_path, shared_part)
+            except OSError:
                 part_path.unlink(missing_ok=True)
-                raise ValueError(
-                    f"Checksum mismatch for {entry.filename} from "
-                    f"{candidate_url}: expected {expected}, got {actual}"
-                )
-            os.replace(part_path, final_path)
-            return final_path
-        except ValueError:
-            raise
-        except Exception as exc:
-            errors.append(f"{candidate_url}: {type(exc).__name__}: {exc}")
 
+    try:
+        for candidate_url in urls:
+            try:
+                _download_one_url(
+                    candidate_url,
+                    part_path,
+                    expected_size=entry.size_bytes,
+                    retries=retries,
+                    timeout=timeout,
+                    progress=progress,
+                    stream=out_stream,
+                    label=entry.name,
+                )
+                if not verify_checksum(part_path, entry):
+                    actual = (
+                        _file_digest(part_path, "sha256")
+                        if entry.sha256
+                        else _file_digest(part_path, "md5")
+                    )
+                    expected = entry.sha256 or entry.md5
+                    part_path.unlink(missing_ok=True)
+                    msg = (
+                        f"Checksum mismatch for {entry.filename} from "
+                        f"{candidate_url}: expected {expected}, got {actual}"
+                    )
+                    checksum_errors.append(msg)
+                    errors.append(msg)
+                    continue
+                os.replace(part_path, final_path)
+                return final_path
+            except Exception as exc:
+                errors.append(f"{candidate_url}: {type(exc).__name__}: {exc}")
+    except BaseException:
+        _handoff_part()
+        raise
+
+    _handoff_part()
+
+    if checksum_errors and len(checksum_errors) == len(errors):
+        raise ValueError("; ".join(checksum_errors))
     raise OSError(
         f"Failed to download {entry.name!r} from all mirrors:\n  "
         + "\n  ".join(errors)

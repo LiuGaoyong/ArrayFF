@@ -8,7 +8,10 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from arrayff.core.dispatch import do, segment_sum, to_numpy
+from scipy.special import erf as _scipy_erf
+from scipy.special import erfc as _scipy_erfc
+
+from arrayff.core.dispatch import do, to_numpy
 from arrayff.models.electrostatics.charges.base import per_element
 from arrayff.models.electrostatics.solvers import EwaldSolver
 from arrayff.models.electrostatics.solvers.ewald import _numpy_sym_gram
@@ -17,6 +20,60 @@ from arrayff.neighbors.container import Neighbors
 from arrayff.neighbors.pairs import half_edge_table, pair_view
 
 _SQRT_PI = float(np.sqrt(np.pi))
+_TWO_OVER_SQRT_PI = 2.0 / _SQRT_PI
+
+
+def _np_scatter_add_3d(
+    values: np.ndarray, index: np.ndarray, n: int
+) -> np.ndarray:
+    """Fast pure-NumPy 3-column scatter-add without autoray dispatch."""
+    out = np.empty((n, 3), dtype=np.float64)
+    out[:, 0] = np.bincount(index, weights=values[:, 0], minlength=n)
+    out[:, 1] = np.bincount(index, weights=values[:, 1], minlength=n)
+    out[:, 2] = np.bincount(index, weights=values[:, 2], minlength=n)
+    return out
+
+
+def _pqeq_pair_terms_numpy(
+    r: np.ndarray,
+    si: np.ndarray,
+    sj: np.ndarray,
+    beta_ss: np.ndarray,
+    ewald_alpha: float | None,
+    ewald_cutoff: float | None,
+    *,
+    with_derivative: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Direct NumPy/SciPy PQEq pair kernel avoiding autoray dispatch."""
+    if r.size == 0:
+        empty = np.empty((0,), dtype=np.float64)
+        return empty, (empty if with_derivative else None)
+    beta = beta_ss[si, sj]
+    inv_r = 1.0 / r
+    br = beta * r
+    if ewald_alpha is None:
+        erf_b = _scipy_erf(br)
+        phi = erf_b * inv_r
+        if not with_derivative:
+            return phi, None
+        gauss_b = (_TWO_OVER_SQRT_PI * beta) * np.exp(-(br * br))
+        dphi = (gauss_b - phi) * inv_r
+        return phi, dphi
+    ar = ewald_alpha * r
+    erfc_a = _scipy_erfc(ar)
+    erfc_b = _scipy_erfc(br)
+    val = (erfc_a - erfc_b) * inv_r
+    inside = r <= ewald_cutoff if ewald_cutoff is not None else None
+    if inside is not None and not inside.all():
+        val = np.where(inside, val, 0.0)
+    if not with_derivative:
+        return val, None
+    gauss_a = (_TWO_OVER_SQRT_PI * ewald_alpha) * np.exp(-(ar * ar))
+    gauss_b = (_TWO_OVER_SQRT_PI * beta) * np.exp(-(br * br))
+    dval = ((gauss_b - gauss_a) - (erfc_a - erfc_b) * inv_r) * inv_r
+    if inside is not None and not inside.all():
+        dval = np.where(inside, dval, 0.0)
+    return val, dval
 
 #: Number of ``(s, y)`` pairs kept by the shell L-BFGS.
 _LBFGS_MEMORY = 8
@@ -250,8 +307,22 @@ def build_relax_frame(model: Any, atoms: Atoms) -> dict[str, Any]:
         pairs=None,  # type: ignore[arg-type]
         reciprocal=reciprocal,
     )
+    # Precompute symmetric (S, S) reduced Gaussian exponent matrix once.
+    alpha_el = np.asarray(kparams["alpha"], dtype=np.float64)
+    beta_ss = np.sqrt(
+        (alpha_el[:, None] * alpha_el[None, :])
+        / (alpha_el[:, None] + alpha_el[None, :])
+    )
+    ewald_alpha = (
+        float(reciprocal.alpha) if reciprocal is not None else None
+    )
+    ewald_rc = (
+        getattr(reciprocal, "cutoff", None)
+        if reciprocal is not None
+        else None
+    )
     # Build core-core Coulomb matrix on the N-site atoms (4x fewer edges than
-    # the 2N core+shell table) using canonical half-edges where possible.
+    # the 2N core+shell table) using NeighborCache + canonical half-edges.
     if cutoff is None:
         s_c, t_c = np.triu_indices(n, k=1)
         s_c = s_c.astype(np.int64)
@@ -259,13 +330,13 @@ def build_relax_frame(model: Any, atoms: Atoms) -> dict[str, Any]:
         if s_c.size > 0:
             vecs_c = cores[t_c] - cores[s_c]
             distance = np.sqrt(np.einsum("ij,ij->i", vecs_c, vecs_c))
-            phi, _ = solver.pair_terms(
+            phi, _ = _pqeq_pair_terms_numpy(
                 distance,
                 species[s_c],
                 species[t_c],
-                kernel,
-                kparams,
-                context,
+                beta_ss,
+                ewald_alpha,
+                ewald_rc,
                 with_derivative=False,
             )
             half_m = np.bincount(
@@ -275,7 +346,12 @@ def build_relax_frame(model: Any, atoms: Atoms) -> dict[str, Any]:
         else:
             coulomb = np.zeros((n, n), dtype=float)
     else:
-        core_pairs = NeighborEdgeList.from_ase(atoms, cutoff)
+        core_pairs = model._core_neighbors.get(
+            atoms,
+            float(cutoff),
+            lambda radius: NeighborEdgeList.from_ase(atoms, radius),
+            (solver.name,),
+        )
         half_core = half_edge_table(core_pairs)
         use_half_c = half_core is not None
         c_tbl = half_core if half_core is not None else core_pairs
@@ -292,26 +368,36 @@ def build_relax_frame(model: Any, atoms: Atoms) -> dict[str, Any]:
                     np.column_stack((sx[nz], sy[nz], sz[nz])).astype(float)
                     @ cell
                 )
-            distance = np.sqrt(np.einsum("ij,ij->i", vecs_c, vecs_c))
-            phi, _ = solver.pair_terms(
-                distance,
-                species[s_c],
-                species[t_c],
-                kernel,
-                kparams,
-                context,
-                with_derivative=False,
-            )
-            flat_c = s_c * n + t_c
-            if use_half_c:
-                half_m = np.bincount(
-                    flat_c, weights=phi, minlength=n * n
-                ).reshape(n, n)
-                coulomb = half_m + half_m.T
+            d2_c = np.einsum("ij,ij->i", vecs_c, vecs_c)
+            if model.site_skin > 0.0:
+                keep_c = d2_c <= float(cutoff) ** 2
+                if not keep_c.all():
+                    s_c = s_c[keep_c]
+                    t_c = t_c[keep_c]
+                    d2_c = d2_c[keep_c]
+            if s_c.size > 0:
+                distance = np.sqrt(d2_c)
+                phi, _ = _pqeq_pair_terms_numpy(
+                    distance,
+                    species[s_c],
+                    species[t_c],
+                    beta_ss,
+                    ewald_alpha,
+                    ewald_rc,
+                    with_derivative=False,
+                )
+                flat_c = s_c * n + t_c
+                if use_half_c:
+                    half_m = np.bincount(
+                        flat_c, weights=phi, minlength=n * n
+                    ).reshape(n, n)
+                    coulomb = half_m + half_m.T
+                else:
+                    coulomb = np.bincount(
+                        flat_c, weights=phi, minlength=n * n
+                    ).reshape(n, n)
             else:
-                coulomb = np.bincount(
-                    flat_c, weights=phi, minlength=n * n
-                ).reshape(n, n)
+                coulomb = np.zeros((n, n), dtype=float)
         else:
             coulomb = np.zeros((n, n), dtype=float)
     frame: dict[str, Any] = {
@@ -322,6 +408,9 @@ def build_relax_frame(model: Any, atoms: Atoms) -> dict[str, Any]:
         "kernel": kernel,
         "solver": solver,
         "kparams": kparams,
+        "beta_ss": beta_ss,
+        "ewald_alpha": ewald_alpha,
+        "ewald_rc": ewald_rc,
         "cutoff": cutoff,
         "context": context,
         "cores": cores,
@@ -407,19 +496,37 @@ def shell_pairs(
     atoms = frame["atoms"]
     n = frame["n"]
     cutoff = frame["cutoff"]
+    cur_cell = np.asarray(atoms.cell.array, dtype=float)
+    cur_pbc = np.asarray(atoms.pbc, dtype=bool)
     cache_key = "shell_rows_half" if half else "shell_rows"
+    model_cache: dict[bool, tuple[Any, ...]] | None = getattr(
+        model, "_shell_rows_cache", None
+    )
     rows = frame.get(cache_key)
+    if rows is None and model_cache is not None:
+        cand = model_cache.get(half)
+        if (
+            cand is not None
+            and len(cand) == 9
+            and cand[6] == n
+            and np.array_equal(cand[7], cur_cell)
+            and np.array_equal(cand[8], cur_pbc)
+        ):
+            rows = cand
+            frame[cache_key] = rows
     if (
         rows is not None
         and rows[4] is not None
         and rows[0][1] == model._site_neighbors.version
+        and np.array_equal(rows[7], cur_cell)
+        and np.array_equal(rows[8], cur_pbc)
     ):
         diff = positions - rows[4]
         if (
             len(diff) == 0
             or float(np.einsum("ij,ij->i", diff, diff).max()) <= rows[5]
         ):
-            _, source, target, offset, _, _ = rows
+            _, source, target, offset, _, _, _, _, _ = rows
             vectors = positions[target] - positions[source] + offset
             if cutoff is not None and model.site_skin > 0.0:
                 keep = np.einsum("ij,ij->i", vectors, vectors) <= cutoff**2
@@ -430,7 +537,12 @@ def shell_pairs(
         atoms, positions, cutoff, frame["solver"].name
     )
     tag = (id(pairs), model._site_neighbors.version)
-    if rows is None or rows[0] != tag:
+    if (
+        rows is None
+        or rows[0] != tag
+        or not np.array_equal(rows[7], cur_cell)
+        or not np.array_equal(rows[8], cur_pbc)
+    ):
         source = np.asarray(pairs.source)
         target = np.asarray(pairs.target)
         sx = np.asarray(pairs.shift_x)
@@ -449,10 +561,9 @@ def shell_pairs(
             touch = touch & is_canon
         src_t = source[touch]
         tgt_t = target[touch]
-        cell = np.asarray(atoms.cell.array, dtype=float)
         offset = (
             np.column_stack((sx[touch], sy[touch], sz[touch])).astype(float)
-            @ cell
+            @ cur_cell
         )
         ref_pos = (
             model._site_neighbors._positions
@@ -465,9 +576,21 @@ def shell_pairs(
             0.0, 0.5 * model.site_skin - float(model._site_neighbors._drift)
         )
         limit2 = rem_skin * rem_skin
-        rows = (tag, src_t, tgt_t, offset, ref_pos, limit2)
+        rows = (
+            tag,
+            src_t,
+            tgt_t,
+            offset,
+            ref_pos,
+            limit2,
+            n,
+            cur_cell.copy(),
+            cur_pbc.copy(),
+        )
         frame[cache_key] = rows
-    _, source, target, offset, _, _ = rows
+        if model_cache is not None:
+            model_cache[half] = rows
+    _, source, target, offset, _, _, _, _, _ = rows
     vectors = positions[target] - positions[source] + offset
     if cutoff is not None and model.site_skin > 0.0:
         keep = np.einsum("ij,ij->i", vectors, vectors) <= cutoff**2
@@ -484,21 +607,23 @@ def relax_trial(
     n = frame["n"]
     zeta = frame["zeta"]
     sites = frame["sites"]
-    solver = frame["solver"]
     cores = frame["cores"]
     shells = cores + displacement
     positions = np.vstack([cores, shells])
     source, target, vectors = shell_pairs(model, frame, positions, half=True)
     distance = np.sqrt(np.einsum("ij,ij->i", vectors, vectors))
     if distance.size > 0:
-        phi, dphi = solver.pair_terms(
+        phi, dphi_opt = _pqeq_pair_terms_numpy(
             distance,
             sites[source],
             sites[target],
-            frame["kernel"],
-            frame["kparams"],
-            frame["context"],
+            frame["beta_ss"],
+            frame["ewald_alpha"],
+            frame["ewald_rc"],
+            with_derivative=True,
         )
+        assert dphi_opt is not None
+        dphi = dphi_opt
     else:
         phi = np.empty((0,), dtype=float)
         dphi = np.empty((0,), dtype=float)
@@ -573,7 +698,7 @@ def relax_trial(
             * dphi[mixed]
             / distance[mixed]
         )
-        force -= segment_sum(coeff_m[:, None] * vectors[mixed], t_m, n)
+        force -= _np_scatter_add_3d(coeff_m[:, None] * vectors[mixed], t_m, n)
     if s_ss.size > 0:
         coeff_ss = (
             model.ke
@@ -583,7 +708,9 @@ def relax_trial(
             / distance[pair_ss]
         )
         g_ss = coeff_ss[:, None] * vectors[pair_ss]
-        force += segment_sum(g_ss, s_ss, n) - segment_sum(g_ss, t_ss, n)
+        force += _np_scatter_add_3d(g_ss, s_ss, n) - _np_scatter_add_3d(
+            g_ss, t_ss, n
+        )
     if lattice is not None:
         assert cos_s is not None and sin_s is not None
         assert shell_cos is not None and shell_sin is not None
@@ -621,8 +748,35 @@ def relax_shells(model: Any, atoms: Atoms) -> tuple[np.ndarray, np.ndarray]:
         model.shell_displacements = empty_u.copy()
         model._last_relaxed_energy = 0.0
         return empty_q, empty_u
-    displacement = np.zeros((len(atoms), 3))
     frame = model._relax_frame(atoms)
+    # Warm-start shell offsets from previous converged step when atoms only
+    # moved slightly (same species, cell, PBC and max core drift < 0.5 A).
+    displacement = np.zeros((len(atoms), 3), dtype=float)
+    prev_u = getattr(model, "shell_displacements", None)
+    prev_cores = getattr(model, "_warm_cores", None)
+    prev_nums = getattr(model, "_warm_numbers", None)
+    prev_cell = getattr(model, "_warm_cell", None)
+    prev_pbc = getattr(model, "_warm_pbc", None)
+    cur_nums = np.asarray(atoms.numbers)
+    cur_cell = np.asarray(atoms.cell.array, dtype=float)
+    cur_pbc = np.asarray(atoms.pbc, dtype=bool)
+    if (
+        prev_u is not None
+        and prev_cores is not None
+        and prev_nums is not None
+        and prev_cell is not None
+        and prev_pbc is not None
+        and prev_u.shape == (len(atoms), 3)
+        and prev_cores.shape == frame["cores"].shape
+        and np.array_equal(prev_nums, cur_nums)
+        and np.array_equal(prev_pbc, cur_pbc)
+        and np.allclose(prev_cell, cur_cell, atol=0.2, rtol=0.02)
+        and np.all(np.isfinite(prev_u))
+        and (prev_u.size == 0 or float(np.max(np.abs(prev_u))) < 0.25)
+    ):
+        core_diff = frame["cores"] - prev_cores
+        if float(np.max(np.abs(core_diff))) < 0.5:
+            displacement = prev_u.copy()
     energy, charges, gradient, hessian = model._relax_trial(
         frame, displacement
     )
@@ -705,6 +859,10 @@ def relax_shells(model: Any, atoms: Atoms) -> tuple[np.ndarray, np.ndarray]:
             f"(max |shell gradient| = {np.max(np.abs(gradient)):.3e})"
         )
     model.shell_displacements = displacement.copy()
+    model._warm_cores = frame["cores"].copy()
+    model._warm_numbers = cur_nums.copy()
+    model._warm_cell = cur_cell.copy()
+    model._warm_pbc = cur_pbc.copy()
     model._last_relaxed_energy = float(energy)
     return charges, displacement
 
@@ -730,9 +888,25 @@ def forces_and_stress(
     view = pair_view(system, half_tbl if is_half else nbrs.pairs)
     si = view.gather_i(system.species)
     sj = view.gather_j(system.species)
-    _, dphi = solver.pair_terms(
-        view.r, si, sj, kernel, params, nbrs, with_derivative=True
+    alpha_el = np.asarray(params["alpha"], dtype=np.float64)
+    beta_ss = np.sqrt(
+        (alpha_el[:, None] * alpha_el[None, :])
+        / (alpha_el[:, None] + alpha_el[None, :])
     )
+    recip = nbrs.reciprocal
+    ewald_alpha = float(recip.alpha) if recip is not None else None
+    ewald_rc = getattr(recip, "cutoff", None) if recip is not None else None
+    _, dphi_opt = _pqeq_pair_terms_numpy(
+        np.asarray(view.r, dtype=np.float64),
+        np.asarray(si),
+        np.asarray(sj),
+        beta_ss,
+        ewald_alpha,
+        ewald_rc,
+        with_derivative=True,
+    )
+    assert dphi_opt is not None
+    dphi = dphi_opt
     product = view.gather_i(sites) * view.gather_j(sites)
     coefficient = model.ke * product * dphi / view.r
     lattice_f, lattice_v = solver.lattice_derivatives(
@@ -748,9 +922,9 @@ def forces_and_stress(
     if want_forces:
         if is_half:
             assert g_vec is not None
-            site_f = segment_sum(g_vec, view.centre, 2 * n) - segment_sum(
-                g_vec, view.neighbour, 2 * n
-            )
+            site_f = _np_scatter_add_3d(
+                g_vec, view.centre, 2 * n
+            ) - _np_scatter_add_3d(g_vec, view.neighbour, 2 * n)
         else:
             site_f = np.asarray(to_numpy(view.forces(coefficient)), dtype=float)
         if lattice_f is not None:

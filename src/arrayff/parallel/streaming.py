@@ -472,12 +472,30 @@ def iter_ordered_pool[T](
 
     _refill()
     try:
-        while pending > 0:
+        while pending > 0 or not exhausted:
+            if pending == 0:
+                before_inflight = int(getattr(pool, "inflight_count", 0))
+                if before_inflight <= 0 and not pool.has_idle:
+                    raise RuntimeError(
+                        "Worker pool has no idle capacity and no in-flight "
+                        "tasks to drain."
+                    )
+                drained_ext = pool.wait_batch(max_returns=1, timeout=None)
+                _refill()
+                if pending == 0 and not exhausted and not drained_ext:
+                    after_inflight = int(getattr(pool, "inflight_count", 0))
+                    if after_inflight >= before_inflight and not pool.has_idle:
+                        raise RuntimeError(
+                            "Worker pool made no progress waiting for idle "
+                            "capacity."
+                        )
+                continue
             batch = pool.wait_batch(
                 max_returns=min(max_ret, pending),
                 timeout=None,
             )
             if not batch:
+                _refill()
                 continue
             pending -= len(batch)
             for value, ordinal, exc in batch:
@@ -604,12 +622,30 @@ def iter_unordered_pool[T](
 
     _refill()
     try:
-        while pending > 0:
+        while pending > 0 or not exhausted:
+            if pending == 0:
+                before_inflight = int(getattr(pool, "inflight_count", 0))
+                if before_inflight <= 0 and not pool.has_idle:
+                    raise RuntimeError(
+                        "Worker pool has no idle capacity and no in-flight "
+                        "tasks to drain."
+                    )
+                drained_ext = pool.wait_batch(max_returns=1, timeout=None)
+                _refill()
+                if pending == 0 and not exhausted and not drained_ext:
+                    after_inflight = int(getattr(pool, "inflight_count", 0))
+                    if after_inflight >= before_inflight and not pool.has_idle:
+                        raise RuntimeError(
+                            "Worker pool made no progress waiting for idle "
+                            "capacity."
+                        )
+                continue
             batch = pool.wait_batch(
                 max_returns=min(max_ret, pending),
                 timeout=None,
             )
             if not batch:
+                _refill()
                 continue
             pending -= len(batch)
             for value, ordinal, exc in batch:

@@ -597,9 +597,18 @@ class MICKDTree:
             )
             self._work_cell = work_cell
             self._inv_work = inv_work
-            self._cell_matches_work = bool(
-                np.allclose(work_cell, full, atol=1e-12, rtol=0.0)
+            per_match = bool(
+                np.allclose(
+                    work_cell[periodic], full[periodic], atol=1e-12, rtol=0.0
+                )
             )
+            if per_match and not bool(np.all(periodic)):
+                # Only treat input already wrapped in ``full`` as wrapped in
+                # ``work_cell`` when non-periodic axes are orthogonal to the
+                # periodic plane (so periodic fractional coords coincide).
+                cross = full[~periodic] @ full[periodic].T
+                per_match = bool(np.allclose(cross, 0.0, atol=1e-12, rtol=0.0))
+            self._cell_matches_work = per_match
             self._all_pts = all_pts
             self._orig = orig
         else:
@@ -862,21 +871,32 @@ class MICKDTree:
         assert self._tree is not None
         kd_w = _kd_workers(workers)
         n_tree = len(self._all_pts)
+        # scipy's distance_upper_bound is strict (<); pad by 1e-12 so points
+        # at exact distance == bound are included, then filter <= bound.
+        if self.periodic:
+            q_ub = min(self.cutoff + 1e-9, bound + 1e-12)
+        elif np.isfinite(bound):
+            q_ub = bound + 1e-12
+        else:
+            q_ub = np.inf
 
         if k_int == 1 or not self.periodic or n_tree == self.natoms:
             k_eff = min(k_int, n_tree)
             dists_raw, raw_idx = self._tree.query(
                 q_pts,
                 k=k_eff,
-                distance_upper_bound=bound,
+                distance_upper_bound=q_ub,
                 workers=kd_w,
             )
             dists_arr = np.asarray(dists_raw, dtype=float)
             idx_arr = np.asarray(raw_idx, dtype=np.intp)
             valid = idx_arr < n_tree
+            if np.isfinite(bound):
+                valid &= dists_arr <= bound + 1e-12
             mapped = np.full(idx_arr.shape, -1, dtype=np.intp)
             if np.any(valid):
                 mapped[valid] = self._orig[idx_arr[valid]]
+            dists_arr = np.where(valid, dists_arr, np.inf)
             if k_int > k_eff:
                 d_pad = np.full((m, k_int), np.inf, dtype=float)
                 i_pad = np.full((m, k_int), -1, dtype=np.intp)
@@ -891,34 +911,55 @@ class MICKDTree:
                 return dists_arr[0], mapped[0]
             return dists_arr, mapped
 
-        # Periodic k > 1: deduplicate periodic images of the same original atom.
-        k_probe = min(n_tree, max(k_int * 4, k_int + 8))
-        dists_raw, raw_idx = self._tree.query(
-            q_pts,
-            k=k_probe,
-            distance_upper_bound=bound,
-            workers=kd_w,
-        )
-        dists_2d = np.asarray(dists_raw, dtype=float).reshape(m, k_probe)
-        idx_2d = np.asarray(raw_idx, dtype=np.intp).reshape(m, k_probe)
+        # Periodic k > 1: deduplicate periodic images of the same original atom,
+        # adaptively doubling k_probe for rows that hit duplicate images before
+        # filling k unique owners.
         d_out = np.full((m, k_int), np.inf, dtype=float)
         i_out = np.full((m, k_int), -1, dtype=np.intp)
-        for row in range(m):
-            seen: set[int] = set()
-            filled = 0
-            for col in range(k_probe):
-                ridx = int(idx_2d[row, col])
-                if ridx >= n_tree:
-                    break
-                orig_j = int(self._orig[ridx])
-                if orig_j in seen:
-                    continue
-                seen.add(orig_j)
-                d_out[row, filled] = float(dists_2d[row, col])
-                i_out[row, filled] = orig_j
-                filled += 1
-                if filled == k_int:
-                    break
+        k_probe = min(n_tree, max(k_int * 4, k_int + 8))
+        pending_rows = np.arange(m, dtype=np.intp)
+        while pending_rows.size > 0:
+            dists_raw, raw_idx = self._tree.query(
+                q_pts[pending_rows],
+                k=k_probe,
+                distance_upper_bound=q_ub,
+                workers=kd_w,
+            )
+            dists_2d = np.asarray(dists_raw, dtype=float).reshape(
+                len(pending_rows), k_probe
+            )
+            idx_2d = np.asarray(raw_idx, dtype=np.intp).reshape(
+                len(pending_rows), k_probe
+            )
+            still_incomplete: list[int] = []
+            for local_r, row in enumerate(pending_rows):
+                seen: set[int] = set()
+                filled = 0
+                exhausted = False
+                for col in range(k_probe):
+                    ridx = int(idx_2d[local_r, col])
+                    if ridx >= n_tree:
+                        exhausted = True
+                        break
+                    dist_val = float(dists_2d[local_r, col])
+                    if np.isfinite(bound) and dist_val > bound + 1e-12:
+                        exhausted = True
+                        break
+                    orig_j = int(self._orig[ridx])
+                    if orig_j in seen:
+                        continue
+                    seen.add(orig_j)
+                    d_out[row, filled] = dist_val
+                    i_out[row, filled] = orig_j
+                    filled += 1
+                    if filled == k_int:
+                        break
+                if filled < k_int and not exhausted and k_probe < n_tree:
+                    still_incomplete.append(int(row))
+            if not still_incomplete:
+                break
+            pending_rows = np.asarray(still_incomplete, dtype=np.intp)
+            k_probe = min(n_tree, k_probe * 2)
         if single:
             return d_out[0], i_out[0]
         return d_out, i_out
@@ -990,7 +1031,7 @@ class MICKDTree:
         ub = (
             max_r
             if strict
-            else min(self.cutoff, max_r + 1e-12)
+            else min(self.cutoff + 1e-9, max_r + 1e-12)
             if self.periodic
             else max_r + 1e-12
         )
@@ -1002,7 +1043,7 @@ class MICKDTree:
         within = (
             (raw_idx < n_tree) & (dists < r_vec)
             if strict
-            else (raw_idx < n_tree) & (dists <= r_vec)
+            else (raw_idx < n_tree) & (dists <= r_vec + 1e-12)
         )
         if not np.any(within):
             return False
@@ -1023,7 +1064,9 @@ class MICKDTree:
             r_i = float(r_vec[row])
             if r_i < 0.0 or (strict and r_i <= 0.0):
                 continue
-            cand = self._tree.query_ball_point(q_pts[row], r=r_i)
+            cand = self._tree.query_ball_point(
+                q_pts[row], r=r_i if strict else (r_i + 1e-12)
+            )
             for c_idx in cand:
                 if int(self._orig[c_idx]) in excl:
                     continue

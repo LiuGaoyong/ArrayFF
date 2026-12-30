@@ -736,11 +736,11 @@ class NequIP(ExternalPotential):
         self._has_builtin_forces: bool | None = None
         self._has_builtin_stress: bool | None = None
 
-        explicit_map = _normalize_type_map(
-            species=species,
+        explicit_ordering = _normalize_type_map(
             type_names=type_names,
             chemical_symbol_to_type=chemical_symbol_to_type,
         )
+        species_fallback = _normalize_type_map(species=species)
         native_dtype: Any = None
         if isinstance(model, torch.nn.Module):
             self._module = model
@@ -751,14 +751,14 @@ class NequIP(ExternalPotential):
                 if r_max is not None
                 else (inferred_cut if inferred_cut is not None else 5.0)
             )
-            if explicit_map:
-                self.type_map = explicit_map
-            else:
-                self.type_map = (
-                    _normalize_type_map(type_names=inferred_tn)
-                    if inferred_tn is not None
-                    else {}
-                )
+            inferred_map = (
+                _normalize_type_map(type_names=inferred_tn)
+                if inferred_tn is not None
+                else {}
+            )
+            self.type_map = (
+                explicit_ordering or inferred_map or species_fallback
+            )
         else:
             net, calc, inferred_cut, inferred_map, native_dtype = (
                 _load_nequip_artifact(
@@ -776,7 +776,9 @@ class NequIP(ExternalPotential):
             self._module = net
             self._ase_calc = calc
             self.r_max = float(r_max if r_max is not None else inferred_cut)
-            self.type_map = explicit_map or inferred_map
+            self.type_map = (
+                explicit_ordering or inferred_map or species_fallback
+            )
 
         if isinstance(dtype, torch.dtype):
             self._torch_dtype = dtype
@@ -1266,6 +1268,15 @@ class NequIPTorch(NequIP):
             return object.__new__(concrete)
         return object.__new__(cls)
 
+    @property
+    def _module(self) -> Any:
+        return self._modules.get("net")  # type: ignore[attr-defined]
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "_module":
+            name = "net"
+        super().__setattr__(name, value)
+
     def __init__(
         self,
         model: str | pathlib.Path | Mapping[str, Any] | Any,
@@ -1307,7 +1318,6 @@ class NequIPTorch(NequIP):
                 "NequIPTorch requires a trainable torch.nn.Module or NequIP "
                 "config; compiled ASE-only artifacts cannot be trained directly"
             )
-        self.net = self._module
         self.register_buffer(  # type: ignore[attr-defined]
             "_placement",
             torch.zeros(0, dtype=self._torch_dtype),
@@ -1335,7 +1345,6 @@ class NequIPTorch(NequIP):
         stress: bool = False,
     ) -> dict[str, Any]:
         """Batched differentiable forward pass used by :class:`TorchModel`."""
-        self._module = self.net
         return self._run_module(
             structures,
             forces=forces,
