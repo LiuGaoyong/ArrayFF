@@ -457,3 +457,14 @@ def test_nequip_type_map_priority_and_single_registration() -> None:
     nq_t = NequIPTorch(_StubNequIP(), species=[1, 8])
     assert nq_t.type_map == {8: 0, 1: 1}
     assert list(nq_t.state_dict().keys()) == ["net.w"]
+    # Backward compatibility with pre-0.4.3 checkpoints storing _module.* keys.
+    dt = nq_t.net.w.dtype
+    w_val = torch.tensor([3.0, 2.0], dtype=dt)
+    nq_t.load_state_dict(
+        {"net.w": w_val, "_module.w": torch.tensor([9.0, 9.0], dtype=dt)}
+    )
+    torch.testing.assert_close(nq_t.net.w, w_val)
+    nq_t.load_state_dict({"_module.w": torch.tensor([4.0, 5.0], dtype=dt)})
+    torch.testing.assert_close(
+        nq_t.net.w, torch.tensor([4.0, 5.0], dtype=dt)
+    )

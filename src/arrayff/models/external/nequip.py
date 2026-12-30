@@ -1277,6 +1277,22 @@ class NequIPTorch(NequIP):
             name = "net"
         super().__setattr__(name, value)
 
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        legacy = prefix + "_module."
+        target = prefix + "net."
+        for key in [k for k in state_dict if k.startswith(legacy)]:
+            val = state_dict.pop(key)
+            state_dict.setdefault(target + key[len(legacy) :], val)
+        super()._load_from_state_dict(  # type: ignore[misc]
+            state_dict, prefix, *args, **kwargs
+        )
+
     def __init__(
         self,
         model: str | pathlib.Path | Mapping[str, Any] | Any,

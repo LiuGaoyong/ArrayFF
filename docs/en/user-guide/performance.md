@@ -2,13 +2,15 @@
 
 This page documents single-process force-field inference speeds across system
 sizes (64 to 4,096 atoms), kernel-level optimization highlights, and multi-node
-**Slurm HPC** parallel scaling measured for ArrayFF 0.4.0.
+**Slurm HPC** parallel scaling measured for ArrayFF 0.4.3.
 
-## 1. Inference Speed on Si Supercells (`ms/step`, CPU)
+## 1. Inference Speed on Si Supercells (`ms/step`, 1-Core CPU)
 
-Median CPU wall times (`float64`, Apple M2 CPU, `backend="auto"` → JAX+JIT for
-classical/composite potentials, `torch` for NequIP and compiled
-`NequIP-OAM-*-0.1.nequip.pth` models, `builder="auto"` with `vesin`, 1 warm-up
+Median single-core CPU wall times (Apple M2 CPU, `OMP_NUM_THREADS=1` /
+`torch.set_num_threads(1)`, `TorchModel.to_potential()` `backend="torch"`
+`float64` for trained Si models, compiled `.nequip.pth` for
+`NequIP-OAM-*-0.1`, `.nequip.zip` for `NequIP-OAM-S-0.2`, `DeepMD` +
+`vesin-torch` for `DPA4-Nano-OMat24`, `builder="auto"` with `vesin`, 1 warm-up
 step + `1e-3 Å` atomic jitter) on rattled 64-, 216-, 512-, and 1,000-atom
 diamond-Si supercells (`tutorial/1-Training-Si/benchmark_speed.py`):
 
@@ -16,60 +18,118 @@ diamond-Si supercells (`tutorial/1-Training-Si/benchmark_speed.py`):
 
     | Model | 64 atoms | 216 atoms | 512 atoms | 1,000 atoms |
     | --- | ---: | ---: | ---: | ---: |
-    | `lj` | 0.62 | 1.25 | 2.54 | 4.46 |
-    | `eam` | 0.43 | 0.97 | 1.45 | 2.86 |
-    | `uf2` | 0.46 | 1.09 | 1.98 | 2.92 |
-    | `uf3` | 3.04 | 6.87 | 13.96 | 25.21 |
-    | `uf3+qeq` | 5.43 | 18.53 | 24.65 | 45.33 |
-    | `uf3+qeq+lj` | 6.01 | 19.76 | 27.66 | 49.60 |
-    | `reaxff` | 3.74 | 6.83 | 12.62 | 21.01 |
-    | `nequip` (`layers=2, feat=16`) | 5.22 | 12.53 | 25.71 | 48.29 |
-    | `NequIP-OAM-S-0.1` | 5.67 | 14.27 | 32.10 | 59.48 |
-    | `NequIP-OAM-M-0.1` | 131.31 | 441.11 | 1035.71 | 2041.77 |
-    | `NequIP-OAM-L-0.1` | 577.54 | 1970.54 | 5694.81 | 9545.54 |
+    | `lj` | 0.54 | 1.47 | 3.24 | 7.05 |
+    | `eam` | 0.33 | 0.73 | 1.38 | 2.53 |
+    | `uf2` | 0.42 | 0.93 | 2.02 | 3.87 |
+    | `uf3` | 3.34 | 10.16 | 28.43 | 50.02 |
+    | `uf3+qeq` | 6.61 | 25.53 | 51.90 | 106.35 |
+    | `uf3+qeq+lj` | 7.25 | 26.50 | 54.54 | 114.22 |
+    | `reaxff` | 3.78 | 9.01 | 18.63 | 36.23 |
+    | `nequip` (`layers=2, feat=16`) | 8.08 | 22.94 | 53.05 | 100.46 |
+    | `NequIP-OAM-S-0.1` | 7.91 | 21.83 | 48.14 | 94.30 |
+    | `NequIP-OAM-S-0.2` | 8.24 | 22.39 | 52.49 | 96.03 |
+    | `NequIP-OAM-M-0.1` | 218.90 | 739.65 | 1520.22 | 4170.16 |
+    | `NequIP-OAM-L-0.1` | 872.92 | 3334.11 | 8104.74 | 22223.51 |
+    | `DPA4-Nano-OMat24` | 65.21 | 292.95 | 397.02 | 780.21 |
 
 === "Energy (`energy()`, ms/step)"
 
     | Model | 64 atoms | 216 atoms | 512 atoms | 1,000 atoms |
     | --- | ---: | ---: | ---: | ---: |
-    | `lj` | 0.49 | 1.03 | 2.06 | 3.61 |
-    | `eam` | 0.41 | 0.73 | 1.16 | 2.21 |
-    | `uf2` | 0.39 | 0.91 | 1.50 | 2.24 |
-    | `uf3` | 1.98 | 4.76 | 9.28 | 15.74 |
-    | `uf3+qeq` | 4.35 | 15.05 | 18.09 | 33.10 |
-    | `uf3+qeq+lj` | 4.94 | 16.20 | 20.45 | 36.81 |
-    | `reaxff` | 2.24 | 4.59 | 8.47 | 14.01 |
-    | `nequip` (`layers=2, feat=16`) | 5.41 | 12.57 | 25.63 | 48.41 |
-    | `NequIP-OAM-S-0.1` | 6.09 | 14.33 | 32.12 | 59.70 |
-    | `NequIP-OAM-M-0.1` | 174.90 | 461.82 | 1075.57 | 2026.88 |
-    | `NequIP-OAM-L-0.1` | 774.92 | 1969.52 | 5691.21 | 12597.62 |
+    | `lj` | 0.48 | 1.25 | 2.78 | 5.59 |
+    | `eam` | 0.28 | 0.58 | 1.19 | 2.07 |
+    | `uf2` | 0.34 | 0.72 | 1.57 | 2.97 |
+    | `uf3` | 2.18 | 6.32 | 14.53 | 30.58 |
+    | `uf3+qeq` | 4.97 | 20.56 | 36.68 | 77.99 |
+    | `uf3+qeq+lj` | 5.69 | 21.62 | 39.78 | 83.37 |
+    | `reaxff` | 2.44 | 5.99 | 13.41 | 25.95 |
+    | `nequip` (`layers=2, feat=16`) | 8.23 | 23.04 | 53.12 | 101.92 |
+    | `NequIP-OAM-S-0.1` | 32.94 | 22.58 | 51.94 | 98.57 |
+    | `NequIP-OAM-S-0.2` | 8.53 | 23.41 | 50.84 | 110.33 |
+    | `NequIP-OAM-M-0.1` | 598.11 | 645.31 | 1658.69 | 3324.79 |
+    | `NequIP-OAM-L-0.1` | 1366.51 | 3021.55 | 8682.43 | 20211.39 |
+    | `DPA4-Nano-OMat24` | 55.66 | 172.88 | 446.04 | 802.70 |
 
-## 2. Multi-Thousand-Atom Systems (2,000–4,096 Atoms, NumPy)
+## 2. All 29 Registered Specs: Single-Core Latency & 2/4/8-Core Parallel Efficiency
 
-Eager NumPy `energy_and_forces()` wall times (`float64`, Apple M2 CPU,
-`builder="auto"` with `vesin`, warm Verlet cache):
+`energy_and_forces()` wall times and multi-core parallel efficiency across **all
+29 registered potential specs** on an 8-core Apple M2 CPU (4 Performance +
+4 Efficiency cores, 16 GB unified memory; `builder="auto"` with `vesin` /
+`vesin-torch`, warm Verlet cache `skin=0.5` Å with `1e-4` Å step perturbation;
+27 native/composite specs in `float64` NumPy, 2 foundation MLIPs on CPU
+PyTorch). **1-Core** pins all BLAS/OMP/Torch threadpools to 1 thread
+(`worker_threads=1`); **2-Core**, **4-Core**, and **8-Core** report batch
+speedup $S_P = T_1 / T_P$ and parallel efficiency $\eta_P = S_P / P$ across
+`LocalWorkerPool(size=P, worker_threads=1)` workers:
 
-| System | Atoms | Potential | Warm Time (ms) |
-| --- | ---: | --- | ---: |
-| Diamond Si (8×8×8 cubic) | 4,096 | `Tersoff` (`SiC.tersoff`) | 8.4 |
-| FCC Cu (16×16×16) | 4,096 | `LennardJones` (`rc=6.0 Å`) | 8.4 |
-| FCC Cu (16×16×16) | 4,096 | `EMT` | 11.5 |
-| Diamond Si (8×8×8 cubic) | 4,096 | `StillingerWeber` (`Si.sw`) | 13.4 |
-| Ethanol box (6×6×6) | 1,944 | `ReaxFF` (`ffield.reax.cho`, `auto` CSR-CG) | 15.3 |
-| FCC Cu (16×16×16) | 4,096 | `EAM` (`AlCu.eam.alloy`) | 16.3 |
-| FCC Ni (16×16×8) | 2,048 | `ADP` (`Ni.adp`) | 17.6 |
-| FCC Cu (16×16×8) | 2,048 | `MEAM` (`library.meam` + `Cu.meam`) | 20.2 |
-| Rocksalt NaCl (10×10×10) | 2,000 | `QEq` (`gaussian`, `auto` PME+`minres`, warm) | 20.3 |
-| Rocksalt NaCl (10×10×10) | 2,000 | `Coulomb` (`pme`) | 27.8 |
-| Bilayer graphene (32×16) | 2,048 | `KolmogorovCrespi` (`CC.KC`) | 37.2 |
-| Bilayer graphene (32×16) | 2,048 | `ILP` (`BNCH.ILP`) | 50.4 |
-| BCC Ta (10×10×10 cubic) | 2,000 | `SNAP` (`Ta06A`) | 85.5 |
-| FCC Cu (16×16×8) | 2,048 | `DFTD3` (`pbe`, BJ) | 90.8 |
-| BCC Nb (10×10×10 cubic) | 2,000 | `UF3` (`Nb.uf3`) | 112.4 |
+| System | Atoms | Potential | 1-Core (ms) | 2-Core (2w · eff) | 4-Core (4w · eff) | 8-Core (8w · eff) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| FCC He (16×16×16) | 4,096 | `TabulatedPair` (`table`, `He_He_JW2013`) | 5.70 | 1.91× · 95.6% | 3.15× · 78.7% | 4.37× · 54.6% |
+| FCC Cu (16×16×16) | 4,096 | `LennardJones` (`rc=6.0 Å`) | 8.18 | 1.82× · 91.2% | 2.95× · 73.7% | 2.74× · 34.2% |
+| Diamond Si (8×8×8 cubic) | 4,096 | `Tersoff` (`SiC.tersoff`) | 8.54 | 1.82× · 91.1% | 3.21× · 80.2% | 3.54× · 44.2% |
+| Diamond Si (8×8×8 cubic) | 4,096 | `StillingerWeber` (`Si.sw`) | 8.78 | 1.86× · 92.9% | 3.22× · 80.6% | 3.56× · 44.5% |
+| FCC Cu (16×16×16) | 4,096 | `Morse` (`morse`, `rc=6.0 Å`) | 8.80 | 1.88× · 94.2% | 2.82× · 70.5% | 3.40× · 42.4% |
+| FCC Cu (16×16×16) | 4,096 | `LJ93` (`lj93`, `rc=6.0 Å`) | 9.21 | 1.97× · 98.7% | 3.16× · 79.0% | 3.30× · 41.2% |
+| FCC Cu (16×16×16) | 4,096 | `Buckingham` (`buck`, `rc=6.0 Å`) | 9.24 | 1.84× · 92.2% | 2.87× · 71.7% | 3.23× · 40.4% |
+| FCC Cu (16×16×16) | 4,096 | `PowerRepulsion` (`power_repulsion`) | 9.62 | 1.94× · 96.8% | 3.00× · 74.9% | 3.95× · 49.4% |
+| FCC Cu (16×16×16) | 4,096 | `Mie` (`mie`, `10-5`) | 10.68 | 1.88× · 94.1% | 3.30× · 82.5% | 3.41× · 42.6% |
+| FCC Cu (16×16×16) | 4,096 | `EMT` | 11.46 | 1.77× · 88.7% | 2.96× · 73.9% | 3.58× · 44.8% |
+| FCC Cu (16×16×16) | 4,096 | `ZBL` (`zbl`, `rc=6.0 Å`) | 11.51 | 1.89× · 94.6% | 3.09× · 77.1% | 2.95× · 36.9% |
+| FCC Cu (16×16×16) | 4,096 | `EAM` (`AlCu.eam.alloy`) | 16.23 | 1.82× · 91.0% | 2.95× · 73.8% | 2.89× · 36.1% |
+| Ethanol box (6×6×6) | 1,944 | `ReaxFF` (`ffield.reax.cho`, `auto` CSR-CG) | 16.69 | 1.97× · 98.6% | 3.34× · 83.5% | 4.21× · 52.6% |
+| FCC Ni (16×16×8) | 2,048 | `ADP` (`Ni.adp`) | 17.77 | 1.54× · 77.2% | 1.83× · 45.8% | 1.48× · 18.5% |
+| FCC Cu (16×16×8) | 2,048 | `MEAM` (`library.meam` + `Cu.meam`) | 21.97 | 1.89× · 94.5% | 2.84× · 71.0% | 2.68× · 33.5% |
+| BCC Nb (10×10×10 cubic) | 2,000 | `UF2` (`uf2`, `Nb.uf3`) | 27.22 | 1.56× · 77.9% | 2.28× · 57.0% | 2.26× · 28.2% |
+| Bilayer graphene (32×16) | 2,048 | `KolmogorovCrespi` (`CC.KC`) | 37.52 | 1.78× · 89.0% | 2.51× · 62.8% | 2.46× · 30.8% |
+| Rocksalt NaCl (10×10×10) | 2,000 | `Coulomb` (`pme`) | 39.24 | 1.80× · 89.8% | 2.68× · 67.0% | 3.16× · 39.4% |
+| Bilayer graphene (32×16) | 2,048 | `ILP` (`BNCH.ILP`) | 53.43 | 1.83× · 91.6% | 2.84× · 71.0% | 2.60× · 32.4% |
+| FCC Cu (16×16×8) | 2,048 | `DFTD3` (`pbe`, BJ) | 86.72 | 1.72× · 85.9% | 2.59× · 64.8% | 2.54× · 31.7% |
+| BCC Ta (10×10×10 cubic) | 2,000 | `SNAP` (`Ta06A`) | 92.31 | 1.79× · 89.5% | 2.04× · 50.9% | 1.82× · 22.7% |
+| Zincblende SiC (8×8×8 cubic) | 4,096 | `Vashishta` (`vashishta`, `SiC.vashishta`) | 93.28 | 1.83× · 91.3% | 2.66× · 66.4% | 2.88× · 36.1% |
+| BCC Nb (10×10×10 cubic) | 2,000 | `UF3` (`Nb.uf3`) | 111.49 | 1.81× · 90.4% | 2.93× · 73.1% | 2.76× · 34.5% |
+| Water box (4×4×4) | 192 | `PQEq` (`pqeq`, `universal`)\*\* | 201.51 | 1.66× · 83.0% | 2.32× · 58.1% | 3.56× · 44.5% |
+| BCC W (10×10×10 cubic) | 2,000 | `load_lammps_hybrid` (`hybrid`, `W_He_SNAP`) | 240.92 | 1.56× · 77.9% | 1.62× · 40.5% | 1.41× · 17.6% |
+| FCC Cu (16×16×8) | 2,048 | `NequIP` (`NequIP-OAM-S-0.2`, PyTorch CPU)\* | 359.99 | 1.38× · 69.1%\* | 1.51× · 37.8%\* | 1.73× · 21.7%\* |
+| Rocksalt NaCl (10×10×10) | 2,000 | `QEq` (`gaussian`, `auto` PME+`minres`) | 1,494.55 | 1.72× · 86.0% | 2.60× · 65.1% | 4.27× · 53.4% |
+| Rocksalt NaCl (10×10×10) | 2,000 | `EEM` (`eem`, `auto` PME+`minres`) | 1,609.98 | 1.90× · 95.2% | 2.73× · 68.3% | 4.37× · 54.6% |
+| FCC Cu (16×16×8) | 2,048 | `DeepMD` (`DPA4-Nano-OMat24`, PyTorch CPU)\* | 2,530.09 | 1.03× · 51.6%\* | 1.03× · 25.6%\* | 1.11× · 13.8%\* |
 
-*(Dense periodic ethanol `6×6×6` with `2.5 Å` vacuum runs in 31.3 ms under
-`auto` CSR-CG; a perturbed `1e-4 Å` MD step of 2,000-atom NaCl QEq `auto`
-PME+`minres` with `skin=0.5` runs in 91.1 ms.)*
+- **Why `2w` > `4w` > `8w` efficiency on Apple M2 (`4P + 4E` big.LITTLE)**:
+  Apple M2 pairs 4 high-clocked Performance cores (P-cores) with 4 lower-power
+  Efficiency cores (E-cores) behind a shared 16 GB unified-memory bus, while the
+  single-core baseline $T_1$ executes on a P-core. At **2 cores (`2w`)**, both
+  workers run on P-cores with generous L2 cache and memory bandwidth per core,
+  achieving **77%–99%** parallel efficiency across all 27 classical potentials
+  (typically **89%–99%**). At **4 cores (`4w`)**, all 4 P-cores run
+  concurrently and share P-cluster L2 cache and memory bandwidth, so
+  compute-dense potentials stay at **65%–84%** efficiency while
+  bandwidth-heavy multi-channel spline/bispectrum kernels (`ADP`, `SNAP`,
+  `hybrid`) reflect memory-bus saturation. At **8 cores (`8w`)**, work spans
+  all `4P + 4E` cores: because E-cores deliver ~30%–40% of a P-core's
+  per-thread throughput (lower clock speed, narrower SIMD/execution units,
+  smaller cache), normalizing $\eta_8 = S_8 / 8$ against a single P-core
+  baseline imposes an inherent heterogeneous upper bound
+  ($\eta_8^{\max} \approx (4 + 4 r_{E/P}) / 8 \approx 65\%\text{–}70\%$ before
+  memory contention). Consequently, 8-core efficiency is *necessarily* lower on
+  `4P + 4E` Apple Silicon even when full-chip throughput continues to climb (up
+  to **4.37×** on `TabulatedPair` and `EEM`, **4.27×** on `QEq`, and
+  **4.21×** on `ReaxFF`). On homogeneous server CPUs, `LocalWorkerPool` and
+  `MPIWorkerPool` reach **97%–99.95%** efficiency (see Section 4 below).
+- **\*Foundation MLIP rows (`NequIP-OAM-S-0.2`, 5.4 MiB `float32`;
+  `DPA4-Nano-OMat24`, 1.9 MiB)**: At 2,048 atoms each worker holds 2.5–4.5 GB
+  RSS during force autograd (exceeding 16 GB RAM under 4–8 separate processes),
+  so the 2,048-atom `2-Core`/`4-Core`/`8-Core` columns report single-frame
+  PyTorch intra-op threading (`torch.set_num_threads(2/4/8)`: `260.6 / 238.1 /
+  207.7 ms` for `NequIP-OAM-S-0.2` and `2,453.4 / 2,468.1 / 2,286.4 ms` for
+  `DPA4-Nano-OMat24`). For non-swapping multi-process batches (64-atom FCC Cu,
+  `LocalWorkerPool` with `worker_threads=1`), `NequIP-OAM-S-0.2` runs in
+  `13.5 ms` (`1c`) and scales to `1.76× · 87.9%` (`2w`), `1.50× · 37.6%` (`4w`),
+  and `1.72× · 21.5%` (`8w`), while `DPA4-Nano-OMat24` runs in `76.5 ms` (`1c`)
+  and scales to `1.84× · 92.2%` (`2w`), `2.71× · 67.6%` (`4w`), and
+  `3.32× · 41.5%` (`8w`).
+- **\*\*`PQEq` row**: `PQEq(preset="universal")` solves coupled $2N$-site
+  core–shell L-BFGS + Ewald polarization (`tol=1e-8`) with shell warm-starting
+  on a 192-atom (`4×4×4`) periodic water box (`384` core+shell sites).
 
 ### Additional Single-System & Local MC Micro-Benchmarks (Apple M2 CPU)
 

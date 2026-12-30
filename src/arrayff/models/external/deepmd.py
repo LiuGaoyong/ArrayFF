@@ -18,8 +18,11 @@ with ``pip install arrayff[deepmd]``. Passing an already-constructed
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import pathlib
+import sys
+import types
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar
 
@@ -197,6 +200,22 @@ def _is_torch_module(obj: Any) -> bool:
     return isinstance(obj, torch.nn.Module)
 
 
+def _ensure_deepmd_pt_importable() -> None:
+    """Fall back to pure-PyTorch ops when prebuilt C++ ops lack MPI/ABI."""
+    if "deepmd.pt.cxx_op" in sys.modules:
+        return
+    try:
+        import deepmd.pt.cxx_op  # type: ignore[import-not-found]  # noqa: F401
+    except (
+        importlib.metadata.PackageNotFoundError,
+        OSError,
+        RuntimeError,
+    ):
+        stub = types.ModuleType("deepmd.pt.cxx_op")
+        stub.ENABLE_CUSTOMIZED_OP = False  # type: ignore[attr-defined]
+        sys.modules["deepmd.pt.cxx_op"] = stub
+
+
 def _load_deepmd_torch_module(
     source: str | pathlib.Path | Mapping[str, Any],
     *,
@@ -211,6 +230,7 @@ def _load_deepmd_torch_module(
 
     if isinstance(source, Mapping):
         require("deepmd", extra="deepmd")
+        _ensure_deepmd_pt_importable()
         from deepmd.pt.model.model import (  # type: ignore[import-not-found]
             get_model,
         )
@@ -238,6 +258,7 @@ def _load_deepmd_torch_module(
             tmap = list(getattr(net, "type_map", type_map) or type_map)
         elif isinstance(ckpt, Mapping):
             require("deepmd", extra="deepmd")
+            _ensure_deepmd_pt_importable()
             from deepmd.pt.model.model import (  # type: ignore[import-not-found]
                 get_model,
             )
@@ -401,6 +422,7 @@ class DeepMD(ExternalPotential):
                 )
             else:
                 require("deepmd", extra="deepmd")
+                _ensure_deepmd_pt_importable()
                 from deepmd.infer import (  # type: ignore[import-not-found]
                     DeepPot,
                 )
@@ -895,6 +917,22 @@ class DeepMDTorch(DeepMD):
         if name == "_module":
             name = "net"
         super().__setattr__(name, value)
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
+        legacy = prefix + "_module."
+        target = prefix + "net."
+        for key in [k for k in state_dict if k.startswith(legacy)]:
+            val = state_dict.pop(key)
+            state_dict.setdefault(target + key[len(legacy) :], val)
+        super()._load_from_state_dict(  # type: ignore[misc]
+            state_dict, prefix, *args, **kwargs
+        )
 
     def __init__(
         self,

@@ -31,6 +31,8 @@ import urllib.error
 import urllib.request
 from typing import Any, overload
 
+from arrayff import __version__
+
 __all__ = [
     "REMOTE_POTENTIALS",
     "RemotePotential",
@@ -43,7 +45,9 @@ __all__ = [
 ]
 
 _CHUNK_SIZE = 1 << 18  # 256 KiB
-_USER_AGENT = "ArrayFF/0.4.2 (+https://github.com/LiuGaoyong/ArrayFF)"
+_USER_AGENT = (
+    f"ArrayFF/{__version__} (+https://github.com/LiuGaoyong/ArrayFF)"
+)
 
 
 @dc.dataclass(frozen=True)

@@ -368,25 +368,85 @@ See [Parallel & HPC Engine](https://liugaoyong.github.io/ArrayFF/user-guide/para
 
 ## Performance Highlights
 
-Eager NumPy `energy_and_forces()` wall times on multi-thousand-atom systems
-(float64, Apple M2 CPU, `builder="auto"` with `vesin`, warm Verlet cache):
+`energy_and_forces()` wall times and multi-core parallel efficiency across **all
+29 registered potential specs** on an 8-core Apple M2 CPU (4 Performance +
+4 Efficiency cores, 16 GB unified memory; `builder="auto"` with `vesin` /
+`vesin-torch`, warm Verlet cache `skin=0.5` Å with `1e-4` Å step perturbation;
+27 native/composite specs in `float64` NumPy, 2 foundation MLIPs on CPU
+PyTorch). **1-Core** pins all BLAS/OMP/Torch threadpools to 1 thread
+(`worker_threads=1`); **2-Core**, **4-Core**, and **8-Core** report batch
+speedup $S_P = T_1 / T_P$ and parallel efficiency $\eta_P = S_P / P$ across
+`LocalWorkerPool(size=P, worker_threads=1)` workers:
 
-| System | Atoms | Potential | Warm Time (ms) |
-| --- | ---: | --- | ---: |
-| Diamond Si (8×8×8 cubic) | 4,096 | `Tersoff` (`SiC.tersoff`) | 8.4 |
-| FCC Cu (16×16×16) | 4,096 | `LennardJones` (`rc=6.0 Å`) | 8.4 |
-| FCC Cu (16×16×16) | 4,096 | `EMT` | 11.5 |
-| Diamond Si (8×8×8 cubic) | 4,096 | `StillingerWeber` (`Si.sw`) | 13.4 |
-| Ethanol box (6×6×6) | 1,944 | `ReaxFF` (`ffield.reax.cho`, `auto` CSR-CG) | 15.3 |
-| FCC Cu (16×16×16) | 4,096 | `EAM` (`AlCu.eam.alloy`) | 16.3 |
-| FCC Ni (16×16×8) | 2,048 | `ADP` (`Ni.adp`) | 17.6 |
-| FCC Cu (16×16×8) | 2,048 | `MEAM` (`library.meam` + `Cu.meam`) | 20.2 |
-| Rocksalt NaCl (10×10×10) | 2,000 | `QEq` (`gaussian`, `auto` PME+`minres`) | 20.3 |
-| Rocksalt NaCl (10×10×10) | 2,000 | `Coulomb` (`pme`) | 27.8 |
-| Bilayer graphene (32×16) | 2,048 | `KolmogorovCrespi` (`CC.KC`) / `ILP` (`BNCH.ILP`) | 37.2 / 50.4 |
-| BCC Ta (10×10×10 cubic) | 2,000 | `SNAP` (`Ta06A`) | 85.5 |
-| FCC Cu (16×16×8) | 2,048 | `DFTD3` (`pbe`, BJ) | 90.8 |
-| BCC Nb (10×10×10 cubic) | 2,000 | `UF3` (`Nb.uf3`) | 112.4 |
+| System | Atoms | Potential | 1-Core (ms) | 2-Core (2w · eff) | 4-Core (4w · eff) | 8-Core (8w · eff) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| FCC He (16×16×16) | 4,096 | `TabulatedPair` (`table`, `He_He_JW2013`) | 5.70 | 1.91× · 95.6% | 3.15× · 78.7% | 4.37× · 54.6% |
+| FCC Cu (16×16×16) | 4,096 | `LennardJones` (`rc=6.0 Å`) | 8.18 | 1.82× · 91.2% | 2.95× · 73.7% | 2.74× · 34.2% |
+| Diamond Si (8×8×8 cubic) | 4,096 | `Tersoff` (`SiC.tersoff`) | 8.54 | 1.82× · 91.1% | 3.21× · 80.2% | 3.54× · 44.2% |
+| Diamond Si (8×8×8 cubic) | 4,096 | `StillingerWeber` (`Si.sw`) | 8.78 | 1.86× · 92.9% | 3.22× · 80.6% | 3.56× · 44.5% |
+| FCC Cu (16×16×16) | 4,096 | `Morse` (`morse`, `rc=6.0 Å`) | 8.80 | 1.88× · 94.2% | 2.82× · 70.5% | 3.40× · 42.4% |
+| FCC Cu (16×16×16) | 4,096 | `LJ93` (`lj93`, `rc=6.0 Å`) | 9.21 | 1.97× · 98.7% | 3.16× · 79.0% | 3.30× · 41.2% |
+| FCC Cu (16×16×16) | 4,096 | `Buckingham` (`buck`, `rc=6.0 Å`) | 9.24 | 1.84× · 92.2% | 2.87× · 71.7% | 3.23× · 40.4% |
+| FCC Cu (16×16×16) | 4,096 | `PowerRepulsion` (`power_repulsion`) | 9.62 | 1.94× · 96.8% | 3.00× · 74.9% | 3.95× · 49.4% |
+| FCC Cu (16×16×16) | 4,096 | `Mie` (`mie`, `10-5`) | 10.68 | 1.88× · 94.1% | 3.30× · 82.5% | 3.41× · 42.6% |
+| FCC Cu (16×16×16) | 4,096 | `EMT` | 11.46 | 1.77× · 88.7% | 2.96× · 73.9% | 3.58× · 44.8% |
+| FCC Cu (16×16×16) | 4,096 | `ZBL` (`zbl`, `rc=6.0 Å`) | 11.51 | 1.89× · 94.6% | 3.09× · 77.1% | 2.95× · 36.9% |
+| FCC Cu (16×16×16) | 4,096 | `EAM` (`AlCu.eam.alloy`) | 16.23 | 1.82× · 91.0% | 2.95× · 73.8% | 2.89× · 36.1% |
+| Ethanol box (6×6×6) | 1,944 | `ReaxFF` (`ffield.reax.cho`, `auto` CSR-CG) | 16.69 | 1.97× · 98.6% | 3.34× · 83.5% | 4.21× · 52.6% |
+| FCC Ni (16×16×8) | 2,048 | `ADP` (`Ni.adp`) | 17.77 | 1.54× · 77.2% | 1.83× · 45.8% | 1.48× · 18.5% |
+| FCC Cu (16×16×8) | 2,048 | `MEAM` (`library.meam` + `Cu.meam`) | 21.97 | 1.89× · 94.5% | 2.84× · 71.0% | 2.68× · 33.5% |
+| BCC Nb (10×10×10 cubic) | 2,000 | `UF2` (`uf2`, `Nb.uf3`) | 27.22 | 1.56× · 77.9% | 2.28× · 57.0% | 2.26× · 28.2% |
+| Bilayer graphene (32×16) | 2,048 | `KolmogorovCrespi` (`CC.KC`) | 37.52 | 1.78× · 89.0% | 2.51× · 62.8% | 2.46× · 30.8% |
+| Rocksalt NaCl (10×10×10) | 2,000 | `Coulomb` (`pme`) | 39.24 | 1.80× · 89.8% | 2.68× · 67.0% | 3.16× · 39.4% |
+| Bilayer graphene (32×16) | 2,048 | `ILP` (`BNCH.ILP`) | 53.43 | 1.83× · 91.6% | 2.84× · 71.0% | 2.60× · 32.4% |
+| FCC Cu (16×16×8) | 2,048 | `DFTD3` (`pbe`, BJ) | 86.72 | 1.72× · 85.9% | 2.59× · 64.8% | 2.54× · 31.7% |
+| BCC Ta (10×10×10 cubic) | 2,000 | `SNAP` (`Ta06A`) | 92.31 | 1.79× · 89.5% | 2.04× · 50.9% | 1.82× · 22.7% |
+| Zincblende SiC (8×8×8 cubic) | 4,096 | `Vashishta` (`vashishta`, `SiC.vashishta`) | 93.28 | 1.83× · 91.3% | 2.66× · 66.4% | 2.88× · 36.1% |
+| BCC Nb (10×10×10 cubic) | 2,000 | `UF3` (`Nb.uf3`) | 111.49 | 1.81× · 90.4% | 2.93× · 73.1% | 2.76× · 34.5% |
+| Water box (4×4×4) | 192 | `PQEq` (`pqeq`, `universal`)\*\* | 201.51 | 1.66× · 83.0% | 2.32× · 58.1% | 3.56× · 44.5% |
+| BCC W (10×10×10 cubic) | 2,000 | `load_lammps_hybrid` (`hybrid`, `W_He_SNAP`) | 240.92 | 1.56× · 77.9% | 1.62× · 40.5% | 1.41× · 17.6% |
+| FCC Cu (16×16×8) | 2,048 | `NequIP` (`NequIP-OAM-S-0.2`, PyTorch CPU)\* | 359.99 | 1.38× · 69.1%\* | 1.51× · 37.8%\* | 1.73× · 21.7%\* |
+| Rocksalt NaCl (10×10×10) | 2,000 | `QEq` (`gaussian`, `auto` PME+`minres`) | 1,494.55 | 1.72× · 86.0% | 2.60× · 65.1% | 4.27× · 53.4% |
+| Rocksalt NaCl (10×10×10) | 2,000 | `EEM` (`eem`, `auto` PME+`minres`) | 1,609.98 | 1.90× · 95.2% | 2.73× · 68.3% | 4.37× · 54.6% |
+| FCC Cu (16×16×8) | 2,048 | `DeepMD` (`DPA4-Nano-OMat24`, PyTorch CPU)\* | 2,530.09 | 1.03× · 51.6%\* | 1.03× · 25.6%\* | 1.11× · 13.8%\* |
+
+- **Why `2w` > `4w` > `8w` efficiency on Apple M2 (`4P + 4E` big.LITTLE)**:
+  Apple M2 pairs 4 high-clocked Performance cores (P-cores) with 4 lower-power
+  Efficiency cores (E-cores) behind a shared 16 GB unified-memory bus, while the
+  single-core baseline $T_1$ executes on a P-core. At **2 cores (`2w`)**, both
+  workers run on P-cores with generous L2 cache and memory bandwidth per core,
+  achieving **77%–99%** parallel efficiency across all 27 classical potentials
+  (typically **89%–99%**). At **4 cores (`4w`)**, all 4 P-cores run
+  concurrently and share P-cluster L2 cache and memory bandwidth, so
+  compute-dense potentials stay at **65%–84%** efficiency while
+  bandwidth-heavy multi-channel spline/bispectrum kernels (`ADP`, `SNAP`,
+  `hybrid`) reflect memory-bus saturation. At **8 cores (`8w`)**, work spans
+  all `4P + 4E` cores: because E-cores deliver ~30%–40% of a P-core's
+  per-thread throughput (lower clock speed, narrower SIMD/execution units,
+  smaller cache), normalizing $\eta_8 = S_8 / 8$ against a single P-core
+  baseline imposes an inherent heterogeneous upper bound
+  ($\eta_8^{\max} \approx (4 + 4 r_{E/P}) / 8 \approx 65\%\text{–}70\%$ before
+  memory contention). Consequently, 8-core efficiency is *necessarily* lower on
+  `4P + 4E` Apple Silicon even when full-chip throughput continues to climb (up
+  to **4.37×** on `TabulatedPair` and `EEM`, **4.27×** on `QEq`, and
+  **4.21×** on `ReaxFF`). On homogeneous server CPUs, `LocalWorkerPool` and
+  `MPIWorkerPool` reach **97%–99.95%** efficiency (see the Slurm HPC table
+  above).
+- **\*Foundation MLIP rows (`NequIP-OAM-S-0.2`, 5.4 MiB `float32`;
+  `DPA4-Nano-OMat24`, 1.9 MiB)**: At 2,048 atoms each worker holds 2.5–4.5 GB
+  RSS during force autograd (exceeding 16 GB RAM under 4–8 separate processes),
+  so the 2,048-atom `2-Core`/`4-Core`/`8-Core` columns report single-frame
+  PyTorch intra-op threading (`torch.set_num_threads(2/4/8)`: `260.6 / 238.1 /
+  207.7 ms` for `NequIP-OAM-S-0.2` and `2,453.4 / 2,468.1 / 2,286.4 ms` for
+  `DPA4-Nano-OMat24`). For non-swapping multi-process batches (64-atom FCC Cu,
+  `LocalWorkerPool` with `worker_threads=1`), `NequIP-OAM-S-0.2` runs in
+  `13.5 ms` (`1c`) and scales to `1.76× · 87.9%` (`2w`), `1.50× · 37.6%` (`4w`),
+  and `1.72× · 21.5%` (`8w`), while `DPA4-Nano-OMat24` runs in `76.5 ms` (`1c`)
+  and scales to `1.84× · 92.2%` (`2w`), `2.71× · 67.6%` (`4w`), and
+  `3.32× · 41.5%` (`8w`).
+- **\*\*`PQEq` row**: `PQEq(preset="universal")` solves coupled $2N$-site
+  core–shell L-BFGS + Ewald polarization (`tol=1e-8`) with shell warm-starting
+  on a 192-atom (`4×4×4`) periodic water box (`384` core+shell sites).
 
 For complete 64–1,000 atom Si supercell speed comparisons (including
 `NequIP-OAM-S/M/L-0.1`), single-system micro-benchmarks, and kernel optimization
@@ -450,7 +510,7 @@ python src/tests-benchmark/bench_lammps_accuracy.py --live   # live LAMMPS valid
 | `arrayff.core` | dispatch (`do`), autodiff, jit, `System`, B-splines, switching functions |
 | `arrayff.data` | 143 bundled parameter files across 11 families (`resolve_potential`, `list_potentials`) |
 | `arrayff.neighbors` | neighbor lists, mixed-PBC `MICKDTree` / `displacements_mic`, triplets/quadruplets, Verlet `NeighborCache` |
-| `arrayff.models` | 26 registered specs (24 trainable `*Torch` modules, `TabulatedPair`, `hybrid`), charge models, `ExternalASEPotential`, registry, `CompositePotential` |
+| `arrayff.models` | 29 registered specs (27 trainable `*Torch` modules, `TabulatedPair`, `hybrid`), charge models, `ExternalASEPotential`, registry, `CompositePotential` |
 | `arrayff.engine` | `Evaluator` (analytic vs. autodiff split, compilation, strain stress) |
 | `arrayff.io` | LAMMPS & JSON readers/writers and unified `export()` |
 | `arrayff.interfaces` | `ArrayFFCalculator` (ASE), `TorchModel` (PyTorch) |

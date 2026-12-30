@@ -294,11 +294,33 @@ def test_deepmd_missing_package_error():
 
 
 @pytest.mark.slow
-def test_real_deepmd_integration():
+def test_real_deepmd_integration(monkeypatch):
+    import warnings
+
     pytest.importorskip("deepmd")
     from arrayff.data import list_remote_potentials
 
     assert len(list_remote_potentials("deepmd")) >= 10
+    monkeypatch.delenv("ARRAYFF_MODEL_DIRS", raising=False)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=".*torch.jit.script.*",
+            category=FutureWarning,
+        )
+        try:
+            pot = DeepMD(
+                "DPA4-Nano-OMat24",
+                download=True,
+                accept_noncommercial=True,
+            )
+        except OSError as exc:
+            pytest.skip(f"DPA4-Nano-OMat24 download unavailable: {exc}")
+        cu = bulk("Cu", "fcc", a=3.6, cubic=True)
+        res = pot.evaluate(cu, properties=("energy", "forces", "stress"))
+    assert np.isfinite(res["energy"])
+    assert res["forces"].shape == (4, 3) and np.all(np.isfinite(res["forces"]))
+    assert res["stress"].shape == (3, 3) and np.all(np.isfinite(res["stress"]))
 
 
 def test_deepmd_type_map_priority_single_registration_and_stress_pbc() -> None:
@@ -324,6 +346,17 @@ def test_deepmd_type_map_priority_single_registration_and_stress_pbc() -> None:
     dm_t = DeepMDTorch(_StubDeepMD(), species=[1, 8])
     assert dm_t.type_map == ["O", "H"]
     assert list(dm_t.state_dict().keys()) == ["net.w"]
+    # Backward compatibility with pre-0.4.3 checkpoints storing _module.* keys.
+    dt = dm_t.net.w.dtype
+    w_val = torch.tensor([3.0, 2.0], dtype=dt)
+    dm_t.load_state_dict(
+        {"net.w": w_val, "_module.w": torch.tensor([9.0, 9.0], dtype=dt)}
+    )
+    torch.testing.assert_close(dm_t.net.w, w_val)
+    dm_t.load_state_dict({"_module.w": torch.tensor([4.0, 5.0], dtype=dt)})
+    torch.testing.assert_close(
+        dm_t.net.w, torch.tensor([4.0, 5.0], dtype=dt)
+    )
 
     # Non-periodic 3D cell with stress=True raises ValueError (not Assertion).
     non_pbc = Atoms(
