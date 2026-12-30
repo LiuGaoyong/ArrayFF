@@ -7,7 +7,7 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 | Version | Release Date | PyPI | GitHub Tag | Status |
 | --- | --- | --- | --- | --- |
-| `0.4.3` | Unreleased | — | — | In progress |
+| `0.4.3` | 2026-12-30 | [arrayff 0.4.3](https://pypi.org/project/arrayff/0.4.3/) | [`v0.4.3`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.3) | Published |
 | `0.4.2` | 2026-12-24 | [arrayff 0.4.2](https://pypi.org/project/arrayff/0.4.2/) | [`v0.4.2`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.2) | Published |
 | `0.4.1` | 2026-12-23 | [arrayff 0.4.1](https://pypi.org/project/arrayff/0.4.1/) | [`v0.4.1`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.1) | Published |
 | `0.4.0` | 2026-12-22 | [arrayff 0.4.0](https://pypi.org/project/arrayff/0.4.0/) | [`v0.4.0`](https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.0) | Published |
@@ -19,7 +19,10 @@ Every released version is linked directly to its corresponding [PyPI](https://py
 
 ---
 
-## [0.4.3] - Unreleased
+## [0.4.3] - 2026-12-30
+
+- **PyPI**: <https://pypi.org/project/arrayff/0.4.3/>
+- **GitHub**: <https://github.com/LiuGaoyong/ArrayFF/releases/tag/v0.4.3>
 
 ### Added
 - **`Capabilities.exact_second_derivatives` & `clear_cache(keep_compiled=...)`**:
