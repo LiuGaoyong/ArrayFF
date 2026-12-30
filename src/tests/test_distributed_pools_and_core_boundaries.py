@@ -339,6 +339,31 @@ def test_mpi_chunked_bcast_p2p_magic_and_concurrent_pool(monkeypatch):
 
 
 def test_dask_and_ray_hardening_unit(monkeypatch):
+    import os
+
+    import arrayff.parallel.registry as reg_mod
+    import arrayff.parallel.threads as thr_mod
+
+    monkeypatch.setattr(
+        reg_mod, "_IN_WORKER_PROCESS", reg_mod._IN_WORKER_PROCESS
+    )
+    worker_env = os.environ.get(reg_mod.WORKER_ENV_VAR)
+    if worker_env is None:
+        monkeypatch.setenv(reg_mod.WORKER_ENV_VAR, "")
+        monkeypatch.delenv(reg_mod.WORKER_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(reg_mod.WORKER_ENV_VAR, worker_env)
+    monkeypatch.setattr(
+        thr_mod, "_APPLIED_TPCTL_BUDGET", thr_mod._APPLIED_TPCTL_BUDGET
+    )
+    for key in thr_mod.DEFAULT_THREAD_ENV:
+        val = os.environ.get(key)
+        if val is None:
+            monkeypatch.setenv(key, "")
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, val)
+
     # 1. _unwrap_ray_arg rejects released handle and unwraps inline
     bh_in = BroadcastHandle.inline(42)
     assert _unwrap_ray_arg(bh_in) == 42

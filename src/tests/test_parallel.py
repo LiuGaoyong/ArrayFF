@@ -61,6 +61,32 @@ from arrayff.parallel import (
 )
 
 
+def _isolate_mock_worker_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Restore driver worker-flag and thread env after in-process mocks."""
+    import arrayff.parallel.registry as reg_mod
+    import arrayff.parallel.threads as thr_mod
+
+    monkeypatch.setattr(
+        reg_mod, "_IN_WORKER_PROCESS", reg_mod._IN_WORKER_PROCESS
+    )
+    worker_env = os.environ.get(reg_mod.WORKER_ENV_VAR)
+    if worker_env is None:
+        monkeypatch.setenv(reg_mod.WORKER_ENV_VAR, "")
+        monkeypatch.delenv(reg_mod.WORKER_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(reg_mod.WORKER_ENV_VAR, worker_env)
+    monkeypatch.setattr(
+        thr_mod, "_APPLIED_TPCTL_BUDGET", thr_mod._APPLIED_TPCTL_BUDGET
+    )
+    for key in DEFAULT_THREAD_ENV:
+        val = os.environ.get(key)
+        if val is None:
+            monkeypatch.setenv(key, "")
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, val)
+
+
 def _square(x: int) -> int:
     return x * x
 
@@ -766,6 +792,7 @@ def test_local_worker_pool_affinity_deferred_mirror_and_crash_respawn():
 
 def test_dask_and_dask_mpi_mocked_executor_and_worker_pool(monkeypatch):
     """Mock test for DaskExecutor, DaskWorkerPool & DaskMPISession."""
+    _isolate_mock_worker_state(monkeypatch)
 
     class FakeKilledWorker(Exception):
         pass
@@ -982,6 +1009,7 @@ def test_dask_and_dask_mpi_mocked_executor_and_worker_pool(monkeypatch):
 
 def test_mpi_mocked_comm_and_pool_modes(monkeypatch):
     """Mocked mpi4py tests comm/pool modes, SPMD non-root exit & bcast."""
+    _isolate_mock_worker_state(monkeypatch)
     import concurrent.futures as cf
 
     class FakeComm:
@@ -1058,6 +1086,7 @@ def test_mpi_mocked_comm_and_pool_modes(monkeypatch):
 
 def test_ray_worker_pool_mocked_hosted_and_deferred_mirror(monkeypatch):
     """Mocked RayWorkerPool verifies hosted worker_factory & deferred mirror."""
+    _isolate_mock_worker_state(monkeypatch)
 
     class FakeRayActorError(Exception):
         pass
@@ -1702,6 +1731,7 @@ def test_top_level_and_facade_lazy_exports_include_new_apis():
 
 def test_dask_worker_pool_actors_mode_and_coalescing_mocked(monkeypatch):
     """DaskWorkerPool use_actors=True bypasses registry and supports cache."""
+    _isolate_mock_worker_state(monkeypatch)
 
     class _FakeActorFut:
         def __init__(self, val: Any = None, exc: Exception | None = None):
@@ -2244,6 +2274,7 @@ def test_dask_worker_pool_actors_scatter_and_inner_future_callback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """DaskWorkerPool(use_actors=True) handles scatter + _future callbacks."""
+    _isolate_mock_worker_state(monkeypatch)
     import concurrent.futures as cf
 
     from arrayff.parallel.backends import dask as dask_mod
@@ -2922,3 +2953,13 @@ def test_parallel_prefer_mpi_worker_cache_validation_and_tpctl_sync(
         thr_mod.limit_threads(1)
         assert thr_mod._APPLIED_TPCTL_BUDGET == 1
     assert thr_mod._APPLIED_TPCTL_BUDGET is None
+
+
+def test_joblib_single_item_map_does_not_mark_driver_as_worker() -> None:
+    assert not in_worker_process()
+    with JoblibExecutor(nworkers=2, worker_threads=1) as ex:
+        assert ex.map(_square, [7]) == [49]
+        assert not in_worker_process()
+    with JoblibExecutor(nworkers=1, worker_threads=1) as ex:
+        assert ex.map(_square, [3, 4], shared_state=None) == [9, 16]
+        assert not in_worker_process()

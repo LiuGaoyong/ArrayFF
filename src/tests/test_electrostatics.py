@@ -582,6 +582,7 @@ assert res["charges"].shape == (0,)
 
 def test_krylov_unconverged_warns_and_falls_back_to_quadratic_energy() -> None:
     from arrayff.core.exceptions import AccuracyWarning
+    from arrayff.core.optional import is_available
 
     # Singular system (H == 0, chi_H != chi_O) cannot satisfy stationarity:
     # must warn cleanly and fall back to quadratic energy matching total_energy.
@@ -598,11 +599,13 @@ def test_krylov_unconverged_warns_and_falls_back_to_quadratic_energy() -> None:
         res_a = bad_qeq.evaluate(
             two_atoms, properties=("energy", "charges"), method="analytic"
         )
-    with pytest.warns(AccuracyWarning, match="did not converge"):
-        res_e = bad_qeq.evaluate(
-            two_atoms, properties=("energy",), method="autodiff"
-        )
-    assert res_a["energy"] == pytest.approx(res_e["energy"], abs=1e-8)
+    assert np.isfinite(res_a["energy"])
+    if is_available("autograd"):
+        with pytest.warns(AccuracyWarning, match="did not converge"):
+            res_e = bad_qeq.evaluate(
+                two_atoms, properties=("energy",), method="autodiff"
+            )
+        assert res_a["energy"] == pytest.approx(res_e["energy"], abs=1e-8)
 
 
 def test_qeq_torch_clear_cache_keep_compiled() -> None:

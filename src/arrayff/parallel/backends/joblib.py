@@ -76,9 +76,11 @@ def _joblib_init_worker(
     worker_threads: int,
     user_init: Callable[..., Any] | None,
     user_initargs: tuple[Any, ...],
+    driver_pid: int = -1,
 ) -> None:
-    mark_worker_process(True)
-    limit_threads(worker_threads, overwrite=True)
+    if os.getpid() != driver_pid:
+        mark_worker_process(True)
+        limit_threads(worker_threads, overwrite=True)
     if user_init is not None:
         user_init(*user_initargs)
 
@@ -90,28 +92,37 @@ def _joblib_run_chunk(
     state_handle: BroadcastHandle[Any] | None,
     state_factory: Callable[[Any], Any] | None,
     cache_token: str | None = None,
+    driver_pid: int = -1,
 ) -> list[Any]:
-    mark_worker_process(True)
-    limit_threads(worker_threads, overwrite=True)
-    if state_handle is None:
-        return [fn(*row) for row in chunk]
-    cache_key: Any = (
-        cache_token
-        if cache_token is not None
-        else (state_handle.key, id(state_factory))
-    )
-    with _JOBLIB_CACHE_LOCK:
-        state = _JOBLIB_FILE_CACHE.get(cache_key, _MISSING)
-    if state is _MISSING:
-        loaded = resolve_broadcast(state_handle)
-        if state_factory is not None:
-            loaded = state_factory(loaded)
+    in_driver = os.getpid() == driver_pid
+    if not in_driver:
+        mark_worker_process(True)
+        limit_threads(worker_threads, overwrite=True)
+    else:
+        _acquire_process_thread_limit(worker_threads)
+    try:
+        if state_handle is None:
+            return [fn(*row) for row in chunk]
+        cache_key: Any = (
+            cache_token
+            if cache_token is not None
+            else (state_handle.key, id(state_factory))
+        )
         with _JOBLIB_CACHE_LOCK:
-            if len(_JOBLIB_FILE_CACHE) >= 8:
-                _JOBLIB_FILE_CACHE.clear()
-            _JOBLIB_FILE_CACHE[cache_key] = loaded
-            state = loaded
-    return [fn(*row, state) for row in chunk]
+            state = _JOBLIB_FILE_CACHE.get(cache_key, _MISSING)
+        if state is _MISSING:
+            loaded = resolve_broadcast(state_handle)
+            if state_factory is not None:
+                loaded = state_factory(loaded)
+            with _JOBLIB_CACHE_LOCK:
+                if len(_JOBLIB_FILE_CACHE) >= 8:
+                    _JOBLIB_FILE_CACHE.clear()
+                _JOBLIB_FILE_CACHE[cache_key] = loaded
+                state = loaded
+        return [fn(*row, state) for row in chunk]
+    finally:
+        if in_driver:
+            _release_process_thread_limit(worker_threads)
 
 
 def _joblib_run_chunk_bare(
@@ -137,21 +148,30 @@ def _joblib_call(
     init_token: str | None,
     user_init: Callable[..., Any] | None,
     user_initargs: tuple[Any, ...],
+    driver_pid: int = -1,
 ) -> Any:
-    mark_worker_process(True)
-    limit_threads(worker_threads, overwrite=True)
-    if init_token is not None and user_init is not None:
-        with _JOBLIB_CACHE_LOCK:
-            need_init = init_token not in _JOBLIB_INIT_DONE
-        if need_init:
-            user_init(*user_initargs)
+    in_driver = os.getpid() == driver_pid
+    if not in_driver:
+        mark_worker_process(True)
+        limit_threads(worker_threads, overwrite=True)
+    else:
+        _acquire_process_thread_limit(worker_threads)
+    try:
+        if init_token is not None and user_init is not None:
             with _JOBLIB_CACHE_LOCK:
-                if len(_JOBLIB_INIT_DONE) >= 256:
-                    _JOBLIB_INIT_DONE.clear()
-                _JOBLIB_INIT_DONE.add(init_token)
-    if _has_broadcast_handle(args, kwargs):
-        return _invoke_resolving_broadcasts(fn, args, kwargs)
-    return fn(*args, **kwargs)
+                need_init = init_token not in _JOBLIB_INIT_DONE
+            if need_init:
+                user_init(*user_initargs)
+                with _JOBLIB_CACHE_LOCK:
+                    if len(_JOBLIB_INIT_DONE) >= 256:
+                        _JOBLIB_INIT_DONE.clear()
+                    _JOBLIB_INIT_DONE.add(init_token)
+        if _has_broadcast_handle(args, kwargs):
+            return _invoke_resolving_broadcasts(fn, args, kwargs)
+        return fn(*args, **kwargs)
+    finally:
+        if in_driver:
+            _release_process_thread_limit(worker_threads)
 
 
 class JoblibExecutor(ParallelExecutor):
@@ -257,6 +277,7 @@ class JoblibExecutor(ParallelExecutor):
             self._init_token,
             self._initializer,
             self._initargs,
+            os.getpid(),
         )
 
     def get(self, future: Any) -> Any:
@@ -312,12 +333,14 @@ class JoblibExecutor(ParallelExecutor):
             parallel_kwargs["prefer"] = self._prefer
         else:
             parallel_kwargs["backend"] = self._backend
+        driver_pid = os.getpid()
         if not self._is_threaded and self._initializer is not None:
             parallel_kwargs["initializer"] = _joblib_init_worker
             parallel_kwargs["initargs"] = (
                 self._worker_threads,
                 self._initializer,
                 self._initargs,
+                driver_pid,
             )
         cs = (
             max(1, int(chunksize))
@@ -352,7 +375,7 @@ class JoblibExecutor(ParallelExecutor):
         if shared_state is None:
             nested = joblib.Parallel(**parallel_kwargs)(
                 joblib.delayed(_joblib_run_chunk)(
-                    fn, ch, self._worker_threads, None, None
+                    fn, ch, self._worker_threads, None, None, None, driver_pid
                 )
                 for ch in chunks
             )
@@ -377,6 +400,7 @@ class JoblibExecutor(ParallelExecutor):
                     handle,
                     state_factory,
                     cache_token,
+                    driver_pid,
                 )
                 for ch in chunks
             )
